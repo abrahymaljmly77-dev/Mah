@@ -1,0 +1,869 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net — default deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ── Global Primitives ─────────────────────────────────────────
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.size() > 0;
+    }
+
+    function authEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && authEmail() == 'abrahymaljmly77@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidStr(v, maxLen) {
+      return v is string && v.size() <= maxLen;
+    }
+
+    function isNonEmptyStr(v, maxLen) {
+      return v is string && v.size() >= 1 && v.size() <= maxLen;
+    }
+
+    function isFiniteNum(v) {
+      return (v is int || v is float);
+    }
+
+    // ── Master Gate Relational Helpers ────────────────────────────
+    function stationExists(stationId) {
+      return exists(/databases/$(database)/documents/stations/$(stationId));
+    }
+
+    function isStationMember(stationId) {
+      return isVerified()
+        && stationExists(stationId)
+        && exists(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid));
+    }
+
+    function memberRole(stationId) {
+      return get(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid)).data.role;
+    }
+
+    function isStationAdmin(stationId) {
+      return isStationMember(stationId) && memberRole(stationId) in ['owner', 'admin'];
+    }
+
+    function isStationOwner(stationId) {
+      return isStationMember(stationId) && memberRole(stationId) == 'owner';
+    }
+
+    function isStationFullMember(stationId) {
+      return isStationMember(stationId) && memberRole(stationId) in ['owner', 'admin', 'editor'];
+    }
+
+    function isStationCollector(stationId) {
+      return isStationMember(stationId) && memberRole(stationId) == 'collector';
+    }
+
+    function isEmailMatch(email) {
+      return isVerified() && email is string && email.lower() == authEmail();
+    }
+
+    // ── Validation Blueprints (Create & Update) ───────────────────
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'activeStationId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'activeStationId', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidStr(data.email, 200)
+        && data.email.lower() == authEmail()
+        && isValidStr(data.displayName, 120)
+        && data.activeStationId is string
+        && data.activeStationId.size() <= 128
+        && data.activeStationId.matches('^[a-zA-Z0-9_\\-]*$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserStationLink(data, userId, stationId) {
+      return data.keys().hasAll(['userId', 'stationId', 'stationName', 'role', 'joinedAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'stationId', 'stationName', 'role', 'joinedAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.stationId)
+        && data.stationId == stationId
+        && isNonEmptyStr(data.stationName, 120)
+        && data.role in ['owner', 'admin', 'editor', 'collector']
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStation(data, stationId) {
+      return data.keys().hasAll([
+          'stationId', 'name', 'ownerId', 'ownerEmail', 'rate', 'debtAlertThreshold',
+          'phone', 'address', 'emergencyPhone', 'delegateName', 'delegatePhone', 'note',
+          'createdAt', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'stationId', 'name', 'ownerId', 'ownerEmail', 'rate', 'debtAlertThreshold',
+          'phone', 'address', 'emergencyPhone', 'delegateName', 'delegatePhone', 'note',
+          'createdAt', 'updatedAt', 'updatedBy'
+        ])
+        && isValidId(data.stationId)
+        && data.stationId == stationId
+        && isNonEmptyStr(data.name, 120)
+        && isValidId(data.ownerId)
+        && isNonEmptyStr(data.ownerEmail, 200)
+        && isFiniteNum(data.rate) && data.rate >= 0 && data.rate <= 10000000
+        && isFiniteNum(data.debtAlertThreshold) && data.debtAlertThreshold >= 0 && data.debtAlertThreshold <= 100000000000
+        && isValidStr(data.phone, 60)
+        && isValidStr(data.address, 200)
+        && isValidStr(data.emergencyPhone, 60)
+        && isValidStr(data.delegateName, 120)
+        && isValidStr(data.delegatePhone, 60)
+        && isValidStr(data.note, 400)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && isValidId(data.updatedBy)
+        && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidStationMember(data, stationId, memberUid) {
+      return data.keys().hasAll(['uid', 'stationId', 'email', 'displayName', 'role', 'addedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'stationId', 'email', 'displayName', 'role', 'addedBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == memberUid
+        && isValidId(data.stationId)
+        && data.stationId == stationId
+        && isNonEmptyStr(data.email, 200)
+        && isValidStr(data.displayName, 120)
+        && data.role in ['owner', 'admin', 'editor', 'collector']
+        && isValidId(data.addedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStationInvite(data, stationId) {
+      return data.keys().hasAll([
+          'stationId', 'stationName', 'email', 'role', 'status',
+          'invitedBy', 'acceptedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'stationId', 'stationName', 'email', 'role', 'status',
+          'invitedBy', 'acceptedBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.stationId)
+        && data.stationId == stationId
+        && isNonEmptyStr(data.stationName, 120)
+        && isNonEmptyStr(data.email, 200)
+        && data.email == data.email.lower()
+        && data.role in ['admin', 'editor', 'collector']
+        && data.status in ['pending', 'accepted', 'revoked']
+        && isValidId(data.invitedBy)
+        && isValidStr(data.acceptedBy, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomer(data, stationId, customerId) {
+      return data.keys().hasAll([
+          'id', 'stationId', 'name', 'accountNo', 'legacyCode', 'phone', 'meterNo', 'address',
+          'subscription', 'previousRead', 'currentRead', 'meter', 'balance', 'notes', 'created',
+          'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'id', 'stationId', 'name', 'accountNo', 'legacyCode', 'phone', 'meterNo', 'address',
+          'subscription', 'previousRead', 'currentRead', 'meter', 'balance', 'notes', 'created',
+          'updatedAt', 'updatedBy'
+        ])
+        && isValidId(data.id) && data.id == customerId
+        && isValidId(data.stationId) && data.stationId == stationId
+        && isNonEmptyStr(data.name, 180)
+        && isValidStr(data.accountNo, 80)
+        && isValidStr(data.legacyCode, 80)
+        && isValidStr(data.phone, 60)
+        && isValidStr(data.meterNo, 80)
+        && isValidStr(data.address, 240)
+        && isFiniteNum(data.subscription) && data.subscription >= 0 && data.subscription <= 1000000000
+        && isFiniteNum(data.previousRead) && data.previousRead >= 0
+        && isFiniteNum(data.currentRead) && data.currentRead >= 0
+        && isFiniteNum(data.meter) && data.meter >= 0
+        && isFiniteNum(data.balance)
+        && isValidStr(data.notes, 600)
+        && isValidStr(data.created, 32)
+        && data.updatedAt is timestamp
+        && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidBill(data, stationId, billId) {
+      return data.keys().hasAll([
+          'id', 'stationId', 'invoiceNumber', 'accountNo', 'customerId', 'customerName', 'cycle',
+          'previous', 'current', 'units', 'rate', 'energyAmount', 'subscription', 'arrears',
+          'meterNo', 'address', 'amount', 'date', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'id', 'stationId', 'invoiceNumber', 'accountNo', 'customerId', 'customerName', 'cycle',
+          'previous', 'current', 'units', 'rate', 'energyAmount', 'subscription', 'arrears',
+          'meterNo', 'address', 'amount', 'date', 'updatedAt', 'updatedBy'
+        ])
+        && isValidId(data.id) && data.id == billId
+        && isValidId(data.stationId) && data.stationId == stationId
+        && isValidStr(data.invoiceNumber, 64)
+        && isValidStr(data.accountNo, 80)
+        && isValidStr(data.customerId, 128)
+        && isValidStr(data.customerName, 180)
+        && isValidStr(data.cycle, 24)
+        && isFiniteNum(data.previous)
+        && isFiniteNum(data.current)
+        && isFiniteNum(data.units)
+        && isFiniteNum(data.rate) && data.rate >= 0
+        && isFiniteNum(data.energyAmount) && data.energyAmount >= 0
+        && isFiniteNum(data.subscription) && data.subscription >= 0
+        && isFiniteNum(data.arrears)
+        && isValidStr(data.meterNo, 80)
+        && isValidStr(data.address, 240)
+        && isFiniteNum(data.amount) && data.amount >= 0
+        && isValidStr(data.date, 32)
+        && data.updatedAt is timestamp
+        && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidPayment(data, stationId, paymentId) {
+      return data.keys().hasAll([
+          'id', 'stationId', 'receipt', 'customerId', 'customerName', 'amount', 'date',
+          'method', 'refNo', 'note', 'balanceBefore', 'balanceAfter', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'id', 'stationId', 'receipt', 'customerId', 'customerName', 'amount', 'date',
+          'method', 'refNo', 'note', 'balanceBefore', 'balanceAfter', 'updatedAt', 'updatedBy'
+        ])
+        && isValidId(data.id) && data.id == paymentId
+        && isValidId(data.stationId) && data.stationId == stationId
+        && isValidStr(data.receipt, 64)
+        && isValidStr(data.customerId, 128)
+        && isValidStr(data.customerName, 180)
+        && isFiniteNum(data.amount) && data.amount > 0
+        && isValidStr(data.date, 32)
+        && isValidStr(data.method, 64)
+        && isValidStr(data.refNo, 120)
+        && isValidStr(data.note, 500)
+        && isFiniteNum(data.balanceBefore)
+        && isFiniteNum(data.balanceAfter)
+        && data.updatedAt is timestamp
+        && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidAccount(data, stationId, accountId) {
+      return data.keys().hasAll(['id', 'stationId', 'name', 'note', 'created', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['id', 'stationId', 'name', 'note', 'created', 'updatedAt', 'updatedBy'])
+        && isValidId(data.id) && data.id == accountId
+        && isValidId(data.stationId) && data.stationId == stationId
+        && isNonEmptyStr(data.name, 180)
+        && isValidStr(data.note, 500)
+        && isValidStr(data.created, 32)
+        && data.updatedAt is timestamp
+        && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidLedgerEntry(data, stationId, entryId) {
+      return data.keys().hasAll([
+          'id', 'stationId', 'accountId', 'type', 'amount', 'date', 'note', 'backupKey',
+          'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'id', 'stationId', 'accountId', 'type', 'amount', 'date', 'note', 'backupKey',
+          'updatedAt', 'updatedBy'
+        ])
+        && isValidId(data.id) && data.id == entryId
+        && isValidId(data.stationId) && data.stationId == stationId
+        && isValidId(data.accountId)
+        && data.type in ['credit', 'debit']
+        && isFiniteNum(data.amount) && data.amount > 0
+        && data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && isValidStr(data.note, 600)
+        && isValidStr(data.backupKey, 200)
+        && data.updatedAt is timestamp
+        && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidEnergyRecord(data, stationId, recordId) {
+      return data.keys().hasAll(['id', 'stationId', 'date', 'production', 'use', 'note', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['id', 'stationId', 'date', 'production', 'use', 'note', 'updatedAt', 'updatedBy'])
+        && isValidId(data.id) && data.id == recordId
+        && isValidId(data.stationId) && data.stationId == stationId
+        && isValidStr(data.date, 32)
+        && isFiniteNum(data.production) && data.production >= 0
+        && isFiniteNum(data.use) && data.use >= 0
+        && isValidStr(data.note, 400)
+        && data.updatedAt is timestamp
+        && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidActivityLog(data, stationId, logId) {
+      return data.keys().hasAll([
+          'id', 'stationId', 'action', 'actorUid', 'actorEmail', 'actorName', 'actorRole',
+          'customerId', 'customerName', 'refNo', 'amount', 'summary', 'date', 'clientAt', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'stationId', 'action', 'actorUid', 'actorEmail', 'actorName', 'actorRole',
+          'customerId', 'customerName', 'refNo', 'amount', 'summary', 'date', 'clientAt', 'createdAt'
+        ])
+        && isValidId(data.id) && data.id == logId
+        && isValidId(data.stationId) && data.stationId == stationId
+        && data.action in ['reading', 'payment', 'bill_delete', 'payment_delete']
+        && isValidId(data.actorUid) && data.actorUid == request.auth.uid
+        && isNonEmptyStr(data.actorEmail, 200) && data.actorEmail.lower() == authEmail()
+        && isValidStr(data.actorName, 120)
+        && data.actorRole in ['owner', 'admin', 'editor', 'collector']
+        && isValidStr(data.customerId, 128)
+        && isValidStr(data.customerName, 180)
+        && isValidStr(data.refNo, 64)
+        && isFiniteNum(data.amount) && data.amount >= 0
+        && isValidStr(data.summary, 300)
+        && data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && isValidStr(data.clientAt, 40)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSolarSystem(data, stationId, systemId) {
+      return data.keys().hasAll([
+          'id', 'stationId', 'name', 'capacityKw', 'location', 'note', 'created',
+          'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'id', 'stationId', 'name', 'capacityKw', 'location', 'note', 'created',
+          'updatedAt', 'updatedBy'
+        ])
+        && isValidId(data.id) && data.id == systemId
+        && isValidId(data.stationId) && data.stationId == stationId
+        && isNonEmptyStr(data.name, 160)
+        && isFiniteNum(data.capacityKw) && data.capacityKw >= 0 && data.capacityKw <= 10000000
+        && isValidStr(data.location, 180)
+        && isValidStr(data.note, 400)
+        && isValidStr(data.created, 32)
+        && data.updatedAt is timestamp
+        && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidSolarReading(data, stationId, readingId) {
+      return data.keys().hasAll([
+          'id', 'stationId', 'systemId', 'kind', 'cycle', 'date', 'reading',
+          'locked', 'lockedAt', 'note', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'id', 'stationId', 'systemId', 'kind', 'cycle', 'date', 'reading',
+          'locked', 'lockedAt', 'note', 'updatedAt', 'updatedBy'
+        ])
+        && isValidId(data.id) && data.id == readingId
+        && isValidId(data.stationId) && data.stationId == stationId
+        && isValidId(data.systemId)
+        && data.kind in ['monthly', 'daily']
+        && data.cycle is string && data.cycle.size() == 7 && data.cycle.matches('^\\d{4}-\\d{2}$')
+        && data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && isFiniteNum(data.reading) && data.reading >= 0 && data.reading <= 100000000000
+        && data.locked is bool
+        && (data.kind == 'monthly' || data.locked == false)
+        && isValidStr(data.lockedAt, 40)
+        && isValidStr(data.note, 400)
+        && data.updatedAt is timestamp
+        && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid;
+    }
+
+    // ── Private User Profiles (Strict PII Isolation) ──────────────
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'activeStationId', 'email', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(userId) && request.auth.uid == userId;
+
+      match /stations/{stationId} {
+        allow get: if isVerified() && isValidId(userId) && isValidId(stationId) && request.auth.uid == userId;
+        allow list: if isVerified() && isValidId(userId) && request.auth.uid == userId && resource.data.userId == request.auth.uid;
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(stationId)
+          && request.auth.uid == userId
+          && isValidUserStationLink(incoming(), userId, stationId)
+          && incoming().joinedAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid))
+          && incoming().role == getAfter(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid)).data.role;
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(stationId)
+          && request.auth.uid == userId
+          && isValidUserStationLink(incoming(), userId, stationId)
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().userId == existing().userId
+          && incoming().stationId == existing().stationId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'role', 'updatedAt'])
+          && exists(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid))
+          && incoming().role == memberRole(stationId);
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(stationId)
+          && request.auth.uid == userId
+          && (
+            existing().role != 'collector'
+            || !exists(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid))
+          );
+      }
+    }
+
+    // ── Shared Station Workspaces ─────────────────────────────────
+    match /stations/{stationId} {
+      allow get: if isValidId(stationId) && (isStationMember(stationId) || isBootstrappedAdmin());
+      allow list: if isVerified() && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isBootstrappedAdmin()
+        && isValidId(stationId)
+        && isValidStation(incoming(), stationId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().ownerEmail.lower() == authEmail()
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid)).data.role == 'owner';
+
+      allow update: if isVerified()
+        && isValidId(stationId)
+        && isValidStation(incoming(), stationId)
+        && incoming().stationId == existing().stationId
+        && incoming().ownerId == existing().ownerId
+        && incoming().ownerEmail == existing().ownerEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isStationAdmin(stationId) || isBootstrappedAdmin())
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'rate', 'debtAlertThreshold', 'phone', 'address',
+            'emergencyPhone', 'delegateName', 'delegatePhone', 'note',
+            'updatedAt', 'updatedBy'
+          ])
+        );
+
+      allow delete: if isValidId(stationId) && (isStationOwner(stationId) || isBootstrappedAdmin());
+
+      // ── Team Members (Master Gate Source of Truth) ──────────────
+      match /members/{memberUid} {
+        allow get: if isValidId(stationId) && isValidId(memberUid) && (
+          (isVerified() && request.auth.uid == memberUid)
+          || isStationFullMember(stationId)
+          || isBootstrappedAdmin()
+        );
+        allow list: if isValidId(stationId) && (
+          (isVerified() && resource.data.uid == request.auth.uid)
+          || isStationFullMember(stationId)
+          || isBootstrappedAdmin()
+        );
+
+        allow create: if isVerified()
+          && isValidId(stationId)
+          && isValidId(memberUid)
+          && isValidStationMember(incoming(), stationId, memberUid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Bootstrapped admin atomically creates their own 'owner' record with a new station
+            (
+              isBootstrappedAdmin()
+              && memberUid == request.auth.uid
+              && incoming().role == 'owner'
+              && incoming().addedBy == request.auth.uid
+              && incoming().email.lower() == authEmail()
+              && existsAfter(/databases/$(database)/documents/stations/$(stationId))
+              && getAfter(/databases/$(database)/documents/stations/$(stationId)).data.ownerId == request.auth.uid
+            )
+            ||
+            // Action 2: Owner / admin adds a member directly (cannot mint 'owner')
+            (
+              (isStationAdmin(stationId) || isBootstrappedAdmin())
+              && incoming().addedBy == request.auth.uid
+              && incoming().role in ['admin', 'editor', 'collector']
+            )
+            ||
+            // Action 3: Invitee atomically accepts a matching verified pending invite in the same batch
+            (
+              memberUid == request.auth.uid
+              && incoming().email.lower() == authEmail()
+              && incoming().role in ['admin', 'editor', 'collector']
+              && stationExists(stationId)
+              && exists(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy))
+              && get(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy)).data.status == 'pending'
+              && get(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy)).data.email == authEmail()
+              && get(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy)).data.role == incoming().role
+              && getAfter(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy)).data.status == 'accepted'
+              && getAfter(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy)).data.acceptedBy == request.auth.uid
+            )
+          );
+
+        allow update: if isVerified()
+          && isValidId(stationId)
+          && isValidId(memberUid)
+          && isValidStationMember(incoming(), stationId, memberUid)
+          && incoming().uid == existing().uid
+          && incoming().stationId == existing().stationId
+          && incoming().createdAt == existing().createdAt
+          && incoming().addedBy == existing().addedBy
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Owner or bootstrapped admin changes another member's role
+            (
+              (isStationOwner(stationId) || isBootstrappedAdmin())
+              && existing().role != 'owner'
+              && incoming().role in ['admin', 'editor', 'collector']
+              && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt'])
+            )
+            ||
+            // Action 2: Member updates only their own displayName
+            (
+              request.auth.uid == memberUid
+              && isStationMember(stationId)
+              && incoming().role == existing().role
+              && incoming().email == existing().email
+              && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isValidId(stationId) && isValidId(memberUid) && (
+          ((isStationAdmin(stationId) || isBootstrappedAdmin()) && existing().role != 'owner')
+          || (isVerified() && request.auth.uid == memberUid && existing().role in ['admin', 'editor'])
+        );
+      }
+
+      // ── Email Invitations (Authorize Any Other Google Account) ──
+      match /invites/{inviteId} {
+        allow get: if isValidId(stationId) && isValidId(inviteId) && (
+          isStationAdmin(stationId)
+          || isBootstrappedAdmin()
+          || (resource != null && isEmailMatch(existing().email))
+        );
+        allow list: if isValidId(stationId) && (
+          isStationAdmin(stationId)
+          || isBootstrappedAdmin()
+          || isEmailMatch(resource.data.email)
+        );
+
+        allow create: if isVerified()
+          && isValidId(stationId)
+          && isValidId(inviteId)
+          && isValidStationInvite(incoming(), stationId)
+          && (isStationAdmin(stationId) || isBootstrappedAdmin())
+          && incoming().status == 'pending'
+          && incoming().invitedBy == request.auth.uid
+          && incoming().acceptedBy == ''
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerified()
+          && isValidId(stationId)
+          && isValidId(inviteId)
+          && isValidStationInvite(incoming(), stationId)
+          && incoming().stationId == existing().stationId
+          && incoming().email == existing().email
+          && incoming().invitedBy == existing().invitedBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Invitee atomically accepts pending invite + creates their own members/{uid} doc
+            (
+              existing().status == 'pending'
+              && isEmailMatch(existing().email)
+              && incoming().status == 'accepted'
+              && incoming().acceptedBy == request.auth.uid
+              && incoming().role == existing().role
+              && incoming().stationName == existing().stationName
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedBy', 'updatedAt'])
+              && existsAfter(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid))
+              && getAfter(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid)).data.role == existing().role
+            )
+            ||
+            // Action 2: Admin revokes/adjusts a pending invite or re-opens a revoked invite (accepted is terminal)
+            (
+              (isStationAdmin(stationId) || isBootstrappedAdmin())
+              && (
+                (existing().status == 'pending' && incoming().status == 'revoked' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+                || (existing().status == 'pending' && incoming().status == 'pending' && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'stationName', 'updatedAt']))
+                || (existing().status == 'revoked' && incoming().status == 'pending' && incoming().acceptedBy == '' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'role', 'acceptedBy', 'updatedAt']))
+              )
+            )
+          );
+
+        allow delete: if isValidId(stationId) && isValidId(inviteId) && (isStationAdmin(stationId) || isBootstrappedAdmin());
+      }
+
+      // ── Synced Station Data Subcollections (Master Gate + Collector RBAC) ──
+      match /customers/{customerId} {
+        allow get: if isValidId(stationId) && isValidId(customerId) && isStationMember(stationId);
+        allow list: if isValidId(stationId) && isStationMember(stationId) && resource.data.stationId == stationId;
+        allow create: if isVerified()
+          && isValidId(stationId)
+          && isValidId(customerId)
+          && isValidCustomer(incoming(), stationId, customerId)
+          && incoming().updatedAt == request.time
+          && isStationFullMember(stationId);
+        allow update: if isVerified()
+          && isValidId(stationId)
+          && isValidId(customerId)
+          && isValidCustomer(incoming(), stationId, customerId)
+          && incoming().id == existing().id
+          && incoming().stationId == existing().stationId
+          && incoming().updatedAt == request.time
+          && (
+            (
+              isStationFullMember(stationId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'accountNo', 'legacyCode', 'phone', 'meterNo', 'address',
+                'subscription', 'previousRead', 'currentRead', 'meter', 'balance',
+                'notes', 'created', 'updatedAt', 'updatedBy'
+              ])
+            )
+            ||
+            // Collectors can ONLY update meter readings and balance during field reading/collection
+            (
+              isStationCollector(stationId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'previousRead', 'currentRead', 'meter', 'balance', 'updatedAt', 'updatedBy'
+              ])
+            )
+          );
+        allow delete: if isValidId(stationId) && isValidId(customerId) && isStationFullMember(stationId);
+      }
+
+      match /bills/{billId} {
+        allow get: if isValidId(stationId) && isValidId(billId) && isStationMember(stationId);
+        allow list: if isValidId(stationId) && isStationMember(stationId) && resource.data.stationId == stationId;
+        allow create: if isVerified()
+          && isValidId(stationId)
+          && isValidId(billId)
+          && isValidBill(incoming(), stationId, billId)
+          && incoming().updatedAt == request.time
+          && isStationMember(stationId);
+        allow update: if isVerified()
+          && isValidId(stationId)
+          && isValidId(billId)
+          && isValidBill(incoming(), stationId, billId)
+          && incoming().id == existing().id
+          && incoming().stationId == existing().stationId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'invoiceNumber', 'accountNo', 'customerId', 'customerName', 'cycle',
+            'previous', 'current', 'units', 'rate', 'energyAmount', 'subscription',
+            'arrears', 'meterNo', 'address', 'amount', 'date', 'updatedAt', 'updatedBy'
+          ])
+          && isStationFullMember(stationId);
+        allow delete: if isValidId(stationId) && isValidId(billId) && isStationFullMember(stationId);
+      }
+
+      match /payments/{paymentId} {
+        allow get: if isValidId(stationId) && isValidId(paymentId) && (
+          isStationFullMember(stationId)
+          || (isStationCollector(stationId) && existing().updatedBy == request.auth.uid)
+        );
+        // Collectors query exclusively their own receipts (single-field index on updatedBy)
+        allow list: if isValidId(stationId) && (
+          (isStationFullMember(stationId) && resource.data.stationId == stationId)
+          || (isStationCollector(stationId) && resource.data.updatedBy == request.auth.uid)
+        );
+        allow create: if isVerified()
+          && isValidId(stationId)
+          && isValidId(paymentId)
+          && isValidPayment(incoming(), stationId, paymentId)
+          && incoming().updatedAt == request.time
+          && isStationMember(stationId);
+        allow update: if isVerified()
+          && isValidId(stationId)
+          && isValidId(paymentId)
+          && isValidPayment(incoming(), stationId, paymentId)
+          && incoming().id == existing().id
+          && incoming().stationId == existing().stationId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'receipt', 'customerId', 'customerName', 'amount', 'date', 'method',
+            'refNo', 'note', 'balanceBefore', 'balanceAfter', 'updatedAt', 'updatedBy'
+          ])
+          && isStationFullMember(stationId);
+        allow delete: if isValidId(stationId) && isValidId(paymentId) && isStationFullMember(stationId);
+      }
+
+      match /accounts/{accountId} {
+        allow get: if isValidId(stationId) && isValidId(accountId) && isStationFullMember(stationId);
+        allow list: if isValidId(stationId) && isStationFullMember(stationId) && resource.data.stationId == stationId;
+        allow create: if isVerified()
+          && isValidId(stationId)
+          && isValidId(accountId)
+          && isValidAccount(incoming(), stationId, accountId)
+          && incoming().updatedAt == request.time
+          && isStationFullMember(stationId);
+        allow update: if isVerified()
+          && isValidId(stationId)
+          && isValidId(accountId)
+          && isValidAccount(incoming(), stationId, accountId)
+          && incoming().id == existing().id
+          && incoming().stationId == existing().stationId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'note', 'created', 'updatedAt', 'updatedBy'
+          ])
+          && isStationFullMember(stationId);
+        allow delete: if isValidId(stationId) && isValidId(accountId) && isStationFullMember(stationId);
+      }
+
+      match /ledger/{entryId} {
+        allow get: if isValidId(stationId) && isValidId(entryId) && isStationFullMember(stationId);
+        allow list: if isValidId(stationId) && isStationFullMember(stationId) && resource.data.stationId == stationId;
+        allow create: if isVerified()
+          && isValidId(stationId)
+          && isValidId(entryId)
+          && isValidLedgerEntry(incoming(), stationId, entryId)
+          && incoming().updatedAt == request.time
+          && isStationFullMember(stationId);
+        allow update: if isVerified()
+          && isValidId(stationId)
+          && isValidId(entryId)
+          && isValidLedgerEntry(incoming(), stationId, entryId)
+          && incoming().id == existing().id
+          && incoming().stationId == existing().stationId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'accountId', 'type', 'amount', 'date', 'note', 'backupKey', 'updatedAt', 'updatedBy'
+          ])
+          && isStationFullMember(stationId);
+        allow delete: if isValidId(stationId) && isValidId(entryId) && isStationFullMember(stationId);
+      }
+
+      match /energy/{recordId} {
+        allow get: if isValidId(stationId) && isValidId(recordId) && isStationFullMember(stationId);
+        allow list: if isValidId(stationId) && isStationFullMember(stationId) && resource.data.stationId == stationId;
+        allow create: if isVerified()
+          && isValidId(stationId)
+          && isValidId(recordId)
+          && isValidEnergyRecord(incoming(), stationId, recordId)
+          && incoming().updatedAt == request.time
+          && isStationFullMember(stationId);
+        allow update: if isVerified()
+          && isValidId(stationId)
+          && isValidId(recordId)
+          && isValidEnergyRecord(incoming(), stationId, recordId)
+          && incoming().id == existing().id
+          && incoming().stationId == existing().stationId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'date', 'production', 'use', 'note', 'updatedAt', 'updatedBy'
+          ])
+          && isStationFullMember(stationId);
+        allow delete: if isValidId(stationId) && isValidId(recordId) && isStationFullMember(stationId);
+      }
+
+      // ── Immutable Append-Only Activity Audit Log (Owner/Admin live oversight) ──
+      match /activity/{logId} {
+        allow get: if isValidId(stationId) && isValidId(logId) && (isStationAdmin(stationId) || isBootstrappedAdmin());
+        allow list: if isValidId(stationId) && (isStationAdmin(stationId) || isBootstrappedAdmin()) && resource.data.stationId == stationId;
+        allow create: if isVerified()
+          && isValidId(stationId)
+          && isValidId(logId)
+          && isStationMember(stationId)
+          && isValidActivityLog(incoming(), stationId, logId)
+          && incoming().actorRole == memberRole(stationId)
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      // ── Solar Power Systems & Readings (Full members only; locked monthly baselines protected) ──
+      match /solarSystems/{systemId} {
+        allow get: if isValidId(stationId) && isValidId(systemId) && isStationFullMember(stationId);
+        allow list: if isValidId(stationId) && isStationFullMember(stationId) && resource.data.stationId == stationId;
+        allow create: if isVerified()
+          && isValidId(stationId)
+          && isValidId(systemId)
+          && isValidSolarSystem(incoming(), stationId, systemId)
+          && incoming().updatedAt == request.time
+          && isStationFullMember(stationId);
+        allow update: if isVerified()
+          && isValidId(stationId)
+          && isValidId(systemId)
+          && isValidSolarSystem(incoming(), stationId, systemId)
+          && incoming().id == existing().id
+          && incoming().stationId == existing().stationId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'capacityKw', 'location', 'note', 'created', 'updatedAt', 'updatedBy'
+          ])
+          && isStationFullMember(stationId);
+        allow delete: if isValidId(stationId) && isValidId(systemId) && isStationFullMember(stationId);
+      }
+
+      match /solarReadings/{readingId} {
+        allow get: if isValidId(stationId) && isValidId(readingId) && isStationFullMember(stationId);
+        allow list: if isValidId(stationId) && isStationFullMember(stationId) && resource.data.stationId == stationId;
+        allow create: if isVerified()
+          && isValidId(stationId)
+          && isValidId(readingId)
+          && isValidSolarReading(incoming(), stationId, readingId)
+          && incoming().updatedAt == request.time
+          && isStationFullMember(stationId);
+        allow update: if isVerified()
+          && isValidId(stationId)
+          && isValidId(readingId)
+          && isValidSolarReading(incoming(), stationId, readingId)
+          && incoming().id == existing().id
+          && incoming().stationId == existing().stationId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'systemId', 'kind', 'cycle', 'date', 'reading', 'locked', 'lockedAt', 'note', 'updatedAt', 'updatedBy'
+          ])
+          && (
+            existing().locked == false
+            || (existing().kind == 'monthly' && incoming().locked == false)
+            || (
+              incoming().systemId == existing().systemId
+              && incoming().kind == existing().kind
+              && incoming().cycle == existing().cycle
+              && incoming().date == existing().date
+              && incoming().reading == existing().reading
+              && incoming().locked == existing().locked
+              && incoming().note == existing().note
+            )
+          )
+          && isStationFullMember(stationId);
+        allow delete: if isValidId(stationId)
+          && isValidId(readingId)
+          && isStationFullMember(stationId)
+          && existing().locked == false;
+      }
+    }
+  }
+}

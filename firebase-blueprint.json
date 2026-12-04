@@ -1,0 +1,481 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile linking an authenticated Google account to its active synced station workspace.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase verified email address of the user",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown in team membership list",
+          "maxLength": 120
+        },
+        "activeStationId": {
+          "type": "string",
+          "description": "Currently selected station ID for automatic sync",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of profile creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update"
+        }
+      },
+      "required": ["uid", "email", "displayName", "activeStationId", "createdAt", "updatedAt"]
+    },
+    "UserStationLink": {
+      "title": "UserStationLink",
+      "description": "Index entry inside a user's private subcollection listing stations they have joined.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "admin", "editor", "collector"]
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "stationId", "stationName", "role", "joinedAt", "updatedAt"]
+    },
+    "Station": {
+      "title": "Station",
+      "description": "Shared electricity station workspace containing station profile and default billing settings.",
+      "type": "object",
+      "properties": {
+        "stationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "rate": {
+          "type": "number",
+          "description": "Default price per kWh"
+        },
+        "debtAlertThreshold": {
+          "type": "number",
+          "description": "High-debt visual warning threshold (0 disables)"
+        },
+        "phone": { "type": "string", "maxLength": 60 },
+        "address": { "type": "string", "maxLength": 200 },
+        "emergencyPhone": { "type": "string", "maxLength": 60 },
+        "delegateName": { "type": "string", "maxLength": 120 },
+        "delegatePhone": { "type": "string", "maxLength": 60 },
+        "note": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        }
+      },
+      "required": [
+        "stationId", "name", "ownerId", "ownerEmail", "rate", "debtAlertThreshold",
+        "phone", "address", "emergencyPhone", "delegateName", "delegatePhone", "note",
+        "createdAt", "updatedAt", "updatedBy"
+      ]
+    },
+    "StationMember": {
+      "title": "StationMember",
+      "description": "Authorized Google account belonging to a shared station workspace.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "admin", "editor", "collector"]
+        },
+        "addedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "stationId", "email", "displayName", "role", "addedBy", "createdAt", "updatedAt"]
+    },
+    "StationInvite": {
+      "title": "StationInvite",
+      "description": "Email invitation authorizing another Google account to join a station workspace.",
+      "type": "object",
+      "properties": {
+        "stationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationName": { "type": "string", "maxLength": 120 },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "editor", "collector"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "revoked"]
+        },
+        "invitedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "acceptedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "stationId", "stationName", "email", "role", "status",
+        "invitedBy", "acceptedBy", "createdAt", "updatedAt"
+      ]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Electricity station subscriber record synced across authorized devices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "accountNo": { "type": "string", "maxLength": 80 },
+        "legacyCode": { "type": "string", "maxLength": 80 },
+        "phone": { "type": "string", "maxLength": 60 },
+        "meterNo": { "type": "string", "maxLength": 80 },
+        "address": { "type": "string", "maxLength": 240 },
+        "subscription": { "type": "number" },
+        "previousRead": { "type": "number" },
+        "currentRead": { "type": "number" },
+        "meter": { "type": "number" },
+        "balance": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 600 },
+        "created": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "id", "stationId", "name", "accountNo", "legacyCode", "phone", "meterNo", "address",
+        "subscription", "previousRead", "currentRead", "meter", "balance", "notes", "created",
+        "updatedAt", "updatedBy"
+      ]
+    },
+    "Bill": {
+      "title": "Bill",
+      "description": "Monthly electricity cycle invoice issued for a subscriber.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceNumber": { "type": "string", "maxLength": 64 },
+        "accountNo": { "type": "string", "maxLength": 80 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 180 },
+        "cycle": { "type": "string", "maxLength": 24 },
+        "previous": { "type": "number" },
+        "current": { "type": "number" },
+        "units": { "type": "number" },
+        "rate": { "type": "number" },
+        "energyAmount": { "type": "number" },
+        "subscription": { "type": "number" },
+        "arrears": { "type": "number" },
+        "meterNo": { "type": "string", "maxLength": 80 },
+        "address": { "type": "string", "maxLength": 240 },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "id", "stationId", "invoiceNumber", "accountNo", "customerId", "customerName", "cycle",
+        "previous", "current", "units", "rate", "energyAmount", "subscription", "arrears",
+        "meterNo", "address", "amount", "date", "updatedAt", "updatedBy"
+      ]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Subscriber payment / receipt record synced across authorized devices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "receipt": { "type": "string", "maxLength": 64 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 180 },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 32 },
+        "method": { "type": "string", "maxLength": 64 },
+        "refNo": { "type": "string", "maxLength": 120 },
+        "note": { "type": "string", "maxLength": 500 },
+        "balanceBefore": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "id", "stationId", "receipt", "customerId", "customerName", "amount", "date",
+        "method", "refNo", "note", "balanceBefore", "balanceAfter", "updatedAt", "updatedBy"
+      ]
+    },
+    "Account": {
+      "title": "Account",
+      "description": "Accounts ledger entity (supplier, partner, internal fund, or counterparty).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "note": { "type": "string", "maxLength": 500 },
+        "created": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": ["id", "stationId", "name", "note", "created", "updatedAt", "updatedBy"]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Individual credit or debit movement in the accounts ledger.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["credit", "debit"] },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "note": { "type": "string", "maxLength": 600 },
+        "backupKey": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "id", "stationId", "accountId", "type", "amount", "date", "note", "backupKey",
+        "updatedAt", "updatedBy"
+      ]
+    },
+    "EnergyRecord": {
+      "title": "EnergyRecord",
+      "description": "Station energy production vs consumption log entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "maxLength": 32 },
+        "production": { "type": "number" },
+        "use": { "type": "number" },
+        "note": { "type": "string", "maxLength": 400 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": ["id", "stationId", "date", "production", "use", "note", "updatedAt", "updatedBy"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable append-only audit entry recording collector and staff meter readings and payment collections.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "enum": ["reading", "payment", "bill_delete", "payment_delete"] },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "actorRole": { "type": "string", "enum": ["owner", "admin", "editor", "collector"] },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 180 },
+        "refNo": { "type": "string", "maxLength": 64 },
+        "amount": { "type": "number" },
+        "summary": { "type": "string", "maxLength": 300 },
+        "date": { "type": "string", "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "clientAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "stationId", "action", "actorUid", "actorEmail", "actorName", "actorRole",
+        "customerId", "customerName", "refNo", "amount", "summary", "date", "clientAt", "createdAt"
+      ]
+    },
+    "SolarSystem": {
+      "title": "SolarSystem",
+      "description": "Named solar power array/system tracked by the electricity station.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "capacityKw": { "type": "number", "description": "Optional nominal solar array capacity in kW" },
+        "location": { "type": "string", "maxLength": 180 },
+        "note": { "type": "string", "maxLength": 400 },
+        "created": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "id", "stationId", "name", "capacityKw", "location", "note", "created",
+        "updatedAt", "updatedBy"
+      ]
+    },
+    "SolarReading": {
+      "title": "SolarReading",
+      "description": "Monthly pinned baseline or daily meter reading for a solar power system.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "systemId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["monthly", "daily"] },
+        "cycle": { "type": "string", "maxLength": 7, "pattern": "^\\d{4}-\\d{2}$" },
+        "date": { "type": "string", "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "reading": { "type": "number" },
+        "locked": { "type": "boolean" },
+        "lockedAt": { "type": "string", "maxLength": 40 },
+        "note": { "type": "string", "maxLength": 400 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "id", "stationId", "systemId", "kind", "cycle", "date", "reading",
+        "locked", "lockedAt", "note", "updatedAt", "updatedBy"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile readable and writable exclusively by the owning user."
+    },
+    "/users/{userId}/stations/{stationId}": {
+      "schema": { "$ref": "#/entities/UserStationLink" },
+      "description": "Private list of stations the user belongs to."
+    },
+    "/stations/{stationId}": {
+      "schema": { "$ref": "#/entities/Station" },
+      "description": "Shared station workspace root document and billing settings."
+    },
+    "/stations/{stationId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/StationMember" },
+      "description": "Authorized Google accounts and their station roles (owner/admin/editor)."
+    },
+    "/stations/{stationId}/invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/StationInvite" },
+      "description": "Pending, accepted, or revoked email invitations for adding other accounts/phones."
+    },
+    "/stations/{stationId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Subscribers belonging to the station."
+    },
+    "/stations/{stationId}/bills/{billId}": {
+      "schema": { "$ref": "#/entities/Bill" },
+      "description": "Monthly electricity cycle bills."
+    },
+    "/stations/{stationId}/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Collection payment receipts."
+    },
+    "/stations/{stationId}/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/Account" },
+      "description": "Accounts ledger directory."
+    },
+    "/stations/{stationId}/ledger/{entryId}": {
+      "schema": { "$ref": "#/entities/LedgerEntry" },
+      "description": "Accounts ledger credit/debit entries."
+    },
+    "/stations/{stationId}/energy/{recordId}": {
+      "schema": { "$ref": "#/entities/EnergyRecord" },
+      "description": "Energy production and consumption logs."
+    },
+    "/stations/{stationId}/activity/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Immutable append-only activity log of meter readings and collections visible to station owners and admins."
+    },
+    "/stations/{stationId}/solarSystems/{systemId}": {
+      "schema": { "$ref": "#/entities/SolarSystem" },
+      "description": "Named solar power systems managed by the station."
+    },
+    "/stations/{stationId}/solarReadings/{readingId}": {
+      "schema": { "$ref": "#/entities/SolarReading" },
+      "description": "Monthly pinned baseline readings and daily production readings for solar systems."
+    }
+  }
+}

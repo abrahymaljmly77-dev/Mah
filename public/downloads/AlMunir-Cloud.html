@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>المنير — فتح التطبيق المرتبط سحابياً</title>
+<meta http-equiv="refresh" content="1;url=https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main">
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:#f2f5f8;color:#0f2c44;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,Arial,sans-serif}
+  .card{width:100%;max-width:440px;background:#fff;border:1px solid #d5dfe9;border-radius:12px;padding:24px;text-align:center}
+  .mark{width:54px;height:54px;border-radius:12px;background:#0f2c44;display:inline-flex;align-items:center;justify-content:center;margin-bottom:12px}
+  h1{margin:0 0 6px;font-size:22px;color:#0f2c44}
+  .sub{margin:0 0 18px;font-size:13.5px;color:#486174;line-height:1.6}
+  .btn{display:block;width:100%;padding:13px 16px;border-radius:9px;background:#0f7653;color:#fff;font-size:15px;font-weight:700;text-decoration:none;border:0;cursor:pointer;margin-bottom:10px}
+  .btn:hover{background:#0b5e42}
+  .btn-sec{background:#eef3f7;color:#0f2c44;border:1px solid #cbd6e2;font-size:13.5px;padding:10px 14px}
+  .url{direction:ltr;word-break:break-all;font-size:11.5px;color:#334155;background:#f8fafc;border:1px solid #dce3ec;border-radius:8px;padding:9px 10px;margin:10px 0 14px}
+  .steps{text-align:right;background:#f8fafc;border:1px solid #dce3ec;border-radius:9px;padding:12px 14px;font-size:12.5px;color:#334155;line-height:1.75;margin-top:14px}
+  .steps b{color:#0f2c44}
+  .steps ol{margin:6px 0 0;padding-right:18px}
+  #msg{font-size:12px;color:#0f7653;font-weight:700;min-height:18px;margin-top:4px}
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="28" height="28"><path d="M13.5 2L4 14h7l-1.5 8L20 10h-7l.5-8z" fill="#e6b655"/></svg>
+    </div>
+    <h1>المنير</h1>
+    <p class="sub">جارٍ فتح نظام إدارة المحطة بالمزامنة السحابية الفورية…</p>
+    <a class="btn" id="openBtn" href="https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main">فتح التطبيق المرتبط سحابياً</a>
+    <button class="btn btn-sec" type="button" id="copyBtn">نسخ الرابط لفتحه في Chrome</button>
+    <div id="msg" role="status"></div>
+    <div class="url" id="urlBox">https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main</div>
+    <div class="steps">
+      <b>طريقة التشغيل والمزامنة على أي هاتف:</b>
+      <ol>
+        <li>افتح الرابط أعلاه في متصفح <b>Chrome</b> (أو Safari للآيفون).</li>
+        <li>اضغط <b>مزامنة الأجهزة ← تسجيل الدخول بحساب Google</b>.</li>
+        <li>لحساب مختلف (مثل محصّل)، أضف بريده أولاً من هاتف الإدارة عبر <b>الإعدادات ← المزامنة والأجهزة</b> وحدد صلاحيته.</li>
+        <li>يمكنك حفظه كأيقونة على الشاشة الرئيسية من قائمة المتصفح (⋮) ← <b>إضافة إلى الشاشة الرئيسية</b>.</li>
+      </ol>
+    </div>
+  </main>
+  <script>
+    const TARGET = 'https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main';
+    document.getElementById('copyBtn').onclick = async () => {
+      const m = document.getElementById('msg');
+      try {
+        await navigator.clipboard.writeText(TARGET);
+        m.textContent = 'تم نسخ الرابط بنجاح';
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(document.getElementById('urlBox'));
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        m.textContent = 'تم تحديد الرابط — اضغط نسخ';
+      }
+    };
+    setTimeout(() => {
+      try { window.location.replace(TARGET); } catch {}
+    }, 900);
+  </script>
+</body>
+</html>

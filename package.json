@@ -1,0 +1,22 @@
+{
+  "name": "almunir-ledger",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js",
+    "build": "node -c server.js && node -c public/sw.js && node -c public/pdf_templates.js && node -c public/thermal_printer.js && node -c public/solar_systems.js && node -c public/auto_backup.js && node -c public/import_excel.js && node -c public/import_accounts.js && node -c public/cloud_sync.js && node -c public/drive_backup.js",
+    "lint": "node -c server.js && node -c public/sw.js && node -c public/pdf_templates.js && node -c public/thermal_printer.js && node -c public/solar_systems.js && node -c public/auto_backup.js && node -c public/import_excel.js && node -c public/import_accounts.js && node -c public/cloud_sync.js && node -c public/drive_backup.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.0.1",
+    "express": "^4.21.2",
+    "pino": "^10.4.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "eslint": "^10.16.0"
+  }
+}

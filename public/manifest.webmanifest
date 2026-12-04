@@ -1,0 +1,35 @@
+{
+  "id": "/",
+  "name": "المنير | نظام إدارة المحطة",
+  "short_name": "المنير",
+  "description": "نظام إدارة محطة الكهرباء ودفتر الحسابات والمشتركين والفواتير والتقارير — يعمل بالإنترنت أو بدونه",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "dir": "rtl",
+  "lang": "ar",
+  "theme_color": "#123b5d",
+  "background_color": "#f2f5f8",
+  "prefer_related_applications": false,
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

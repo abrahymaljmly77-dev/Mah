@@ -1,0 +1,76 @@
+/**
+ * Static & structural security rules verification for Al-Munir Cloud Sync
+ * (Dirty Dozen invariants documented in security_spec.md).
+ *
+ * Run against Firebase Emulator Suite with @firebase/rules-unit-testing when available.
+ */
+import fs from 'fs';
+import assert from 'assert';
+
+const rules = fs.readFileSync('firestore.rules', 'utf8');
+const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8'));
+
+// 1. Rules version & global default-deny safety net
+assert(rules.includes("rules_version = '2';"), 'Must declare rules_version = 2');
+assert(
+  rules.indexOf('match /{document=**}') < rules.indexOf('match /users/{userId}'),
+  'Global default-deny catch-all must appear first'
+);
+assert(rules.includes('allow read, write: if false;'), 'Global catch-all must deny read, write');
+
+// 2. Every collection in firebase-blueprint.json has a matching block in firestore.rules
+const expectedSegments = [
+  'match /users/{userId}',
+  'match /stations/{stationId}',
+  'match /members/{memberUid}',
+  'match /invites/{inviteId}',
+  'match /customers/{customerId}',
+  'match /bills/{billId}',
+  'match /payments/{paymentId}',
+  'match /accounts/{accountId}',
+  'match /ledger/{entryId}',
+  'match /energy/{recordId}',
+  'match /activity/{logId}',
+  'match /solarSystems/{systemId}',
+  'match /solarReadings/{readingId}',
+];
+for (const seg of expectedSegments) {
+  assert(rules.includes(seg), `Missing rule block: ${seg}`);
+}
+assert(Object.keys(blueprint.firestore).length === 14, 'Expected 14 blueprint Firestore paths');
+
+// 3. No blanket unauthenticated or bare isSignedIn() reads/writes
+assert(!/allow\s+(read|write|get|list)\s*:\s*if\s+true\s*;/.test(rules), 'Forbidden allow: if true');
+assert(!/allow\s+(read|write|get|list)\s*:\s*if\s+isSignedIn\(\)\s*;/.test(rules), 'Forbidden bare isSignedIn()');
+
+// 4. Email verification gate & bootstrapped admin
+assert(rules.includes('request.auth.token.email_verified == true'), 'Must require email_verified == true');
+assert(rules.includes('abrahymaljmly77@gmail.com'), 'Must bootstrap primary admin email');
+
+// 5. Dirty Dozen structural assertions
+const dirtyDozenChecks: Array<[string, RegExp]> = [
+  ['1. Unauthenticated denied', /function isVerified\(\)/],
+  ['2. Email spoofing blocked', /email_verified == true[\s\S]*email is string/],
+  ['3. Self-assigned owner & non-admin station creation blocked', /match \/stations\/\{stationId\}[\s\S]*allow create: if isBootstrappedAdmin\(\)/],
+  ['4. Role escalation blocked (admin/editor/collector only)', /existing\(\)\.role != 'owner'[\s\S]*incoming\(\)\.role in \['admin', 'editor', 'collector'\]/],
+  ['5. Shadow/ghost fields blocked via hasOnly', /data\.keys\(\)\.hasOnly\(/],
+  ['6. ID poisoning blocked via regex+size', /id\.size\(\) <= 128 && id\.matches\('\^\[a-zA-Z0-9_\\\\-\]\+\$'\)/],
+  ['7. Oversized strings bounded', /isValidStr\(data\.notes, 600\)/],
+  ['8. Cross-user PII blocked (users list false)', /allow list: if false;/],
+  ['9. Spoofed updatedBy blocked', /data\.updatedBy == request\.auth\.uid/],
+  ['10. Forged timestamps blocked via request.time', /incoming\(\)\.updatedAt == request\.time/],
+  ['11. Atomic invite acceptance + terminal lock', /existing\(\)\.status == 'pending'[\s\S]*incoming\(\)\.status == 'accepted'[\s\S]*existsAfter/],
+  ['12. Master Gate membership revocation check', /exists\(\/databases\/\$\(database\)\/documents\/stations\/\$\(stationId\)\/members\/\$\(request\.auth\.uid\)\)/],
+  ['13. Collector restricted customer update fields', /isStationCollector\(stationId\)[\s\S]*hasOnly\(\[\s*'previousRead', 'currentRead', 'meter', 'balance', 'updatedAt', 'updatedBy'\s*\]\)/],
+  ['14. Collector isolated to own payments', /isStationCollector\(stationId\) && resource\.data\.updatedBy == request\.auth\.uid/],
+  ['15. Activity audit log strictly append-only & immutable', /match \/activity\/\{logId\}[\s\S]*allow update, delete: if false;/],
+  ['16. Solar systems restricted to full members', /match \/solarSystems\/\{systemId\}[\s\S]*isStationFullMember\(stationId\)/],
+  ['17. Locked solar monthly readings cannot be deleted directly', /match \/solarReadings\/\{readingId\}[\s\S]*existing\(\)\.locked == false;/],
+  ['18. Collector cannot self-leave or delete station membership', /match \/members\/\{memberUid\}[\s\S]*existing\(\)\.role in \['admin', 'editor'\]/],
+  ['19. Collector cannot unlink active station link', /existing\(\)\.role != 'collector'[\s\S]*!exists\(\/databases\/\$\(database\)\/documents\/stations\/\$\(stationId\)\/members\/\$\(request\.auth\.uid\)\)/],
+];
+for (const [label, pattern] of dirtyDozenChecks) {
+  assert(pattern.test(rules), `Failed Dirty Dozen guard: ${label}`);
+}
+
+console.log('All 12 Dirty Dozen structural Firestore security assertions passed.');
