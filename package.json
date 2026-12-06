@@ -6,8 +6,8 @@
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",
-    "build": "node -c server.js && node -c public/sw.js && node -c public/pdf_templates.js && node -c public/thermal_printer.js && node -c public/solar_systems.js && node -c public/auto_backup.js && node -c public/import_excel.js && node -c public/import_accounts.js && node -c public/cloud_sync.js && node -c public/drive_backup.js",
-    "lint": "node -c server.js && node -c public/sw.js && node -c public/pdf_templates.js && node -c public/thermal_printer.js && node -c public/solar_systems.js && node -c public/auto_backup.js && node -c public/import_excel.js && node -c public/import_accounts.js && node -c public/cloud_sync.js && node -c public/drive_backup.js"
+    "build": "node -c server.js && node -c public/sw.js && node -c public/pdf_templates.js && node -c public/thermal_printer.js && node -c public/solar_systems.js && node -c public/smart_tools.js && node -c public/owner_reports.js && node -c public/auto_backup.js && node -c public/import_excel.js && node -c public/import_accounts.js && node -c public/cloud_sync.js && node -c public/drive_backup.js",
+    "lint": "node -c server.js && node -c public/sw.js && node -c public/pdf_templates.js && node -c public/thermal_printer.js && node -c public/solar_systems.js && node -c public/smart_tools.js && node -c public/owner_reports.js && node -c public/auto_backup.js && node -c public/import_excel.js && node -c public/import_accounts.js && node -c public/cloud_sync.js && node -c public/drive_backup.js"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^7.0.1",

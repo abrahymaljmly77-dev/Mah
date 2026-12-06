@@ -68,9 +68,15 @@ const dirtyDozenChecks: Array<[string, RegExp]> = [
   ['17. Locked solar monthly readings cannot be deleted directly', /match \/solarReadings\/\{readingId\}[\s\S]*existing\(\)\.locked == false;/],
   ['18. Collector cannot self-leave or delete station membership', /match \/members\/\{memberUid\}[\s\S]*existing\(\)\.role in \['admin', 'editor'\]/],
   ['19. Collector cannot unlink active station link', /existing\(\)\.role != 'collector'[\s\S]*!exists\(\/databases\/\$\(database\)\/documents\/stations\/\$\(stationId\)\/members\/\$\(request\.auth\.uid\)\)/],
+  ['20. Staff password accounts restricted to strict internal domain & password provider', /function isStaffAuthAccount\(\)[\s\S]*st_\[0-9a-f\]\{24\}@almunir-staff\\\\\.app[\s\S]*sign_in_provider == 'password'/],
+  ['21. Email invite acceptance strictly requires verified email', /Action 3: Verified Google invitee[\s\S]*isVerified\(\)/],
+  ['22. Uninvited staff password account cannot write users profile', /match \/users\/\{userId\}[\s\S]*isStaffAuthAccount\(\) && incoming\(\)\.activeStationId\.size\(\) > 0 && isStationMember\(incoming\(\)\.activeStationId\)/],
+  ['23. Customer group code restricted to empty or 1-4', /function isValidGroupCode\(v\)[\s\S]*v in \['', '1', '2', '3', '4'\]/],
+  ['24. Collector customer updates enforced to assignedGroup when set', /isStationCollector\(stationId\)[\s\S]*memberAssignedGroup\(stationId\) == '' \|\| existing\(\)\.get\('group', ''\) == memberAssignedGroup\(stationId\)/],
+  ['25. Invite acceptance preserves admin-set assignedGroup and collectorCode', /incoming\(\)\.get\('assignedGroup', ''\) == get\([\s\S]*incoming\(\)\.get\('collectorCode', ''\) == get\(/],
 ];
 for (const [label, pattern] of dirtyDozenChecks) {
   assert(pattern.test(rules), `Failed Dirty Dozen guard: ${label}`);
 }
 
-console.log('All 12 Dirty Dozen structural Firestore security assertions passed.');
+console.log('All 25 structural Firestore security assertions passed.');

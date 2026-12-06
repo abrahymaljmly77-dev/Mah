@@ -786,17 +786,16 @@
     const visibleSystems =
       filterSys === 'all' ? systems : systems.filter((s) => String(s.id) === String(filterSys));
 
-    // Per-system KPI aggregates
+    // Per-system KPI aggregates & compact single-row table
     let lockedCount = 0;
     let totalPinnedKwh = 0;
     let totalCumProd = 0;
     let totalLatestDayProd = 0;
 
-    const cardsHtml = visibleSystems.map((sys) => {
+    const sysTableRows = visibleSystems.map((sys) => {
       const exactMon = getMonthlyRecord(readings, sys.id, cy);
       const baseInfo = getEffectiveBaseline(readings, sys.id, cy);
       const baseRec = baseInfo.record;
-      const prevMon = getPrevMonthlyRecord(readings, sys.id, cy);
       const sysDaily = computeDailyRows(readings, systems, cy, sys.id);
       const latest = sysDaily.length ? sysDaily[0] : null;
 
@@ -809,65 +808,50 @@
         totalLatestDayProd = round2(totalLatestDayProd + latest.diffFromPrev);
       }
 
-      const monthVsPrev =
-        exactMon && prevMon ? round2(Number(exactMon.reading) - Number(prevMon.reading)) : null;
+      const subMeta = [
+        sys.capacityKw ? `${fmtNum(sys.capacityKw)} kW` : '',
+        sys.location || '',
+      ]
+        .filter(Boolean)
+        .map(escHtml)
+        .join(' · ');
 
-      let baselineBoxHtml = '';
+      const nameCell = `
+        <button type="button" class="solar-name-link" onclick="AlmunirSolar.setSystemFilter(${jsArg(sys.id)},true)" title="عرض قراءات هذه المنظومة فقط">${escHtml(sys.name)}</button>
+        ${subMeta ? `<div class="muted" style="font-size:11px">${subMeta}</div>` : ''}
+      `;
+
+      let baseCell = '';
       if (exactMon && exactMon.locked) {
-        baselineBoxHtml = `
-          <div class="solar-base-box is-locked">
-            <div class="solar-base-head">
-              <span class="solar-base-title">القراءة الشهرية (${escHtml(cycleLabel(cy))})</span>
-              <span class="solar-badge locked">${LOCK_SVG} مثبّتة</span>
-            </div>
-            <div class="solar-base-val num">${fmtKwh(exactMon.reading)}</div>
-            <div class="solar-base-meta">
-              <span>تاريخ: <b class="num">${escHtml(exactMon.date)}</b></span>
-              ${monthVsPrev !== null ? ` · عن ${escHtml(prevMon.cycle)}: <b class="num">${fmtSignedKwh(monthVsPrev)}</b>` : ''}
-              ${exactMon.note ? `<br>${escHtml(exactMon.note)}` : ''}
-            </div>
-            <div class="actions" style="margin-top:8px">
-              <button type="button" class="small secondary" onclick="AlmunirSolar.openUnlockModal(${jsArg(exactMon.id)})">فك التثبيت</button>
-            </div>
+        baseCell = `
+          <div class="solar-cell-inline">
+            <b class="num navy">${fmtKwh(exactMon.reading)}</b>
+            <span class="solar-badge locked">${LOCK_SVG} مثبّتة</span>
+            <button type="button" class="small secondary solar-mini-btn" onclick="AlmunirSolar.openUnlockModal(${jsArg(exactMon.id)})" title="فك تثبيت القراءة">فك</button>
           </div>
+          <div class="muted num" style="font-size:10.5px">${escHtml(exactMon.date)}</div>
         `;
       } else if (exactMon) {
-        baselineBoxHtml = `
-          <div class="solar-base-box is-draft">
-            <div class="solar-base-head">
-              <span class="solar-base-title">القراءة الشهرية (${escHtml(cycleLabel(cy))})</span>
-              <span class="solar-badge draft">${UNLOCK_SVG} مسودة — غير مثبّتة</span>
-            </div>
-            <div class="solar-base-val num">${fmtKwh(exactMon.reading)}</div>
-            <div class="solar-base-meta">
-              <span>تاريخ: <b class="num">${escHtml(exactMon.date)}</b></span>
-              ${exactMon.note ? ` · ${escHtml(exactMon.note)}` : ''}
-            </div>
-            <div class="actions" style="margin-top:8px">
-              <button type="button" class="small good" onclick="AlmunirSolar.pinMonthly(${jsArg(exactMon.id)})">تثبيت القراءة</button>
-              <button type="button" class="small secondary" onclick="AlmunirSolar.openMonthlyModal(${jsArg(sys.id)},${jsArg(cy)})">تعديل</button>
-              <button type="button" class="small danger" onclick="AlmunirSolar.deleteMonthlyDraft(${jsArg(exactMon.id)})">حذف</button>
-            </div>
+        baseCell = `
+          <div class="solar-cell-inline">
+            <b class="num">${fmtKwh(exactMon.reading)}</b>
+            <span class="solar-badge draft">${UNLOCK_SVG} مسودة</span>
+            <button type="button" class="small good solar-mini-btn" onclick="AlmunirSolar.pinMonthly(${jsArg(exactMon.id)})">تثبيت</button>
+            <button type="button" class="small secondary solar-mini-btn" onclick="AlmunirSolar.openMonthlyModal(${jsArg(sys.id)},${jsArg(cy)})">تعديل</button>
           </div>
         `;
       } else {
-        baselineBoxHtml = `
-          <div class="solar-base-box is-empty">
-            <div class="solar-base-head">
-              <span class="solar-base-title">القراءة الشهرية (${escHtml(cycleLabel(cy))})</span>
-              <span class="solar-badge empty">غير مسجّلة</span>
-            </div>
-            <p class="muted" style="margin:6px 0 8px;font-size:12px">
-              ${
-                baseRec
-                  ? `يُحتسب الفارق مؤقتاً من قراءة ${escHtml(baseRec.cycle)} (${fmtKwh(baseRec.reading)}).`
-                  : `أدخل وثبّت قراءة بداية شهر ${escHtml(cycleLabel(cy))} لاحتساب فوارق الإنتاج اليومية.`
-              }
-            </p>
-            <button type="button" class="small good" onclick="AlmunirSolar.openMonthlyModal(${jsArg(sys.id)},${jsArg(cy)})">+ إدخال وتثبيت القراءة الشهرية</button>
+        baseCell = `
+          <div class="solar-cell-inline">
+            <button type="button" class="small good solar-mini-btn" onclick="AlmunirSolar.openMonthlyModal(${jsArg(sys.id)},${jsArg(cy)})">+ تثبيت الشهر</button>
+            ${baseRec ? `<span class="muted num" style="font-size:10.5px">مؤقت: ${fmtNum(baseRec.reading)}</span>` : '<span class="solar-badge empty">غير مسجّلة</span>'}
           </div>
         `;
       }
+
+      const latestCell = latest
+        ? `<b class="num">${fmtKwh(latest.reading)}</b><div class="muted num" style="font-size:10.5px">${escHtml(latest.date)}</div>`
+        : '<span class="muted">—</span>';
 
       const cumDiffTxt =
         latest && latest.diffFromBaseline !== null ? fmtSignedKwh(latest.diffFromBaseline) : '—';
@@ -878,51 +862,23 @@
             : 'green'
           : 'muted';
       const dayDiffTxt =
-        latest && latest.diffFromPrev !== null ? fmtSignedKwh(latest.diffFromPrev) : '—';
+        latest && latest.diffFromPrev !== null ? fmtSignedKwh(latest.diffFromPrev) : '';
 
-      return `
-        <article class="solar-card">
-          <div class="solar-card-head">
-            <div class="solar-card-title-wrap">
-              <span class="solar-icon">${SUN_SVG}</span>
-              <div>
-                <h3 class="solar-card-name">${escHtml(sys.name)}</h3>
-                <div class="muted" style="font-size:11.5px">
-                  ${[sys.capacityKw ? `${fmtNum(sys.capacityKw)} kW` : '', sys.location || ''].filter(Boolean).map(escHtml).join(' · ') || 'منظومة طاقة شمسية'}
-                </div>
-              </div>
-            </div>
-            <div class="btn-row-act">
-              <button type="button" class="small secondary" onclick="AlmunirSolar.openSystemModal(${jsArg(sys.id)})">تسمية / تعديل</button>
-              <button type="button" class="small danger" onclick="AlmunirSolar.deleteSystem(${jsArg(sys.id)})">حذف</button>
-            </div>
-          </div>
-          ${baselineBoxHtml}
-          <div class="solar-metrics">
-            <div>
-              <small>آخر قراءة يومية</small>
-              <b class="num">${latest ? fmtKwh(latest.reading) : '—'}</b>
-              <span class="muted num" style="font-size:10.5px;display:block">${latest ? escHtml(latest.date) : 'لا توجد قراءة'}</span>
-            </div>
-            <div>
-              <small>الفارق من المثبّتة</small>
-              <b class="num ${cumDiffCls}">${cumDiffTxt}</b>
-              <span class="muted" style="font-size:10.5px;display:block">${sysDaily.length} قراءة يومية</span>
-            </div>
-            <div>
-              <small>فارق آخر يوم</small>
-              <b class="num blue">${dayDiffTxt}</b>
-              <span class="muted" style="font-size:10.5px;display:block">عن السابقة</span>
-            </div>
-          </div>
-          ${sys.note ? `<p class="muted" style="margin:8px 0 0;font-size:11.5px">${escHtml(sys.note)}</p>` : ''}
-          <div class="actions" style="margin-top:10px;padding-top:9px;border-top:1px solid var(--line)">
-            <button type="button" class="small good" onclick="AlmunirSolar.openDailyModal(${jsArg(sys.id)})">+ قراءة يومية</button>
-            <button type="button" class="small secondary" onclick="AlmunirSolar.setSystemFilter(${jsArg(sys.id)},true)">القراءات اليومية</button>
-            <button type="button" class="small secondary" onclick="AlmunirSolar.openSystemHistoryModal(${jsArg(sys.id)})">سجل الأشهر</button>
-          </div>
-        </article>
+      const diffCell = `
+        <b class="num ${cumDiffCls}">${cumDiffTxt}</b>
+        <div class="muted num" style="font-size:10.5px">${dayDiffTxt ? `آخر يوم: ${dayDiffTxt}` : `${sysDaily.length} قراءة`}</div>
       `;
+
+      const actCell = `
+        <div class="btn-row-act">
+          <button type="button" class="small good" onclick="AlmunirSolar.openDailyModal(${jsArg(sys.id)})">+ يومي</button>
+          <button type="button" class="small secondary" onclick="AlmunirSolar.openSystemHistoryModal(${jsArg(sys.id)})">الأشهر</button>
+          <button type="button" class="small secondary" onclick="AlmunirSolar.openSystemModal(${jsArg(sys.id)})">تعديل</button>
+          <button type="button" class="small danger" onclick="AlmunirSolar.deleteSystem(${jsArg(sys.id)})">حذف</button>
+        </div>
+      `;
+
+      return [nameCell, baseCell, latestCell, diffCell, actCell];
     });
 
     const allDailyRows = computeDailyRows(readings, systems, cy, filterSys);
@@ -930,39 +886,35 @@
     if (kpiEl) {
       kpiEl.innerHTML = `
         <div class="kpi-card">
-          <small>المنظومات الشمسية</small>
-          <strong>${visibleSystems.length.toLocaleString('en-US')}</strong>
-          <div class="kpi-note">${lockedCount} من ${visibleSystems.length} مثبّتة لـ ${escHtml(cycleLabel(cy))}</div>
+          <small>المنظومات (${escHtml(cycleLabel(cy))})</small>
+          <strong>${visibleSystems.length.toLocaleString('en-US')} <span class="muted" style="font-size:12px;font-weight:600">(${lockedCount} مثبّتة)</span></strong>
         </div>
         <div class="kpi-card tone-blue">
-          <small>مجموع القراءات المثبّتة</small>
+          <small>مجموع المثبّتة</small>
           <strong class="num">${fmtKwh(totalPinnedKwh)}</strong>
-          <div class="kpi-note">المرجع الشهري (${escHtml(cy)})</div>
         </div>
         <div class="kpi-card tone-green">
           <small>الإنتاج منذ التثبيت</small>
           <strong class="num">${fmtKwh(totalCumProd)}</strong>
-          <div class="kpi-note">مجموع الفوارق عن القراءة المثبّتة</div>
-        </div>
-        <div class="kpi-card">
-          <small>آخر إنتاج يومي مسجّل</small>
-          <strong class="num">${fmtKwh(totalLatestDayProd)}</strong>
-          <div class="kpi-note">${allDailyRows.length} قراءة يومية في الشهر</div>
+          <div class="kpi-note">آخر يوم: ${fmtKwh(totalLatestDayProd)} · ${allDailyRows.length} قراءة</div>
         </div>
       `;
     }
 
     if (!systems.length) {
       gridEl.innerHTML = `
-        <div class="empty" style="grid-column:1/-1">
-          <p>لا توجد منظومات شمسية مسجّلة بعد. أضف أول منظومة وسمّها ثم ثبّت قراءتها الشهرية لمتابعة الإنتاج اليومي تلقائياً.</p>
+        <div class="empty">
+          <p>لا توجد منظومات شمسية بعد.</p>
           <div class="actions" style="justify-content:center">
-            <button type="button" class="good" onclick="AlmunirSolar.openSystemModal()">+ إضافة أول منظومة شمسية</button>
+            <button type="button" class="good small" onclick="AlmunirSolar.openSystemModal()">+ إضافة منظومة</button>
           </div>
         </div>
       `;
     } else {
-      gridEl.innerHTML = cardsHtml.join('');
+      gridEl.innerHTML = table(
+        ['المنظومة', `المرجع الشهري (${escHtml(cy)})`, 'آخر قراءة', 'الفارق من المثبّتة', 'إجراءات'],
+        sysTableRows
+      );
     }
 
     // Search filter for daily readings table
@@ -977,12 +929,12 @@
 
     if (shownDaily.length) {
       dailyEl.innerHTML = table(
-        ['التاريخ', 'المنظومة', 'القراءة اليومية', 'القراءة المثبّتة', 'الفارق من المثبّتة', 'فارق اليوم (عن السابقة)', 'ملاحظات', 'الإجراءات'],
+        ['التاريخ', 'المنظومة', 'القراءة', 'المثبّتة', 'من المثبّتة', 'فارق اليوم', 'إجراء'],
         shownDaily.map((r) => {
           const baseCell =
             r.baselineValue !== null
-              ? `<span class="num">${fmtKwh(r.baselineValue)}</span>${r.baselineLocked ? ` <span class="solar-inline-lock" title="قراءة مثبّتة">${LOCK_SVG}</span>` : ' <span class="muted" style="font-size:10.5px">(مسودة)</span>'}${r.baselineFallback ? `<br><span class="muted num" style="font-size:10.5px">من ${escHtml(r.baselineCycle)}</span>` : ''}`
-              : '<span class="amber" style="font-size:11.5px">غير مثبّتة</span>';
+              ? `<span class="num">${fmtNum(r.baselineValue)}</span>${r.baselineLocked ? ` <span class="solar-inline-lock" title="مثبّتة">${LOCK_SVG}</span>` : ''}${r.baselineFallback ? `<span class="muted num" style="font-size:10px;display:block">من ${escHtml(r.baselineCycle)}</span>` : ''}`
+              : '<span class="amber" style="font-size:11px">—</span>';
           const diffBaseCell =
             r.diffFromBaseline !== null
               ? `<b class="num ${r.diffFromBaseline < 0 ? 'red' : 'green'}">${fmtSignedKwh(r.diffFromBaseline)}</b>`
@@ -993,30 +945,36 @@
               : '—';
           return [
             `<span class="num">${escHtml(r.date)}</span>`,
-            `<b>${escHtml(r.systemName)}</b>`,
-            `<b class="num navy">${fmtKwh(r.reading)}</b>`,
+            `<b>${escHtml(r.systemName)}</b>${r.note ? `<div class="muted" style="font-size:10.5px">${escHtml(r.note)}</div>` : ''}`,
+            `<b class="num navy">${fmtNum(r.reading)}</b>`,
             baseCell,
             diffBaseCell,
             diffDayCell,
-            escHtml(r.note || '—'),
             `<div class="btn-row-act"><button type="button" class="small secondary" onclick="AlmunirSolar.openDailyModal(${jsArg(r.systemId)},${jsArg(r.id)})">تعديل</button><button type="button" class="small danger" onclick="AlmunirSolar.deleteDaily(${jsArg(r.id)})">حذف</button></div>`,
           ];
         })
       );
     } else {
       dailyEl.innerHTML = `
-        <div class="empty">
-          <p>${allDailyRows.length ? 'لا توجد قراءات مطابقة للبحث.' : `لا توجد قراءات يومية مسجّلة لشهر ${escHtml(cycleLabel(cy))} بعد.`}</p>
+        <div class="empty" style="padding:14px">
+          <p style="margin:0 0 8px">${allDailyRows.length ? 'لا توجد قراءات مطابقة.' : `لا توجد قراءات يومية لشهر ${escHtml(cycleLabel(cy))}.`}</p>
           ${
             systems.length && !allDailyRows.length
-              ? '<div class="actions" style="justify-content:center"><button type="button" class="good small" onclick="AlmunirSolar.openDailyModal()">+ تسجيل أول قراءة يومية</button></div>'
+              ? '<button type="button" class="good small" onclick="AlmunirSolar.openDailyModal()">+ قراءة يومية</button>'
               : ''
           }
         </div>
       `;
     }
 
-    // All monthly pinned readings table (compact overview)
+    // All monthly pinned readings count + table inside collapsible panel
+    const monCountEl = document.getElementById('solarMonthlyCount');
+    if (monCountEl) {
+      const cnt = readings.filter(
+        (r) => r.kind === 'monthly' && (filterSys === 'all' || String(r.systemId) === String(filterSys))
+      ).length;
+      monCountEl.textContent = String(cnt);
+    }
     if (histEl) {
       const sysMap = new Map(systems.map((s) => [String(s.id), s.name]));
       const monthlyAll = readings

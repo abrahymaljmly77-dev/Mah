@@ -19,6 +19,17 @@ service cloud.firestore {
         && request.auth.token.email.size() > 0;
     }
 
+    function isStaffAuthAccount() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower().matches('^st_[0-9a-f]{24}@almunir-staff\\.app$')
+        && request.auth.token.firebase.sign_in_provider == 'password';
+    }
+
+    function isAuthenticUser() {
+      return isVerified() || isStaffAuthAccount();
+    }
+
     function authEmail() {
       return request.auth.token.email.lower();
     }
@@ -57,13 +68,21 @@ service cloud.firestore {
     }
 
     function isStationMember(stationId) {
-      return isVerified()
+      return isAuthenticUser()
         && stationExists(stationId)
         && exists(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid));
     }
 
     function memberRole(stationId) {
       return get(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid)).data.role;
+    }
+
+    function memberAssignedGroup(stationId) {
+      return get(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid)).data.get('assignedGroup', '');
+    }
+
+    function isValidGroupCode(v) {
+      return v is string && v in ['', '1', '2', '3', '4'];
     }
 
     function isStationAdmin(stationId) {
@@ -149,7 +168,10 @@ service cloud.firestore {
 
     function isValidStationMember(data, stationId, memberUid) {
       return data.keys().hasAll(['uid', 'stationId', 'email', 'displayName', 'role', 'addedBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'stationId', 'email', 'displayName', 'role', 'addedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'stationId', 'email', 'displayName', 'role', 'assignedGroup', 'collectorCode',
+          'addedBy', 'createdAt', 'updatedAt'
+        ])
         && isValidId(data.uid)
         && data.uid == memberUid
         && isValidId(data.stationId)
@@ -157,6 +179,8 @@ service cloud.firestore {
         && isNonEmptyStr(data.email, 200)
         && isValidStr(data.displayName, 120)
         && data.role in ['owner', 'admin', 'editor', 'collector']
+        && (!('assignedGroup' in data) || isValidGroupCode(data.assignedGroup))
+        && (!('collectorCode' in data) || isValidStr(data.collectorCode, 24))
         && isValidId(data.addedBy)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -168,7 +192,7 @@ service cloud.firestore {
           'invitedBy', 'acceptedBy', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'stationId', 'stationName', 'email', 'role', 'status',
+          'stationId', 'stationName', 'email', 'role', 'assignedGroup', 'collectorCode', 'status',
           'invitedBy', 'acceptedBy', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.stationId)
@@ -177,6 +201,8 @@ service cloud.firestore {
         && isNonEmptyStr(data.email, 200)
         && data.email == data.email.lower()
         && data.role in ['admin', 'editor', 'collector']
+        && (!('assignedGroup' in data) || isValidGroupCode(data.assignedGroup))
+        && (!('collectorCode' in data) || isValidStr(data.collectorCode, 24))
         && data.status in ['pending', 'accepted', 'revoked']
         && isValidId(data.invitedBy)
         && isValidStr(data.acceptedBy, 128)
@@ -192,7 +218,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'stationId', 'name', 'accountNo', 'legacyCode', 'phone', 'meterNo', 'address',
-          'subscription', 'previousRead', 'currentRead', 'meter', 'balance', 'notes', 'created',
+          'group', 'subscription', 'previousRead', 'currentRead', 'meter', 'balance', 'notes', 'created',
           'updatedAt', 'updatedBy'
         ])
         && isValidId(data.id) && data.id == customerId
@@ -203,6 +229,7 @@ service cloud.firestore {
         && isValidStr(data.phone, 60)
         && isValidStr(data.meterNo, 80)
         && isValidStr(data.address, 240)
+        && (!('group' in data) || isValidGroupCode(data.group))
         && isFiniteNum(data.subscription) && data.subscription >= 0 && data.subscription <= 1000000000
         && isFiniteNum(data.previousRead) && data.previousRead >= 0
         && isFiniteNum(data.currentRead) && data.currentRead >= 0
@@ -254,7 +281,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'stationId', 'receipt', 'customerId', 'customerName', 'amount', 'date',
-          'method', 'refNo', 'note', 'balanceBefore', 'balanceAfter', 'updatedAt', 'updatedBy'
+          'method', 'refNo', 'note', 'balanceBefore', 'balanceAfter',
+          'collectorCode', 'collectorName', 'collectorGroup', 'updatedAt', 'updatedBy'
         ])
         && isValidId(data.id) && data.id == paymentId
         && isValidId(data.stationId) && data.stationId == stationId
@@ -268,6 +296,9 @@ service cloud.firestore {
         && isValidStr(data.note, 500)
         && isFiniteNum(data.balanceBefore)
         && isFiniteNum(data.balanceAfter)
+        && (!('collectorCode' in data) || isValidStr(data.collectorCode, 24))
+        && (!('collectorName' in data) || isValidStr(data.collectorName, 120))
+        && (!('collectorGroup' in data) || isValidGroupCode(data.collectorGroup))
         && data.updatedAt is timestamp
         && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid;
     }
@@ -390,15 +421,21 @@ service cloud.firestore {
 
     // ── Private User Profiles (Strict PII Isolation) ──────────────
     match /users/{userId} {
-      allow get: if isVerified() && isValidId(userId) && request.auth.uid == userId;
+      allow get: if isAuthenticUser() && isValidId(userId) && request.auth.uid == userId;
       allow list: if false;
-      allow create: if isVerified()
+      allow create: if (
+          isVerified()
+          || (isStaffAuthAccount() && incoming().activeStationId.size() > 0 && isStationMember(incoming().activeStationId))
+        )
         && isValidId(userId)
         && request.auth.uid == userId
         && isValidUserProfile(incoming(), userId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerified()
+      allow update: if (
+          isVerified()
+          || (isStaffAuthAccount() && incoming().activeStationId.size() > 0 && isStationMember(incoming().activeStationId))
+        )
         && isValidId(userId)
         && request.auth.uid == userId
         && isValidUserProfile(incoming(), userId)
@@ -406,12 +443,12 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'activeStationId', 'email', 'updatedAt']);
-      allow delete: if isVerified() && isValidId(userId) && request.auth.uid == userId;
+      allow delete: if isAuthenticUser() && isValidId(userId) && request.auth.uid == userId;
 
       match /stations/{stationId} {
-        allow get: if isVerified() && isValidId(userId) && isValidId(stationId) && request.auth.uid == userId;
-        allow list: if isVerified() && isValidId(userId) && request.auth.uid == userId && resource.data.userId == request.auth.uid;
-        allow create: if isVerified()
+        allow get: if isAuthenticUser() && isValidId(userId) && isValidId(stationId) && request.auth.uid == userId;
+        allow list: if isAuthenticUser() && isValidId(userId) && request.auth.uid == userId && resource.data.userId == request.auth.uid;
+        allow create: if isAuthenticUser()
           && isValidId(userId)
           && isValidId(stationId)
           && request.auth.uid == userId
@@ -420,7 +457,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && existsAfter(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid))
           && incoming().role == getAfter(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid)).data.role;
-        allow update: if isVerified()
+        allow update: if isAuthenticUser()
           && isValidId(userId)
           && isValidId(stationId)
           && request.auth.uid == userId
@@ -432,7 +469,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'role', 'updatedAt'])
           && exists(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid))
           && incoming().role == memberRole(stationId);
-        allow delete: if isVerified()
+        allow delete: if isAuthenticUser()
           && isValidId(userId)
           && isValidId(stationId)
           && request.auth.uid == userId
@@ -458,7 +495,7 @@ service cloud.firestore {
         && existsAfter(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid))
         && getAfter(/databases/$(database)/documents/stations/$(stationId)/members/$(request.auth.uid)).data.role == 'owner';
 
-      allow update: if isVerified()
+      allow update: if isAuthenticUser()
         && isValidId(stationId)
         && isValidStation(incoming(), stationId)
         && incoming().stationId == existing().stationId
@@ -480,17 +517,17 @@ service cloud.firestore {
       // ── Team Members (Master Gate Source of Truth) ──────────────
       match /members/{memberUid} {
         allow get: if isValidId(stationId) && isValidId(memberUid) && (
-          (isVerified() && request.auth.uid == memberUid)
+          (isAuthenticUser() && request.auth.uid == memberUid)
           || isStationFullMember(stationId)
           || isBootstrappedAdmin()
         );
         allow list: if isValidId(stationId) && (
-          (isVerified() && resource.data.uid == request.auth.uid)
+          (isAuthenticUser() && resource.data.uid == request.auth.uid)
           || isStationFullMember(stationId)
           || isBootstrappedAdmin()
         );
 
-        allow create: if isVerified()
+        allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(memberUid)
           && isValidStationMember(incoming(), stationId, memberUid)
@@ -515,9 +552,10 @@ service cloud.firestore {
               && incoming().role in ['admin', 'editor', 'collector']
             )
             ||
-            // Action 3: Invitee atomically accepts a matching verified pending invite in the same batch
+            // Action 3: Verified Google invitee atomically accepts a matching pending invite in the same batch
             (
-              memberUid == request.auth.uid
+              isVerified()
+              && memberUid == request.auth.uid
               && incoming().email.lower() == authEmail()
               && incoming().role in ['admin', 'editor', 'collector']
               && stationExists(stationId)
@@ -525,12 +563,14 @@ service cloud.firestore {
               && get(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy)).data.status == 'pending'
               && get(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy)).data.email == authEmail()
               && get(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy)).data.role == incoming().role
+              && incoming().get('assignedGroup', '') == get(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy)).data.get('assignedGroup', '')
+              && incoming().get('collectorCode', '') == get(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy)).data.get('collectorCode', '')
               && getAfter(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy)).data.status == 'accepted'
               && getAfter(/databases/$(database)/documents/stations/$(stationId)/invites/$(incoming().addedBy)).data.acceptedBy == request.auth.uid
             )
           );
 
-        allow update: if isVerified()
+        allow update: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(memberUid)
           && isValidStationMember(incoming(), stationId, memberUid)
@@ -540,12 +580,21 @@ service cloud.firestore {
           && incoming().addedBy == existing().addedBy
           && incoming().updatedAt == request.time
           && (
-            // Action 1: Owner or bootstrapped admin changes another member's role
+            // Action 1: Owner or bootstrapped admin changes another member's role and/or collector assignment
             (
               (isStationOwner(stationId) || isBootstrappedAdmin())
               && existing().role != 'owner'
               && incoming().role in ['admin', 'editor', 'collector']
-              && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'assignedGroup', 'collectorCode', 'updatedAt'])
+            )
+            ||
+            // Action 1b: Station admin updates collector group / code without modifying role
+            (
+              (isStationAdmin(stationId) || isBootstrappedAdmin())
+              && incoming().role == existing().role
+              && incoming().email == existing().email
+              && (existing().role != 'owner' || request.auth.uid == memberUid || isBootstrappedAdmin())
+              && incoming().diff(existing()).affectedKeys().hasOnly(['assignedGroup', 'collectorCode', 'updatedAt'])
             )
             ||
             // Action 2: Member updates only their own displayName
@@ -560,7 +609,7 @@ service cloud.firestore {
 
         allow delete: if isValidId(stationId) && isValidId(memberUid) && (
           ((isStationAdmin(stationId) || isBootstrappedAdmin()) && existing().role != 'owner')
-          || (isVerified() && request.auth.uid == memberUid && existing().role in ['admin', 'editor'])
+          || (isAuthenticUser() && request.auth.uid == memberUid && existing().role in ['admin', 'editor'])
         );
       }
 
@@ -577,7 +626,7 @@ service cloud.firestore {
           || isEmailMatch(resource.data.email)
         );
 
-        allow create: if isVerified()
+        allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(inviteId)
           && isValidStationInvite(incoming(), stationId)
@@ -588,7 +637,7 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
 
-        allow update: if isVerified()
+        allow update: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(inviteId)
           && isValidStationInvite(incoming(), stationId)
@@ -598,9 +647,10 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Action 1: Invitee atomically accepts pending invite + creates their own members/{uid} doc
+            // Action 1: Verified Google invitee atomically accepts pending invite + creates their own members/{uid} doc
             (
-              existing().status == 'pending'
+              isVerified()
+              && existing().status == 'pending'
               && isEmailMatch(existing().email)
               && incoming().status == 'accepted'
               && incoming().acceptedBy == request.auth.uid
@@ -616,8 +666,8 @@ service cloud.firestore {
               (isStationAdmin(stationId) || isBootstrappedAdmin())
               && (
                 (existing().status == 'pending' && incoming().status == 'revoked' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
-                || (existing().status == 'pending' && incoming().status == 'pending' && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'stationName', 'updatedAt']))
-                || (existing().status == 'revoked' && incoming().status == 'pending' && incoming().acceptedBy == '' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'role', 'acceptedBy', 'updatedAt']))
+                || (existing().status == 'pending' && incoming().status == 'pending' && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'assignedGroup', 'collectorCode', 'stationName', 'updatedAt']))
+                || (existing().status == 'revoked' && incoming().status == 'pending' && incoming().acceptedBy == '' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'role', 'assignedGroup', 'collectorCode', 'acceptedBy', 'updatedAt']))
               )
             )
           );
@@ -629,13 +679,13 @@ service cloud.firestore {
       match /customers/{customerId} {
         allow get: if isValidId(stationId) && isValidId(customerId) && isStationMember(stationId);
         allow list: if isValidId(stationId) && isStationMember(stationId) && resource.data.stationId == stationId;
-        allow create: if isVerified()
+        allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(customerId)
           && isValidCustomer(incoming(), stationId, customerId)
           && incoming().updatedAt == request.time
           && isStationFullMember(stationId);
-        allow update: if isVerified()
+        allow update: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(customerId)
           && isValidCustomer(incoming(), stationId, customerId)
@@ -646,15 +696,16 @@ service cloud.firestore {
             (
               isStationFullMember(stationId)
               && incoming().diff(existing()).affectedKeys().hasOnly([
-                'name', 'accountNo', 'legacyCode', 'phone', 'meterNo', 'address',
+                'name', 'accountNo', 'legacyCode', 'phone', 'meterNo', 'address', 'group',
                 'subscription', 'previousRead', 'currentRead', 'meter', 'balance',
                 'notes', 'created', 'updatedAt', 'updatedBy'
               ])
             )
             ||
-            // Collectors can ONLY update meter readings and balance during field reading/collection
+            // Collectors can ONLY update meter readings and balance for their assigned group (or all if unassigned)
             (
               isStationCollector(stationId)
+              && (memberAssignedGroup(stationId) == '' || existing().get('group', '') == memberAssignedGroup(stationId))
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'previousRead', 'currentRead', 'meter', 'balance', 'updatedAt', 'updatedBy'
               ])
@@ -666,13 +717,13 @@ service cloud.firestore {
       match /bills/{billId} {
         allow get: if isValidId(stationId) && isValidId(billId) && isStationMember(stationId);
         allow list: if isValidId(stationId) && isStationMember(stationId) && resource.data.stationId == stationId;
-        allow create: if isVerified()
+        allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(billId)
           && isValidBill(incoming(), stationId, billId)
           && incoming().updatedAt == request.time
           && isStationMember(stationId);
-        allow update: if isVerified()
+        allow update: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(billId)
           && isValidBill(incoming(), stationId, billId)
@@ -698,13 +749,13 @@ service cloud.firestore {
           (isStationFullMember(stationId) && resource.data.stationId == stationId)
           || (isStationCollector(stationId) && resource.data.updatedBy == request.auth.uid)
         );
-        allow create: if isVerified()
+        allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(paymentId)
           && isValidPayment(incoming(), stationId, paymentId)
           && incoming().updatedAt == request.time
           && isStationMember(stationId);
-        allow update: if isVerified()
+        allow update: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(paymentId)
           && isValidPayment(incoming(), stationId, paymentId)
@@ -713,7 +764,8 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'receipt', 'customerId', 'customerName', 'amount', 'date', 'method',
-            'refNo', 'note', 'balanceBefore', 'balanceAfter', 'updatedAt', 'updatedBy'
+            'refNo', 'note', 'balanceBefore', 'balanceAfter',
+            'collectorCode', 'collectorName', 'collectorGroup', 'updatedAt', 'updatedBy'
           ])
           && isStationFullMember(stationId);
         allow delete: if isValidId(stationId) && isValidId(paymentId) && isStationFullMember(stationId);
@@ -722,13 +774,13 @@ service cloud.firestore {
       match /accounts/{accountId} {
         allow get: if isValidId(stationId) && isValidId(accountId) && isStationFullMember(stationId);
         allow list: if isValidId(stationId) && isStationFullMember(stationId) && resource.data.stationId == stationId;
-        allow create: if isVerified()
+        allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(accountId)
           && isValidAccount(incoming(), stationId, accountId)
           && incoming().updatedAt == request.time
           && isStationFullMember(stationId);
-        allow update: if isVerified()
+        allow update: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(accountId)
           && isValidAccount(incoming(), stationId, accountId)
@@ -745,13 +797,13 @@ service cloud.firestore {
       match /ledger/{entryId} {
         allow get: if isValidId(stationId) && isValidId(entryId) && isStationFullMember(stationId);
         allow list: if isValidId(stationId) && isStationFullMember(stationId) && resource.data.stationId == stationId;
-        allow create: if isVerified()
+        allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(entryId)
           && isValidLedgerEntry(incoming(), stationId, entryId)
           && incoming().updatedAt == request.time
           && isStationFullMember(stationId);
-        allow update: if isVerified()
+        allow update: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(entryId)
           && isValidLedgerEntry(incoming(), stationId, entryId)
@@ -768,13 +820,13 @@ service cloud.firestore {
       match /energy/{recordId} {
         allow get: if isValidId(stationId) && isValidId(recordId) && isStationFullMember(stationId);
         allow list: if isValidId(stationId) && isStationFullMember(stationId) && resource.data.stationId == stationId;
-        allow create: if isVerified()
+        allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(recordId)
           && isValidEnergyRecord(incoming(), stationId, recordId)
           && incoming().updatedAt == request.time
           && isStationFullMember(stationId);
-        allow update: if isVerified()
+        allow update: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(recordId)
           && isValidEnergyRecord(incoming(), stationId, recordId)
@@ -792,7 +844,7 @@ service cloud.firestore {
       match /activity/{logId} {
         allow get: if isValidId(stationId) && isValidId(logId) && (isStationAdmin(stationId) || isBootstrappedAdmin());
         allow list: if isValidId(stationId) && (isStationAdmin(stationId) || isBootstrappedAdmin()) && resource.data.stationId == stationId;
-        allow create: if isVerified()
+        allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(logId)
           && isStationMember(stationId)
@@ -806,13 +858,13 @@ service cloud.firestore {
       match /solarSystems/{systemId} {
         allow get: if isValidId(stationId) && isValidId(systemId) && isStationFullMember(stationId);
         allow list: if isValidId(stationId) && isStationFullMember(stationId) && resource.data.stationId == stationId;
-        allow create: if isVerified()
+        allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(systemId)
           && isValidSolarSystem(incoming(), stationId, systemId)
           && incoming().updatedAt == request.time
           && isStationFullMember(stationId);
-        allow update: if isVerified()
+        allow update: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(systemId)
           && isValidSolarSystem(incoming(), stationId, systemId)
@@ -829,13 +881,13 @@ service cloud.firestore {
       match /solarReadings/{readingId} {
         allow get: if isValidId(stationId) && isValidId(readingId) && isStationFullMember(stationId);
         allow list: if isValidId(stationId) && isStationFullMember(stationId) && resource.data.stationId == stationId;
-        allow create: if isVerified()
+        allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(readingId)
           && isValidSolarReading(incoming(), stationId, readingId)
           && incoming().updatedAt == request.time
           && isStationFullMember(stationId);
-        allow update: if isVerified()
+        allow update: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(readingId)
           && isValidSolarReading(incoming(), stationId, readingId)

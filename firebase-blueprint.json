@@ -161,6 +161,16 @@
           "type": "string",
           "enum": ["owner", "admin", "editor", "collector"]
         },
+        "assignedGroup": {
+          "type": "string",
+          "enum": ["", "1", "2", "3", "4"],
+          "description": "Optional subscriber group (1-4) assigned exclusively to a collector; empty means all groups."
+        },
+        "collectorCode": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "Short collector symbol stamped on payment receipts (e.g. M1, M2)."
+        },
         "addedBy": {
           "type": "string",
           "minLength": 1,
@@ -192,6 +202,14 @@
         "role": {
           "type": "string",
           "enum": ["admin", "editor", "collector"]
+        },
+        "assignedGroup": {
+          "type": "string",
+          "enum": ["", "1", "2", "3", "4"]
+        },
+        "collectorCode": {
+          "type": "string",
+          "maxLength": 24
         },
         "status": {
           "type": "string",
@@ -225,6 +243,11 @@
         "phone": { "type": "string", "maxLength": 60 },
         "meterNo": { "type": "string", "maxLength": 80 },
         "address": { "type": "string", "maxLength": 240 },
+        "group": {
+          "type": "string",
+          "enum": ["", "1", "2", "3", "4"],
+          "description": "Optional subscriber route/collection group (1, 2, 3, or 4)."
+        },
         "subscription": { "type": "number" },
         "previousRead": { "type": "number" },
         "currentRead": { "type": "number" },
@@ -290,6 +313,9 @@
         "note": { "type": "string", "maxLength": 500 },
         "balanceBefore": { "type": "number" },
         "balanceAfter": { "type": "number" },
+        "collectorCode": { "type": "string", "maxLength": 24 },
+        "collectorName": { "type": "string", "maxLength": 120 },
+        "collectorGroup": { "type": "string", "enum": ["", "1", "2", "3", "4"] },
         "updatedAt": { "type": "string", "format": "date-time" },
         "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
       },

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'almunir-pwa-v8';
+const CACHE_NAME = 'almunir-pwa-v22';
 const CORE_ASSETS = [
   '/',
   '/index.html',
@@ -7,6 +7,8 @@ const CORE_ASSETS = [
   '/pdf_templates.js',
   '/thermal_printer.js',
   '/solar_systems.js',
+  '/smart_tools.js',
+  '/owner_reports.js',
   '/auto_backup.js',
   '/import_excel.js',
   '/import_accounts.js',
@@ -22,7 +24,16 @@ const CORE_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_ASSETS)).then(() => self.skipWaiting())
+    caches
+      .open(CACHE_NAME)
+      .then((cache) =>
+        Promise.allSettled(
+          CORE_ASSETS.map((url) =>
+            cache.add(new Request(url, { cache: 'reload' })).catch(() => cache.add(url))
+          )
+        )
+      )
+      .then(() => self.skipWaiting())
   );
 });
 

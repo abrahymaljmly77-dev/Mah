@@ -657,6 +657,11 @@
     const after = Number(p.balanceAfter);
     const hasBalances = Number.isFinite(before) && Number.isFinite(after);
     const words = global.AlmunirPDF?.tafqeetMoney ? global.AlmunirPDF.tafqeetMoney(p.amount) : '';
+    const cCode = String(p.collectorCode || '').trim();
+    const cName = String(p.collectorName || collectorName || '').trim();
+    const cGroup = ['1', '2', '3', '4'].includes(String(p.collectorGroup || '').trim())
+      ? String(p.collectorGroup).trim()
+      : '';
 
     const blocks = [
       { type: 'center', text: stationNameOf(settings), size: 26, bold: true },
@@ -668,13 +673,13 @@
       { type: 'rule', dashed: true },
       { type: 'kv', label: 'رقم السند', value: p.receipt || String(p.id || ''), ltrVal: true },
       { type: 'kv', label: 'التاريخ', value: p.date || nowStamp().slice(0, 10), ltrVal: true },
-      { type: 'kv', label: 'طريقة الدفع', value: p.method || 'نقداً' },
-      { type: 'rule', dashed: true },
-      { type: 'kv', label: 'استلمنا من', value: p.customerName || '—', bold: true }
+      { type: 'kv', label: 'طريقة الدفع', value: 'نقداً' }
     );
-    if (p.note) blocks.push({ type: 'kv', label: 'البيان', value: p.note });
-    if (p.refNo) blocks.push({ type: 'kv', label: 'مرجع', value: p.refNo, ltrVal: true });
+    if (cCode) blocks.push({ type: 'kv', label: 'رمز المحصّل', value: cCode, bold: true, ltrVal: true });
+    if (cGroup) blocks.push({ type: 'kv', label: 'المجموعة', value: `مجموعة ${cGroup}` });
     blocks.push(
+      { type: 'rule', dashed: true },
+      { type: 'kv', label: 'استلمنا من', value: p.customerName || '—', bold: true },
       { type: 'space', h: 4 },
       { type: 'boxTotal', label: 'المبلغ المستلم', value: moneyFmt(p.amount), sub: words }
     );
@@ -684,8 +689,8 @@
         { type: 'kv', label: 'الرصيد المتبقي', value: moneyFmt(after), bold: true }
       );
     }
-    if (collectorName) {
-      blocks.push({ type: 'kv', label: 'المحصّل', value: collectorName });
+    if (cName) {
+      blocks.push({ type: 'kv', label: 'المحصّل', value: cCode ? `${cName} (${cCode})` : cName });
     }
     blocks.push(
       { type: 'space', h: 4 },
@@ -700,12 +705,13 @@
     const list = Array.isArray(payments) ? payments : [];
     const total = list.reduce((s, p) => s + (Number(p.amount) || 0), 0);
     const words = global.AlmunirPDF?.tafqeetMoney ? global.AlmunirPDF.tafqeetMoney(total) : '';
+    const hasCodes = list.some((p) => String(p.collectorCode || '').trim());
 
     const blocks = [
       { type: 'center', text: stationNameOf(settings), size: 25, bold: true },
       { type: 'rule', thick: true },
-      { type: 'center', text: 'كشف التحصيل اليومي', size: 22, bold: true },
-      { type: 'kv', label: 'التاريخ', value: dateStr, ltrVal: true },
+      { type: 'center', text: 'كشف التحصيل', size: 22, bold: true },
+      { type: 'kv', label: 'الفترة / التاريخ', value: dateStr, ltrVal: true },
       { type: 'kv', label: 'عدد السندات', value: String(list.length), bold: true, ltrVal: true },
     ];
     if (collectorLabel) {
@@ -713,19 +719,21 @@
     }
     blocks.push(
       { type: 'rule', dashed: true },
-      { type: 'row3', right: 'المشترك', mid: 'الطريقة', left: 'المبلغ', bold: true },
+      { type: 'row3', right: 'المشترك', mid: hasCodes ? 'الرمز' : 'الطريقة', left: 'المبلغ', bold: true },
       { type: 'rule' }
     );
     if (!list.length) {
-      blocks.push({ type: 'center', text: 'لا توجد تحصيلات مسجلة اليوم', size: 17 });
+      blocks.push({ type: 'center', text: 'لا توجد تحصيلات مسجلة', size: 17 });
     } else {
       for (const p of list) {
         const shortName = String(p.customerName || '—').slice(0, 18);
-        const shortMethod = String(p.method || 'نقداً').slice(0, 8);
+        const midVal = hasCodes
+          ? String(p.collectorCode || p.method || '—').slice(0, 8)
+          : String(p.method || 'نقداً').slice(0, 8);
         blocks.push({
           type: 'row3',
           right: shortName,
-          mid: shortMethod,
+          mid: midVal,
           left: numFmt(p.amount),
           size: 16,
         });
@@ -733,7 +741,7 @@
     }
     blocks.push(
       { type: 'rule', thick: true },
-      { type: 'boxTotal', label: 'إجمالي تحصيل اليوم', value: moneyFmt(total), sub: words },
+      { type: 'boxTotal', label: 'إجمالي التحصيل', value: moneyFmt(total), sub: words },
       { type: 'space', h: 6 },
       { type: 'kv', label: 'توقيع المحصّل', value: '_____________' },
       { type: 'kv', label: 'توقيع المستلم', value: '_____________' },

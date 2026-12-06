@@ -661,17 +661,26 @@ async function initGoogleDriveBackup() {
     return;
   }
   try {
-    const res = await fetch('/api/firebase-config');
-    if (res.status === 503) {
-      const offlineData = await res.json().catch(() => ({}));
-      if (offlineData?.offline) {
-        setStatusMsg('وضع عدم الاتصال: التطبيق يعمل بالكامل محلياً، وستتاح مزامنة Google Drive عند توفر الإنترنت.');
-        renderDriveUI();
-        return;
+    let firebaseConfig = null;
+    if (
+      typeof window !== 'undefined' &&
+      window.__ALMUNIR_FIREBASE_CONFIG__?.apiKey &&
+      window.__ALMUNIR_FIREBASE_CONFIG__?.projectId
+    ) {
+      firebaseConfig = window.__ALMUNIR_FIREBASE_CONFIG__;
+    } else {
+      const res = await fetch('/api/firebase-config');
+      if (res.status === 503) {
+        const offlineData = await res.json().catch(() => ({}));
+        if (offlineData?.offline) {
+          setStatusMsg('وضع عدم الاتصال: التطبيق يعمل بالكامل محلياً، وستتاح مزامنة Google Drive عند توفر الإنترنت.');
+          renderDriveUI();
+          return;
+        }
       }
+      if (!res.ok) throw new Error('تعذر تحميل إعدادات الاتصال');
+      firebaseConfig = await res.json();
     }
-    if (!res.ok) throw new Error('تعذر تحميل إعدادات الاتصال');
-    const firebaseConfig = await res.json();
 
     const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
     auth = getAuth(app);

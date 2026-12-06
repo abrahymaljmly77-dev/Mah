@@ -23,6 +23,13 @@ const publicDir = path.join(__dirname, 'public');
 const firebaseConfigPath = path.join(__dirname, 'firebase-applet-config.json');
 const waAuthDir = path.join('/tmp', 'almunir-wa-auth');
 
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
 app.use(express.json({ limit: '1mb' }));
 
 // WhatsApp Linked Devices (Baileys) session state
@@ -33,6 +40,7 @@ let waUser = null;
 let waLastError = '';
 let waManualDisconnect = false;
 let waConnectLock = false;
+let waBatchBusy = false;
 
 function isCloudApiConfigured() {
   return Boolean(
@@ -165,6 +173,7 @@ if (fs.existsSync(path.join(waAuthDir, 'creds.json'))) {
 }
 
 app.get('/api/firebase-config', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const raw = fs.readFileSync(firebaseConfigPath, 'utf8');
     res.json(JSON.parse(raw));
@@ -223,12 +232,20 @@ app.post('/api/whatsapp/send-batch', async (req, res) => {
     });
   }
 
-  const items = req.body?.messages;
-  if (!Array.isArray(items) || items.length === 0 || items.length > 500) {
-    return res.status(400).json({ error: 'Invalid messages list (1-500 items required).' });
+  if (waBatchBusy) {
+    return res.status(409).json({
+      error: 'توجد دفعة رسائل قيد الإرسال حالياً. يرجى الانتظار حتى تكتمل.',
+    });
   }
 
+  const items = req.body?.messages;
+  if (!Array.isArray(items) || items.length === 0 || items.length > 500) {
+    return res.status(400).json({ error: 'قائمة الرسائل غير صالحة (مطلوب من 1 إلى 500 رسالة).' });
+  }
+
+  waBatchBusy = true;
   const results = [];
+  try {
 
   if (cloudApiConfigured) {
     const token = process.env.WHATSAPP_ACCESS_TOKEN;
@@ -397,6 +414,9 @@ app.post('/api/whatsapp/send-batch', async (req, res) => {
 
   const sent = results.filter((r) => r.ok).length;
   res.json({ sent, failed: results.length - sent, results });
+  } finally {
+    waBatchBusy = false;
+  }
 });
 
 app.post(
@@ -571,7 +591,7 @@ app.post(
 
       res.json({ sourceTable, entries: bestEntries });
     } catch (err) {
-      res.status(500).json({ error: err?.message || 'تعذر قراءة قاعدة بيانات SQLite.' });
+      res.status(500).json({ error: 'تعذر قراءة ملف قاعدة بيانات SQLite. تأكد من سلامة الملف.' });
     } finally {
       try {
         if (db) db.close();
@@ -593,11 +613,13 @@ app.use(
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
       } else if (filePath.includes(`${path.sep}downloads${path.sep}`)) {
+        const safeName = path.basename(filePath).replace(/[^a-zA-Z0-9._-]/g, '_');
         res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="${path.basename(filePath)}"`
-        );
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      } else if (filePath.endsWith('xlsx.full.min.js')) {
+        res.setHeader('Cache-Control', 'public, max-age=2592000');
+      } else if (filePath.endsWith('.html') || filePath.endsWith('.js')) {
+        res.setHeader('Cache-Control', 'no-cache');
       }
     },
   })

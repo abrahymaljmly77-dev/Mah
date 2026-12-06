@@ -432,26 +432,34 @@
     const before = Number(p.balanceBefore);
     const after = Number(p.balanceAfter);
     const hasBalances = Number.isFinite(before) && Number.isFinite(after);
-    const methodLabel = p.method || 'نقداً';
-    const refNo = p.refNo ? ` · مرجع: ${esc(p.refNo)}` : '';
+    const cCode = String(p.collectorCode || '').trim();
+    const cName = String(p.collectorName || '').trim();
+    const cGroup = ['1', '2', '3', '4'].includes(String(p.collectorGroup || '').trim())
+      ? String(p.collectorGroup).trim()
+      : '';
+    const collectorLabel = [cCode ? `[${cCode}]` : '', cName].filter(Boolean).join(' ');
+    const isDisc = String(p?.method || '').trim() === 'خصم';
 
     return `
       <div class="receipt-copy">
-        ${pdfHeader(settings, 'سند قبض مالي', [
-          `رقم السند: <b>${esc(p.receipt || '—')}</b>`,
-          `تاريخ التحصيل: <b>${esc(p.date || '—')}</b>`,
-          `طريقة الدفع: <b>${esc(methodLabel)}</b>${refNo}`,
+        ${pdfHeader(settings, isDisc ? 'إشعار خصم مالي' : 'سند قبض مالي', [
+          `رقم ${isDisc ? 'الإشعار' : 'السند'}: <b>${esc(p.receipt || '—')}</b>`,
+          cCode ? `رمز ${isDisc ? 'المسؤول' : 'المحصّل'}: <b class="num">${esc(cCode)}</b>` : '',
+          `تاريخ ${isDisc ? 'الخصم' : 'التحصيل'}: <b>${esc(p.date || '—')}</b>`,
+          isDisc ? `النوع: <b>خصم إداري</b>` : `طريقة الدفع: <b>نقداً</b>`,
+          cGroup ? `المجموعة: <b>مجموعة ${esc(cGroup)}</b>` : '',
           copyLabel ? `النسخة: <b>${esc(copyLabel)}</b>` : '',
         ].filter(Boolean))}
 
         <div class="info-box" style="margin-bottom:12px">
-          <div class="kv"><span>استلمنا من الأخ / المشترك</span><b style="font-size:15px;color:#0f2c44">${esc(p.customerName || '—')}</b></div>
-          <div class="kv"><span>وذلك عن</span><b>${esc(p.note || 'سداد جزء / كامل مستحقات استهلاك الكهرباء')}</b></div>
+          <div class="kv"><span>${isDisc ? 'المشترك المستفيد من الخصم' : 'استلمنا من الأخ / المشترك'}</span><b style="font-size:15px;color:#0f2c44">${esc(p.customerName || '—')}</b></div>
+          ${collectorLabel ? `<div class="kv"><span>${isDisc ? 'اعتمد بواسطة' : 'المحصّل / المستلم'}</span><b>${esc(collectorLabel)}</b></div>` : ''}
+          ${isDisc && p.note ? `<div class="kv"><span>سبب الخصم</span><b>${esc(p.note)}</b></div>` : ''}
         </div>
 
         <div class="total-band green-band" style="margin-top:0">
           <div>
-            <div class="lbl">المبلغ المستلم</div>
+            <div class="lbl">${isDisc ? 'قيمة الخصم' : 'المبلغ المستلم'}</div>
             <div class="words">${esc(tafqeetMoney(p.amount))}</div>
           </div>
           <div class="val">${moneyFmt(p.amount)}</div>
@@ -459,14 +467,14 @@
 
         ${hasBalances ? `
           <div class="kpi-grid cols-3" style="margin-top:12px;margin-bottom:8px">
-            <div class="kpi"><small>الرصيد قبل السداد</small><strong>${moneyFmt(before)}</strong></div>
-            <div class="kpi green"><small>المبلغ المسدد</small><strong>${moneyFmt(p.amount)}</strong></div>
+            <div class="kpi"><small>${isDisc ? 'الرصيد قبل الخصم' : 'الرصيد قبل السداد'}</small><strong>${moneyFmt(before)}</strong></div>
+            <div class="kpi green"><small>${isDisc ? 'قيمة الخصم' : 'المبلغ المسدد'}</small><strong>${moneyFmt(p.amount)}</strong></div>
             <div class="kpi ${after > 0 ? 'red' : 'green'}"><small>الرصيد المتبقي</small><strong>${moneyFmt(after)}</strong></div>
           </div>
         ` : ''}
 
         <div class="sigs two" style="margin-top:22px">
-          <div class="sig">توقيع أمين الصندوق / المحصّل${settings?.delegateName ? ` (${esc(settings.delegateName)})` : ''}</div>
+          <div class="sig">توقيع المحصّل${collectorLabel ? ` (${esc(collectorLabel)})` : (settings?.delegateName ? ` (${esc(settings.delegateName)})` : '')}</div>
           <div class="sig">توقيع المشترك / المستلم</div>
         </div>
 
@@ -516,12 +524,13 @@
       });
     }
     for (const p of payments || []) {
+      const isDisc = String(p?.method || '').trim() === 'خصم';
       events.push({
         date: String(p.date || ''),
         id: Number(p.id) || 0,
-        kind: 'payment',
-        ref: p.receipt || 'سند قبض',
-        desc: `سداد (${p.method || 'نقداً'})${p.note ? ' — ' + p.note : ''}`,
+        kind: isDisc ? 'discount' : 'payment',
+        ref: p.receipt || (isDisc ? 'إشعار خصم' : 'سند قبض'),
+        desc: isDisc ? (p.note ? `خصم إداري — ${p.note}` : 'خصم إداري') : 'سداد نقدي',
         debit: 0,
         credit: Number(p.amount) || 0,
       });
@@ -530,6 +539,8 @@
 
     const totalBilledC = events.reduce((s, e) => s + cents(e.debit), 0);
     const totalPaidC = events.reduce((s, e) => s + cents(e.credit), 0);
+    const totalCashC = events.filter((e) => e.kind !== 'discount').reduce((s, e) => s + cents(e.credit), 0);
+    const totalDiscountC = events.filter((e) => e.kind === 'discount').reduce((s, e) => s + cents(e.credit), 0);
     const currentBalC = cents(customer?.balance || 0);
     const openingC = currentBalC - (totalBilledC - totalPaidC);
 
@@ -544,6 +555,8 @@
       opening: fromCents(openingC),
       totalBilled: fromCents(totalBilledC),
       totalPaid: fromCents(totalPaidC),
+      totalCash: fromCents(totalCashC),
+      totalDiscount: fromCents(totalDiscountC),
       currentBalance: fromCents(currentBalC),
       totalUnits,
       rows,
@@ -597,7 +610,7 @@
         <div class="kpi-grid">
           <div class="kpi"><small>رصيد افتتاحي / سابق</small><strong>${moneyFmt(tl.opening)}</strong></div>
           <div class="kpi red"><small>إجمالي الفواتير (${bills.length})</small><strong>${moneyFmt(tl.totalBilled)}</strong></div>
-          <div class="kpi green"><small>إجمالي المدفوعات (${payments.length})</small><strong>${moneyFmt(tl.totalPaid)}</strong></div>
+          <div class="kpi green"><small>السداد النقدي${tl.totalDiscount > 0 ? ` · خصم ${moneyFmt(tl.totalDiscount)}` : ` (${payments.length})`}</small><strong>${moneyFmt(tl.totalCash)}</strong></div>
           <div class="kpi navy"><small>الرصيد الحالي المستحق</small><strong>${moneyFmt(tl.currentBalance)}</strong></div>
         </div>
 

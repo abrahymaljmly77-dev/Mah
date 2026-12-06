@@ -405,6 +405,7 @@
           const kind = s.scope === 'full' ? 'كاملة' : 'دفتر الحسابات';
           const reasonTxt = s.reason === 'manual' ? 'يدوي' : (s.reason === 'on_change' ? 'تلقائي عند التعديل' : 'مجدول');
           const syncTxt = s.driveSynced ? ' · مرفوعة لـ Drive' : '';
+          const safeId = JSON.stringify(String(s.id ?? '')).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '\\u003c');
           return `
             <div class="rowline" style="align-items:center;flex-wrap:wrap">
               <div>
@@ -412,9 +413,9 @@
                 <span class="muted"> — ${esc(kind)} · ${esc(reasonTxt)} · ${s.accounts} حساب / ${s.ledger} حركة · ${esc(formatBytes(s.size))}${esc(syncTxt)}</span>
               </div>
               <div class="actions">
-                <button type="button" class="small good" onclick="AlmunirAutoBackup.restoreSnapshot('${esc(s.id)}')">استعادة</button>
-                <button type="button" class="small secondary" onclick="AlmunirAutoBackup.downloadSnapshot('${esc(s.id)}')">تنزيل</button>
-                <button type="button" class="small danger" onclick="AlmunirAutoBackup.deleteSnapshot('${esc(s.id)}')">حذف</button>
+                <button type="button" class="small good" onclick="AlmunirAutoBackup.restoreSnapshot(${safeId})">استعادة</button>
+                <button type="button" class="small secondary" onclick="AlmunirAutoBackup.downloadSnapshot(${safeId})">تنزيل</button>
+                <button type="button" class="small danger" onclick="AlmunirAutoBackup.deleteSnapshot(${safeId})">حذف</button>
               </div>
             </div>
           `;

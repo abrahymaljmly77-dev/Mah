@@ -2,18 +2,30 @@ import {
   initializeApp,
   getApps,
   getApp,
+  deleteApp,
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
 import {
   getAuth,
   GoogleAuthProvider,
+  setPersistence,
+  indexedDBLocalPersistence,
+  browserLocalPersistence,
+  inMemoryPersistence,
   signInWithPopup,
   signInWithRedirect,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  updateProfile,
   getRedirectResult,
   onAuthStateChanged,
   signOut,
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 import {
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  memoryLocalCache,
   doc,
   collection,
   query,
@@ -34,6 +46,15 @@ const PRIMARY_STATION_ID = 'almunir_main';
 const LOCAL_ACTIVE_STATION_KEY = 'almunir_active_station_id_v1';
 const LOCAL_LAST_ROLE_KEY = 'almunir_last_role_v1';
 const LOCAL_OFFLINE_QUEUE_KEY = 'almunir_offline_queue_v1';
+const LOCAL_PINNED_SESSION_KEY = 'almunir_pinned_session_v1';
+const LOCAL_LAST_EMAIL_KEY = 'almunir_last_email_v1';
+const LOCAL_FIREBASE_CFG_KEY = 'almunir_firebase_cfg_v1';
+const LOCAL_PENDING_STATION_KEY = 'almunir_pending_station_v1';
+const LOCAL_LAST_STAFF_NAME_KEY = 'almunir_last_staff_name_v1';
+const STAFF_EMAIL_DOMAIN = 'almunir-staff.app';
+const STAFF_EMAIL_RE = /^st_[0-9a-f]{24}@almunir-staff\.app$/;
+const FIREBASE_AUTH_PROVIDERS_URL =
+  'https://console.firebase.google.com/project/gen-lang-client-0406012233/authentication/providers';
 const SAFE_ID_RE = /^[a-zA-Z0-9_\-]+$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const BATCH_LIMIT = 350;
@@ -49,10 +70,14 @@ export const OperationType = Object.freeze({
 });
 
 let firebaseApp = null;
+let loadedFirebaseConfig = null;
 let auth = null;
 let db = null;
 let googleProvider = null;
 let initPromise = null;
+let authStateResolved = false;
+let loginGateDismissed = true;
+let lastCreatedShareText = '';
 
 let currentUser = null;
 let isSigningIn = false;
@@ -60,7 +85,11 @@ let isBusy = false;
 let isApplyingRemote = false;
 let activeStationId = '';
 let activeStationDoc = null;
-let myRole = readCachedRole();
+let pinnedSession = readPinnedSession();
+let isExplicitSignOut = false;
+let myRole = readCachedRole() || pinnedSession?.role || '';
+let myAssignedGroup = normalizeGroupCode(pinnedSession?.assignedGroup);
+let myCollectorCode = normalizeCollectorCode(pinnedSession?.collectorCode);
 let userStations = [];
 let membersList = [];
 let invitesList = [];
@@ -72,6 +101,8 @@ let unsubscribers = [];
 let invitesUnsub = null;
 let activityUnsub = null;
 let pushTimer = null;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
 let pushInFlight = false;
 let pushQueued = false;
 let flushInFlight = false;
@@ -120,6 +151,309 @@ function writeCachedRole(role) {
   } catch {
     // ignore
   }
+}
+
+function normalizeGroupCode(v) {
+  const s = String(v ?? '').trim();
+  return ['1', '2', '3', '4'].includes(s) ? s : '';
+}
+
+function normalizeCollectorCode(v) {
+  return String(v ?? '')
+    .replace(/\s+/g, '')
+    .trim()
+    .slice(0, 24)
+    .toUpperCase();
+}
+
+function groupLabelAr(g) {
+  const n = normalizeGroupCode(g);
+  return n ? `مجموعة ${n}` : 'كل المجموعات';
+}
+
+function suggestCollectorCode(role, assignedGroup, nameOrEmail = '') {
+  if (typeof window !== 'undefined' && typeof window.deriveCollectorInitials === 'function') {
+    const base = window.deriveCollectorInitials(nameOrEmail, '', role === 'collector' ? 'CL' : 'MN');
+    return base;
+  }
+  const letters = String(nameOrEmail || '')
+    .split('@')[0]
+    .replace(/[^a-zA-Z]/g, '')
+    .toUpperCase();
+  if (letters.length >= 2) return letters.slice(0, 2);
+  if (role !== 'collector') return '';
+  const grp = normalizeGroupCode(assignedGroup);
+  return grp ? `C${['A', 'B', 'C', 'D'][Number(grp) - 1] || 'L'}` : 'CL';
+}
+
+function readPinnedSession() {
+  try {
+    const raw = localStorage.getItem(LOCAL_PINNED_SESSION_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object') return null;
+    const email = String(obj.email || '').trim().toLowerCase();
+    const stationId = String(obj.stationId || '').trim();
+    const role = String(obj.role || '').trim();
+    if (!email || !stationId || stationId.length > 128 || !SAFE_ID_RE.test(stationId)) return null;
+    if (!['owner', 'admin', 'editor', 'collector'].includes(role)) return null;
+    return {
+      uid: String(obj.uid || '').trim(),
+      email,
+      displayName: String(obj.displayName || '').trim().slice(0, 120),
+      stationId,
+      stationName: String(obj.stationName || 'المنير').trim().slice(0, 120) || 'المنير',
+      role,
+      assignedGroup: normalizeGroupCode(obj.assignedGroup),
+      collectorCode: normalizeCollectorCode(obj.collectorCode),
+      pinnedAt: String(obj.pinnedAt || ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePinnedSession(session) {
+  if (!session || typeof session !== 'object') return;
+  const email = String(session.email || '').trim().toLowerCase();
+  const stationId = String(session.stationId || '').trim();
+  const role = String(session.role || '').trim();
+  if (!email || !stationId || stationId.length > 128 || !SAFE_ID_RE.test(stationId)) return;
+  if (!['owner', 'admin', 'editor', 'collector'].includes(role)) return;
+  const normalized = {
+    uid: String(session.uid || '').trim(),
+    email,
+    displayName: String(session.displayName || '').trim().slice(0, 120),
+    stationId,
+    stationName: String(session.stationName || 'المنير').trim().slice(0, 120) || 'المنير',
+    role,
+    assignedGroup: normalizeGroupCode(session.assignedGroup ?? myAssignedGroup),
+    collectorCode: normalizeCollectorCode(session.collectorCode ?? myCollectorCode),
+    pinnedAt: String(session.pinnedAt || new Date().toISOString()),
+  };
+  pinnedSession = normalized;
+  myAssignedGroup = normalized.assignedGroup;
+  myCollectorCode = normalized.collectorCode;
+  try {
+    localStorage.setItem(LOCAL_PINNED_SESSION_KEY, JSON.stringify(normalized));
+    localStorage.setItem(LOCAL_LAST_EMAIL_KEY, email);
+  } catch {
+    // ignore
+  }
+}
+
+function clearPinnedSession(forgetEmail = false) {
+  pinnedSession = null;
+  myAssignedGroup = '';
+  myCollectorCode = '';
+  try {
+    localStorage.removeItem(LOCAL_PINNED_SESSION_KEY);
+    if (forgetEmail) localStorage.removeItem(LOCAL_LAST_EMAIL_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function readLastEmail() {
+  try {
+    return String(pinnedSession?.email || localStorage.getItem(LOCAL_LAST_EMAIL_KEY) || '')
+      .trim()
+      .toLowerCase();
+  } catch {
+    return String(pinnedSession?.email || '').trim().toLowerCase();
+  }
+}
+
+function saveCachedFirebaseConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object' || !cfg.apiKey || !cfg.projectId) return;
+  try {
+    localStorage.setItem(LOCAL_FIREBASE_CFG_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore
+  }
+}
+
+function readCachedFirebaseConfig() {
+  try {
+    const raw = localStorage.getItem(LOCAL_FIREBASE_CFG_KEY);
+    if (!raw) return null;
+    const cfg = JSON.parse(raw);
+    if (!cfg || typeof cfg !== 'object' || !cfg.apiKey || !cfg.projectId) return null;
+    return cfg;
+  } catch {
+    return null;
+  }
+}
+
+function savePendingStationParam(sid) {
+  const clean = String(sid || '').trim();
+  try {
+    if (clean && clean.length <= 128 && SAFE_ID_RE.test(clean)) {
+      localStorage.setItem(LOCAL_PENDING_STATION_KEY, clean);
+    } else {
+      localStorage.removeItem(LOCAL_PENDING_STATION_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function readPendingStationParam() {
+  try {
+    const s = String(localStorage.getItem(LOCAL_PENDING_STATION_KEY) || '').trim();
+    return s && s.length <= 128 && SAFE_ID_RE.test(s) ? s : '';
+  } catch {
+    return '';
+  }
+}
+
+function clearCollectorLocalCache() {
+  if (typeof window === 'undefined' || typeof window.almunirBackup?.applyCloudSnapshot !== 'function') {
+    return;
+  }
+  const prevApplying = isApplyingRemote;
+  isApplyingRemote = true;
+  try {
+    window.almunirBackup.applyCloudSnapshot({
+      customers: [],
+      bills: [],
+      payments: [],
+      accounts: [],
+      ledger: [],
+      energy: [],
+      solarSystems: [],
+      solarReadings: [],
+    });
+  } catch {
+    // ignore
+  } finally {
+    isApplyingRemote = prevApplying;
+  }
+}
+
+async function ensureAuthPersistence() {
+  if (!auth) return;
+  try {
+    await setPersistence(auth, indexedDBLocalPersistence);
+  } catch {
+    try {
+      await setPersistence(auth, browserLocalPersistence);
+    } catch {
+      // ignore persistence fallback failure in restricted storage modes
+    }
+  }
+}
+
+function isStaffEmail(email) {
+  return STAFF_EMAIL_RE.test(String(email || '').trim().toLowerCase());
+}
+
+function isAuthorizedAuthUser(user = currentUser) {
+  return Boolean(user && (user.emailVerified || isStaffEmail(user.email)));
+}
+
+function normalizeStaffUsername(raw) {
+  return String(raw || '')
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0))
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function fallbackHexHash24(input) {
+  const bytes = new TextEncoder().encode(input);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  let h3 = 0x85ebca6b;
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i];
+    h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b) >>> 0;
+    h3 = Math.imul(h3 ^ (b ^ (i * 31)), 0xc2b2ae35) >>> 0;
+  }
+  return (
+    h1.toString(16).padStart(8, '0') +
+    h2.toString(16).padStart(8, '0') +
+    h3.toString(16).padStart(8, '0')
+  );
+}
+
+async function deriveStaffEmail(stationId, rawUsername) {
+  const sid = String(stationId || PRIMARY_STATION_ID).trim();
+  const norm = normalizeStaffUsername(rawUsername);
+  if (!norm) return '';
+  const payload = `${sid}:${norm}`;
+  let hex24 = '';
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle?.digest) {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(payload));
+      hex24 = Array.from(new Uint8Array(digest))
+        .slice(0, 12)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+  } catch {
+    hex24 = '';
+  }
+  if (hex24.length !== 24) hex24 = fallbackHexHash24(payload);
+  return `st_${hex24}@${STAFF_EMAIL_DOMAIN}`;
+}
+
+function readLastStaffName() {
+  try {
+    return String(localStorage.getItem(LOCAL_LAST_STAFF_NAME_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function writeLastStaffName(name) {
+  const clean = String(name || '').trim().slice(0, 120);
+  try {
+    if (clean) localStorage.setItem(LOCAL_LAST_STAFF_NAME_KEY, clean);
+    else localStorage.removeItem(LOCAL_LAST_STAFF_NAME_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function formatUserIdentity(email, displayName = '') {
+  const em = String(email || '').trim().toLowerCase();
+  if (isStaffEmail(em)) {
+    return displayName ? `${displayName} (دخول بكلمة سر)` : 'حساب بكلمة سر';
+  }
+  return em || displayName || '—';
+}
+
+function getFixedStationLink(stationId = '') {
+  const sid = String(stationId || activeStationId || pinnedSession?.stationId || PRIMARY_STATION_ID).trim();
+  if (typeof window === 'undefined') return `/?station=${encodeURIComponent(sid)}`;
+  return `${window.location.origin}/?station=${encodeURIComponent(sid)}`;
+}
+
+function openEmailProviderHelpModal() {
+  const url = FIREBASE_AUTH_PROVIDERS_URL;
+  if (typeof window.openModal !== 'function') return;
+  window.openModal(
+    'تفعيل الدخول بكلمة السر (مرة واحدة فقط)',
+    `<div class="notice" style="margin-bottom:10px;line-height:1.7">
+      لتشغيل حسابات <b>اسم المستخدم + كلمة السر</b> على مشروعك السحابي، فعّل خيار <b>Email/Password</b> مرة واحدة من لوحة Firebase:
+    </div>
+    <ol style="margin:0 0 12px;padding-right:20px;line-height:1.9;font-size:13px;color:#0f2c44">
+      <li>افتح صفحة طرق تسجيل الدخول عبر الزر أدناه (بحسابك <b>${escHtml(BOOTSTRAP_ADMIN_EMAIL)}</b>).</li>
+      <li>اختر <b>Add new provider ← Email/Password</b>.</li>
+      <li>فعّل الخيار الأول <b>Enable</b> ثم اضغط <b>Save</b>، وارجع هنا مباشرة.</li>
+    </ol>
+    <div class="actions" style="flex-wrap:wrap">
+      <a href="${escHtml(url)}" target="_blank" rel="noopener noreferrer" class="btn good" style="text-decoration:none;display:inline-flex;align-items:center;padding:8px 14px;border-radius:8px">فتح صفحة التفعيل في Firebase</a>
+      <button type="button" class="secondary" onclick="closeModal()">إغلاق</button>
+    </div>`
+  );
 }
 
 function setMyRole(nextRole) {
@@ -220,16 +554,16 @@ function canChangeRoles() {
 function roleLabelAr(role) {
   if (role === 'owner') return 'مالك المحطة';
   if (role === 'admin') return 'مدير مشارك';
-  if (role === 'editor') return 'محرر عام';
-  if (role === 'collector') return 'محصّل وقارئ عدادات (محدود)';
+  if (role === 'editor') return 'محاسب / مشرف عام';
+  if (role === 'collector') return 'متحصّل وقارئ عدادات (محدود)';
   return 'عضو';
 }
 
 function roleShortAr(role) {
   if (role === 'owner') return 'مالك';
   if (role === 'admin') return 'مدير';
-  if (role === 'editor') return 'محرر';
-  if (role === 'collector') return 'محصّل';
+  if (role === 'editor') return 'محاسب';
+  if (role === 'collector') return 'متحصّل';
   return 'عضو';
 }
 
@@ -239,6 +573,72 @@ function actionLabelAr(action) {
   if (action === 'bill_delete') return 'حذف فاتورة';
   if (action === 'payment_delete') return 'حذف سند قبض';
   return 'عملية';
+}
+
+function isOfflineFirestoreError(err) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    msg.includes('client is offline') ||
+    msg.includes('could not reach cloud firestore backend') ||
+    msg.includes('failed to get document because the client is offline') ||
+    msg.includes('network error') ||
+    msg.includes('failed to fetch')
+  );
+}
+
+function clearAutoReconnect() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnectAttempts = 0;
+}
+
+function scheduleAutoReconnect() {
+  if (typeof window === 'undefined' || reconnectTimer) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (reconnectAttempts >= 6) return;
+  const delayMs = Math.min(60000, Math.round(6000 * Math.pow(1.8, reconnectAttempts)));
+  reconnectAttempts++;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (auth?.currentUser && !activeStationId) {
+      handleSignedInUser(auth.currentUser);
+    } else if (activeStationId && syncState === 'offline') {
+      tryReconnectIfNeeded();
+    }
+  }, delayMs);
+}
+
+function createResilientFirestore(app, databaseId) {
+  const dbId = String(databaseId || '').trim();
+  const transportOpts = {
+    experimentalAutoDetectLongPolling: true,
+    useFetchStreams: false,
+  };
+  try {
+    const opts = {
+      ...transportOpts,
+      localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+    };
+    return dbId ? initializeFirestore(app, opts, dbId) : initializeFirestore(app, opts);
+  } catch (firstErr) {
+    const msg = String(firstErr?.message || '');
+    if (msg.includes('already been called') || msg.includes('already exists')) {
+      return dbId ? getFirestore(app, dbId) : getFirestore(app);
+    }
+    try {
+      const memOpts = { ...transportOpts, localCache: memoryLocalCache() };
+      return dbId ? initializeFirestore(app, memOpts, dbId) : initializeFirestore(app, memOpts);
+    } catch {
+      return dbId ? getFirestore(app, dbId) : getFirestore(app);
+    }
+  }
 }
 
 function handleFirestoreError(error, operationType, path) {
@@ -472,6 +872,7 @@ export function sanitizeCustomer(raw, stationId, uid) {
     phone: clampRawStr(raw.phone, 60),
     meterNo: clampRawStr(raw.meterNo, 80),
     address: clampRawStr(raw.address, 240),
+    group: normalizeGroupCode(raw.group),
     subscription: clampNonNeg(raw.subscription, 1000000000),
     previousRead: clampNonNeg(raw.previousRead),
     currentRead,
@@ -527,6 +928,9 @@ export function sanitizePayment(raw, stationId, uid) {
     note: clampRawStr(raw.note, 500),
     balanceBefore: finiteNum(raw.balanceBefore, 0),
     balanceAfter: finiteNum(raw.balanceAfter, 0),
+    collectorCode: normalizeCollectorCode(raw.collectorCode),
+    collectorName: clampRawStr(raw.collectorName, 120),
+    collectorGroup: normalizeGroupCode(raw.collectorGroup),
     updatedBy: uid,
   };
 }
@@ -645,7 +1049,7 @@ export function sanitizeActivityLog(raw, stationId, user, role) {
     action,
     actorUid: user.uid,
     actorEmail: clampRawStr(email, 200),
-    actorName: clampRawStr(user.displayName || email.split('@')[0] || '', 120),
+    actorName: clampRawStr(pinnedSession?.displayName || user.displayName || (isStaffEmail(email) ? 'موظف' : email.split('@')[0]) || '', 120),
     actorRole,
     customerId: clampRawStr(raw.customerId ?? '', 128),
     customerName: clampRawStr(raw.customerName ?? '', 180),
@@ -678,6 +1082,7 @@ function docToLocalCustomer(d) {
     phone: d.phone || '',
     meterNo: d.meterNo || '',
     address: d.address || '',
+    group: normalizeGroupCode(d.group),
     subscription: Number(d.subscription) || 0,
     previousRead: Number(d.previousRead) || 0,
     currentRead: Number(d.currentRead) || 0,
@@ -724,6 +1129,9 @@ function docToLocalPayment(d) {
     note: d.note || '',
     balanceBefore: Number(d.balanceBefore) || 0,
     balanceAfter: Number(d.balanceAfter) || 0,
+    collectorCode: normalizeCollectorCode(d.collectorCode),
+    collectorName: d.collectorName || '',
+    collectorGroup: normalizeGroupCode(d.collectorGroup),
     _updatedBy: d.updatedBy || '',
   };
 }
@@ -1014,7 +1422,7 @@ function enqueueFieldOperation(entry) {
 }
 
 async function flushOfflineQueue() {
-  if (flushInFlight || !db || !currentUser || !currentUser.emailVerified || !activeStationId || !myRole) return;
+  if (flushInFlight || !db || !currentUser || !isAuthorizedAuthUser(currentUser) || !activeStationId || !myRole) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
   const all = readOfflineQueue();
@@ -1220,13 +1628,19 @@ async function commitOpsChunked(ops) {
     try {
       await batch.commit();
     } catch (err) {
+      if (isOfflineFirestoreError(err)) {
+        syncState = 'offline';
+        renderSyncUI();
+        scheduleAutoReconnect();
+        throw err;
+      }
       handleFirestoreError(err, OperationType.WRITE, slice[0]?.path || `stations/${activeStationId}`);
     }
   }
 }
 
 async function pushLocalDiff(forceAll = false) {
-  if (!db || !currentUser || !currentUser.emailVerified || !activeStationId) return;
+  if (!db || !currentUser || !isAuthorizedAuthUser(currentUser) || !activeStationId) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     syncState = 'offline';
     renderSyncUI();
@@ -1348,7 +1762,7 @@ async function pushLocalDiff(forceAll = false) {
 }
 
 function schedulePush() {
-  if (isApplyingRemote || !activeStationId || !currentUser || !currentUser.emailVerified) return;
+  if (isApplyingRemote || !activeStationId || !currentUser || !isAuthorizedAuthUser(currentUser)) return;
   if (isCollector()) {
     // Collectors push immediately via enqueueFieldOperation / flushOfflineQueue
     return;
@@ -1367,10 +1781,12 @@ async function upsertUserProfile(user, stationIdOverride = null) {
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   const email = authEmailLower(user);
-  const displayName = clampRawStr(user.displayName || email.split('@')[0] || '', 120);
+  const displayName = clampRawStr(pinnedSession?.displayName || user.displayName || (isStaffEmail(email) ? 'موظف' : email.split('@')[0]) || '', 120);
+  let opType = OperationType.GET;
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
+      opType = OperationType.WRITE;
       const nextActive = stationIdOverride !== null ? stationIdOverride : '';
       await setDoc(ref, {
         uid: user.uid,
@@ -1390,6 +1806,7 @@ async function upsertUserProfile(user, stationIdOverride = null) {
       existing.displayName !== displayName ||
       existing.activeStationId !== nextActive;
     if (needsUpdate) {
+      opType = OperationType.UPDATE;
       await updateDoc(ref, {
         email,
         displayName,
@@ -1399,7 +1816,10 @@ async function upsertUserProfile(user, stationIdOverride = null) {
     }
     return nextActive;
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    if (isOfflineFirestoreError(err)) {
+      throw err;
+    }
+    handleFirestoreError(err, opType, path);
     return '';
   }
 }
@@ -1414,6 +1834,9 @@ async function loadUserStations(user) {
       .sort((a, b) => String(a.stationName || '').localeCompare(String(b.stationName || ''), 'ar'));
     return userStations;
   } catch (err) {
+    if (isOfflineFirestoreError(err)) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.LIST, path);
     return [];
   }
@@ -1456,6 +1879,8 @@ async function acceptInviteAtomic(invite, user) {
     email,
     displayName,
     role: invite.role,
+    assignedGroup: normalizeGroupCode(invite.assignedGroup),
+    collectorCode: normalizeCollectorCode(invite.collectorCode),
     addedBy: inviteId,
     createdAt: ts,
     updatedAt: ts,
@@ -1479,22 +1904,38 @@ async function acceptInviteAtomic(invite, user) {
 async function verifyMembership(stationId, user) {
   try {
     const mSnap = await getDoc(doc(db, 'stations', stationId, 'members', user.uid));
-    return mSnap.exists() ? mSnap.data() : null;
-  } catch {
-    return null;
+    return mSnap.exists()
+      ? { status: 'ok', data: mSnap.data() }
+      : { status: 'missing', data: null };
+  } catch (err) {
+    const code = String(err?.code || '');
+    if (code === 'permission-denied') {
+      return { status: 'denied', data: null, error: err };
+    }
+    return { status: 'offline', data: null, error: err };
   }
 }
 
 async function connectToStation(stationId) {
-  if (!db || !currentUser || !currentUser.emailVerified) return;
+  if (!db || !currentUser || !isAuthorizedAuthUser(currentUser)) return;
   if (!stationId || !SAFE_ID_RE.test(stationId)) return;
 
   clearStationListeners();
   syncState = 'connecting';
   renderSyncUI();
 
-  const member = await verifyMembership(stationId, currentUser);
+  const check = await verifyMembership(stationId, currentUser);
+  if (check.status === 'offline') {
+    // Keep pinned session & cached role intact during transient offline / weak network
+    syncState = 'offline';
+    setStatus('تعذر التحقق من الخادم حالياً — الجلسة المثبّتة محفوظة وستُستأنف المزامنة تلقائياً عند عودة الشبكة.');
+    renderSyncUI();
+    return;
+  }
+
+  const member = check.data;
   if (!member) {
+    const wasCollector = isCollector() || pinnedSession?.role === 'collector';
     try {
       await deleteDoc(doc(db, 'users', currentUser.uid, 'stations', stationId));
     } catch {
@@ -1502,25 +1943,52 @@ async function connectToStation(stationId) {
     }
     userStations = userStations.filter((s) => s.stationId !== stationId);
     activeStationId = '';
+    clearPinnedSession(false);
     setMyRole('');
+    if (wasCollector) clearCollectorLocalCache();
     try {
       localStorage.removeItem(LOCAL_ACTIVE_STATION_KEY);
     } catch {
       // ignore
     }
     syncState = 'idle';
-    setStatus('تم إلغاء صلاحية الوصول لهذه المحطة أو لم تعد متاحة.', true);
+    setStatus('تم إلغاء صلاحية الوصول لهذه المحطة من قبل الإدارة أو لم تعد متاحة.', true);
     renderSyncUI();
     return;
   }
 
   activeStationId = stationId;
-  setMyRole(member.role || 'collector');
+  const resolvedRole = member.role || 'collector';
+  myAssignedGroup = normalizeGroupCode(member.assignedGroup);
+  myCollectorCode = normalizeCollectorCode(member.collectorCode);
+  setMyRole(resolvedRole);
   try {
     localStorage.setItem(LOCAL_ACTIVE_STATION_KEY, stationId);
   } catch {
     // ignore
   }
+  const existingLink = userStations.find((s) => s.stationId === stationId);
+  const cleanDisplayName = clampRawStr(
+    member.displayName || currentUser.displayName || (isStaffEmail(authEmailLower(currentUser)) ? readLastStaffName() : authEmailLower(currentUser).split('@')[0]) || '',
+    120
+  );
+  if (isStaffEmail(authEmailLower(currentUser)) && cleanDisplayName) {
+    writeLastStaffName(cleanDisplayName);
+  }
+  writePinnedSession({
+    uid: currentUser.uid,
+    email: authEmailLower(currentUser),
+    displayName: cleanDisplayName,
+    stationId,
+    stationName: clampStr(activeStationDoc?.name || existingLink?.stationName, 120, 'المنير'),
+    role: resolvedRole,
+    assignedGroup: myAssignedGroup,
+    collectorCode: myCollectorCode,
+    pinnedAt: pinnedSession?.stationId === stationId && pinnedSession?.uid === currentUser.uid
+      ? pinnedSession.pinnedAt
+      : new Date().toISOString(),
+  });
+  savePendingStationParam('');
   upsertUserProfile(currentUser, stationId).catch(() => {});
 
   const linkEntry = userStations.find((s) => s.stationId === stationId);
@@ -1565,14 +2033,23 @@ async function connectToStation(stationId) {
       doc(db, 'stations', sid),
       (snap) => {
         if (!snap.exists()) {
+          const wasCol = isCollector();
           clearStationListeners();
           activeStationId = '';
+          clearPinnedSession(false);
           setMyRole('');
+          if (wasCol) clearCollectorLocalCache();
           syncState = 'idle';
           setStatus('تم حذف هذه المحطة من السحابة.', true);
           return;
         }
         activeStationDoc = snap.data();
+        if (pinnedSession && pinnedSession.stationId === sid && activeStationDoc?.name) {
+          writePinnedSession({
+            ...pinnedSession,
+            stationName: clampStr(activeStationDoc.name, 120, 'المنير'),
+          });
+        }
         lastSyncedHashes.station = stableHash(
           sanitizeStationUpdate(activeStationDoc, currentUser?.uid || 'u')
         );
@@ -1581,6 +2058,12 @@ async function connectToStation(stationId) {
         renderSyncUI();
       },
       (err) => {
+        if (isOfflineFirestoreError(err)) {
+          syncState = 'offline';
+          setStatus('تم فقدان الاتصال مؤقتاً — ستُستأنف المزامنة تلقائياً فور عودة الإنترنت.', false);
+          scheduleAutoReconnect();
+          return;
+        }
         syncState = 'error';
         setStatus(friendlyErrorAr(err), true);
         try {
@@ -1622,6 +2105,12 @@ async function connectToStation(stationId) {
           applyRemoteToApp();
         },
         (err) => {
+          if (isOfflineFirestoreError(err)) {
+            syncState = 'offline';
+            setStatus('تم فقدان الاتصال مؤقتاً — ستُستأنف المزامنة تلقائياً فور عودة الإنترنت.', false);
+            scheduleAutoReconnect();
+            return;
+          }
           syncState = 'error';
           setStatus(friendlyErrorAr(err), true);
           try {
@@ -1643,9 +2132,11 @@ async function connectToStation(stationId) {
           if (!snap.exists()) {
             clearStationListeners();
             activeStationId = '';
+            clearPinnedSession(false);
             setMyRole('');
+            clearCollectorLocalCache();
             syncState = 'idle';
-            setStatus('تمت إزالة حسابك من هذه المحطة.', true);
+            setStatus('تمت إزالة حسابك من هذه المحطة من قبل الإدارة.', true);
             return;
           }
           const d = snap.data();
@@ -1654,6 +2145,20 @@ async function connectToStation(stationId) {
             // Promoted or changed role — reconnect to load matching listeners!
             connectToStation(sid);
             return;
+          }
+          const nextGrp = normalizeGroupCode(d.assignedGroup);
+          const nextCode = normalizeCollectorCode(d.collectorCode);
+          if (nextGrp !== myAssignedGroup || nextCode !== myCollectorCode) {
+            myAssignedGroup = nextGrp;
+            myCollectorCode = nextCode;
+            if (pinnedSession && pinnedSession.stationId === sid) {
+              writePinnedSession({
+                ...pinnedSession,
+                assignedGroup: nextGrp,
+                collectorCode: nextCode,
+              });
+            }
+            if (typeof window.applyRoleUI === 'function') window.applyRoleUI(myRole);
           }
           renderSyncUI();
         },
@@ -1677,6 +2182,7 @@ async function connectToStation(stationId) {
               const order = { owner: 0, admin: 1, editor: 2, collector: 3 };
               return (
                 (order[a.role] ?? 9) - (order[b.role] ?? 9) ||
+                String(a.collectorCode || '').localeCompare(String(b.collectorCode || ''), 'en', { numeric: true }) ||
                 String(a.email || '').localeCompare(String(b.email || ''))
               );
             });
@@ -1685,10 +2191,26 @@ async function connectToStation(stationId) {
           if (!me && !isBootstrappedAdmin()) {
             clearStationListeners();
             activeStationId = '';
+            clearPinnedSession(false);
             setMyRole('');
             syncState = 'idle';
             setStatus('تمت إزالة حسابك من هذه المحطة.', true);
             return;
+          }
+          if (me) {
+            const nextGrp = normalizeGroupCode(me.assignedGroup);
+            const nextCode = normalizeCollectorCode(me.collectorCode);
+            if (nextGrp !== myAssignedGroup || nextCode !== myCollectorCode) {
+              myAssignedGroup = nextGrp;
+              myCollectorCode = nextCode;
+              if (pinnedSession && pinnedSession.stationId === sid) {
+                writePinnedSession({
+                  ...pinnedSession,
+                  assignedGroup: nextGrp,
+                  collectorCode: nextCode,
+                });
+              }
+            }
           }
           if (me && me.role !== myRole) {
             // If demoted to collector, reconnect cleanly to drop privileged listeners
@@ -1697,9 +2219,14 @@ async function connectToStation(stationId) {
               return;
             }
             setMyRole(me.role);
+            if (pinnedSession && pinnedSession.stationId === sid) {
+              writePinnedSession({ ...pinnedSession, role: me.role });
+            }
             attachAdminListenersIfAllowed(sid);
           }
           renderSyncUI();
+          if (typeof window.drawPayments === 'function') window.drawPayments();
+          if (typeof window.AlmunirOwnerReports?.render === 'function') window.AlmunirOwnerReports.render();
         },
         (err) => {
           try {
@@ -1812,6 +2339,7 @@ function getStationParamFromUrl() {
 }
 
 function clearStationParamFromUrl() {
+  savePendingStationParam('');
   try {
     const url = new URL(window.location.href);
     if (url.searchParams.has('station')) {
@@ -1825,23 +2353,95 @@ function clearStationParamFromUrl() {
 
 async function handleSignedInUser(user) {
   currentUser = user;
-  if (!user.emailVerified) {
+  const staffAccount = isStaffEmail(user.email);
+  if (!isAuthorizedAuthUser(user)) {
     syncState = 'error';
-    setStatus('بريد حساب Google غير مؤكد. استخدم حساب Google موثّق لتفعيل المزامنة السحابية.', true);
+    setStatus('بريد حساب Google غير مؤكد. استخدم حساب Google موثّق أو حساب كلمة السر المعتمد من المدير.', true);
     return;
   }
 
   syncState = 'connecting';
   pendingInvitesDetected = [];
-  setStatus('جارٍ تحميل محطاتك والتحقق من الدعوات…');
+  setStatus('جارٍ التحقق من الصلاحيات وربط المحطة…');
 
   try {
+    const urlStation = getStationParamFromUrl() || readPendingStationParam();
+    let localSavedId = '';
+    try {
+      localSavedId = localStorage.getItem(LOCAL_ACTIVE_STATION_KEY) || '';
+    } catch {
+      // ignore
+    }
+    const pinnedForUser =
+      pinnedSession && pinnedSession.email === authEmailLower(user) ? pinnedSession.stationId : '';
+
+    if (staffAccount) {
+      // Staff password accounts: verify direct admin-granted membership BEFORE writing users/{uid}
+      const staffCandidates = [
+        urlStation,
+        pinnedForUser,
+        localSavedId,
+        PRIMARY_STATION_ID,
+      ].filter((id, idx, arr) => id && SAFE_ID_RE.test(id) && arr.indexOf(id) === idx);
+
+      let matchedStation = '';
+      let sawOffline = false;
+      for (const sid of staffCandidates) {
+        const res = await verifyMembership(sid, user);
+        if (res.status === 'ok' && res.data) {
+          matchedStation = sid;
+          break;
+        }
+        if (res.status === 'offline') sawOffline = true;
+      }
+
+      if (matchedStation) {
+        try {
+          await loadUserStations(user);
+        } catch {
+          // first login — link doc will be created inside connectToStation
+        }
+        if (urlStation && matchedStation === urlStation) clearStationParamFromUrl();
+        setStatus('');
+        loginGateDismissed = true;
+        await connectToStation(matchedStation);
+        return;
+      }
+
+      if (sawOffline && pinnedSession?.stationId) {
+        syncState = 'offline';
+        setStatus('تم الاحتفاظ بتسجيل الدخول المثبّت — ستتم المزامنة فور عودة الإنترنت.', false);
+        renderSyncUI();
+        return;
+      }
+
+      // Membership was revoked or never granted by the station manager
+      const wasCol = pinnedSession?.role === 'collector' || isCollector();
+      isExplicitSignOut = true;
+      clearPinnedSession(false);
+      setMyRole('');
+      if (wasCol) clearCollectorLocalCache();
+      try {
+        await signOut(auth);
+      } catch {
+        // ignore
+      }
+      isExplicitSignOut = false;
+      syncState = 'error';
+      const revokedMsg = 'هذا الحساب غير مفعّل أو تم إلغاء صلاحيته من قِبل مدير المحطة.';
+      setStatus(revokedMsg, true);
+      setLoginGateMessage(revokedMsg, true);
+      loginGateDismissed = false;
+      renderSyncUI();
+      return;
+    }
+
     const profileActiveId = await upsertUserProfile(user);
     await loadUserStations(user);
 
-    const urlStation = getStationParamFromUrl();
     const candidates = new Set();
     if (urlStation) candidates.add(urlStation);
+    if (pinnedSession?.stationId) candidates.add(pinnedSession.stationId);
     candidates.add(PRIMARY_STATION_ID);
 
     let autoJoinedStationId = '';
@@ -1854,7 +2454,7 @@ async function handleSignedInUser(user) {
           await acceptInviteAtomic(inv, user);
           autoJoinedStationId = sid;
           await loadUserStations(user);
-          toast(`تم قبول الدعوة والربط بمحطة «${inv.stationName || sid}» (${roleShortAr(inv.role)})`);
+          toast(`تم قبول الدعوة وتثبيت الدخول لمحطة «${inv.stationName || sid}» (${roleShortAr(inv.role)})`);
         } catch (accErr) {
           pendingInvitesDetected.push(inv);
           setStatus(friendlyErrorAr(accErr), true);
@@ -1864,19 +2464,13 @@ async function handleSignedInUser(user) {
 
     if (isBootstrappedAdmin(user) && !userStations.some((s) => s.stationId === PRIMARY_STATION_ID)) {
       const m = await verifyMembership(PRIMARY_STATION_ID, user);
-      if (m) autoJoinedStationId = PRIMARY_STATION_ID;
-    }
-
-    let localSavedId = '';
-    try {
-      localSavedId = localStorage.getItem(LOCAL_ACTIVE_STATION_KEY) || '';
-    } catch {
-      // ignore
+      if (m.status === 'ok' && m.data) autoJoinedStationId = PRIMARY_STATION_ID;
     }
 
     const pickOrder = [
       autoJoinedStationId,
       urlStation,
+      pinnedForUser,
       profileActiveId,
       localSavedId,
       userStations[0]?.stationId || '',
@@ -1891,10 +2485,14 @@ async function handleSignedInUser(user) {
     }
 
     if (chosen) {
+      clearAutoReconnect();
       if (urlStation && chosen === urlStation) clearStationParamFromUrl();
       setStatus('');
+      loginGateDismissed = true;
       await connectToStation(chosen);
     } else if (urlStation) {
+      clearAutoReconnect();
+      clearPinnedSession(false);
       setMyRole('');
       syncState = 'idle';
       setStatus(
@@ -1905,36 +2503,61 @@ async function handleSignedInUser(user) {
       const input = $('csJoinStationInput');
       if (input) input.value = urlStation;
     } else {
+      clearAutoReconnect();
+      clearPinnedSession(false);
       setMyRole('');
       syncState = 'idle';
       setStatus('');
       renderSyncUI();
     }
   } catch (err) {
-    syncState = 'error';
-    setStatus(friendlyErrorAr(err), true);
+    // Keep pinned session alive if offline / network issue occurs
+    const offlineNow = isOfflineFirestoreError(err);
+    syncState = offlineNow ? 'offline' : 'error';
+    setStatus(
+      offlineNow
+        ? 'تم الاحتفاظ بتسجيل الدخول والبيانات محلياً — ستتم المزامنة تلقائياً فور توفر الاتصال.'
+        : friendlyErrorAr(err),
+      !offlineNow
+    );
+    renderSyncUI();
+    if (offlineNow) {
+      scheduleAutoReconnect();
+    }
   }
 }
 
 // ── Public Actions ──
-async function signIn() {
+async function signIn(options = {}) {
   if (isSigningIn) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     setStatus('أنت تعمل الآن دون اتصال بالإنترنت. يمكنك المتابعة محلياً والمزامنة فور عودة الشبكة.', false);
     return;
   }
+  const urlSt = getStationParamFromUrl();
+  if (urlSt) savePendingStationParam(urlSt);
+
   await ensureInitialized();
   if (!auth || !googleProvider) {
     setStatus('تعذر تهيئة خدمة تسجيل الدخول. تحقق من الاتصال ثم أعد المحاولة.', true);
     return;
   }
 
+  await ensureAuthPersistence();
   isSigningIn = true;
   renderSyncUI();
-  setStatus('جارٍ فتح نافذة تسجيل الدخول بحساب Google…');
+  setStatus('جارٍ فتح نافذة تسجيل الدخول بحساب Google وتثبيت الجلسة…');
 
   try {
-    googleProvider.setCustomParameters({ prompt: 'select_account' });
+    const rememberedEmail = readLastEmail();
+    const forceSelect = Boolean(options?.selectAccount);
+    const customParams = {};
+    if (rememberedEmail && !forceSelect) {
+      customParams.login_hint = rememberedEmail;
+    } else {
+      customParams.prompt = 'select_account';
+    }
+    googleProvider.setCustomParameters(customParams);
     await signInWithPopup(auth, googleProvider);
   } catch (err) {
     const code = err?.code || '';
@@ -1963,11 +2586,328 @@ async function signIn() {
   }
 }
 
-async function handleSignOut() {
-  if (!auth) return;
+function setLoginGateMessage(msg = '', isError = false, showProviderHelp = false) {
+  const el = $('lgStatusMsg');
+  if (el) {
+    el.textContent = msg;
+    el.style.color = isError ? '#b42318' : '#156589';
+    el.style.display = msg ? 'block' : 'none';
+  }
+  const helpEl = $('lgProviderHelp');
+  if (helpEl) {
+    helpEl.style.display = showProviderHelp ? 'block' : 'none';
+  }
+}
+
+function renderUnifiedLoginGate() {
+  const gate = $('unifiedLoginGate');
+  if (!gate) return;
+  const isSignedIn = Boolean(currentUser || (pinnedSession && pinnedSession.stationId));
+  const pendingSt = getStationParamFromUrl() || readPendingStationParam() || PRIMARY_STATION_ID;
+  const shouldShow = !isSignedIn && !loginGateDismissed;
+  gate.style.display = shouldShow ? 'flex' : 'none';
+  if (shouldShow) {
+    const stBadge = $('lgStationCode');
+    if (stBadge) stBadge.textContent = pendingSt;
+    const uIn = $('lgStaffUser');
+    if (uIn && !uIn.value) {
+      const lastStaff = readLastStaffName();
+      if (lastStaff) uIn.value = lastStaff;
+    }
+  }
+}
+
+function openLoginGate() {
+  const gate = $('unifiedLoginGate');
+  if (!gate) {
+    openPanel('sync');
+    return;
+  }
+  loginGateDismissed = false;
+  const pendingSt = getStationParamFromUrl() || readPendingStationParam() || PRIMARY_STATION_ID;
+  savePendingStationParam(pendingSt);
+  setLoginGateMessage('', false, false);
+  gate.style.display = 'flex';
+  const stBadge = $('lgStationCode');
+  if (stBadge) stBadge.textContent = pendingSt;
+  const uIn = $('lgStaffUser');
+  if (uIn && !uIn.value) {
+    const lastStaff = readLastStaffName();
+    if (lastStaff) uIn.value = lastStaff;
+  }
+}
+
+function dismissLoginGate() {
+  loginGateDismissed = true;
+  const gate = $('unifiedLoginGate');
+  if (gate) gate.style.display = 'none';
+}
+
+async function signInWithPassword(source = 'panel') {
+  if (isSigningIn) return;
+  const isGate = source === 'gate';
+  const userInput = $(isGate ? 'lgStaffUser' : 'csStaffUser');
+  const passInput = $(isGate ? 'lgStaffPass' : 'csStaffPass');
+  const rawUser = String(userInput?.value || '').trim();
+  const rawPass = String(passInput?.value || '');
+  const sid =
+    getStationParamFromUrl() ||
+    readPendingStationParam() ||
+    PRIMARY_STATION_ID;
+
+  if (!rawUser) {
+    const msg = 'أدخل اسم المستخدم أو الرمز (مثل: المتحصل رقم 1 أو المحاسب).';
+    if (isGate) setLoginGateMessage(msg, true);
+    else setStatus(msg, true);
+    userInput?.focus();
+    return;
+  }
+  if (rawPass.length < 6) {
+    const msg = 'أدخل كلمة السر (6 أحرف أو أرقام على الأقل).';
+    if (isGate) setLoginGateMessage(msg, true);
+    else setStatus(msg, true);
+    passInput?.focus();
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const msg = 'يلزم الاتصال بالإنترنت لتسجيل الدخول أول مرة فقط، وبعدها يبقى الدخول مثبّتاً حتى بدون إنترنت.';
+    if (isGate) setLoginGateMessage(msg, true);
+    else setStatus(msg, true);
+    return;
+  }
+
+  savePendingStationParam(sid);
+  await ensureInitialized();
+  if (!auth) {
+    const msg = 'تعذر تهيئة خدمة تسجيل الدخول. تحقق من الإنترنت وأعد المحاولة.';
+    if (isGate) setLoginGateMessage(msg, true);
+    else setStatus(msg, true);
+    return;
+  }
+
+  await ensureAuthPersistence();
+  isSigningIn = true;
+  renderSyncUI();
+  const busyMsg = 'جارٍ التحقق من اسم المستخدم وكلمة السر وتثبيت الجلسة…';
+  if (isGate) setLoginGateMessage(busyMsg, false, false);
+  else setStatus(busyMsg, false);
+
+  try {
+    const loginEmail = rawUser.includes('@')
+      ? rawUser.toLowerCase()
+      : await deriveStaffEmail(sid, rawUser);
+    writeLastStaffName(rawUser);
+    await signInWithEmailAndPassword(auth, loginEmail, rawPass);
+    if (passInput) passInput.value = '';
+    setLoginGateMessage('', false, false);
+    loginGateDismissed = true;
+    toast(`مرحباً ${rawUser} — تم تثبيت تسجيل الدخول بنجاح`);
+  } catch (err) {
+    const code = String(err?.code || '');
+    if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+      const msg = 'الدخول بكلمة السر غير مفعّل بعد في مشروع Firebase. اطلب من مدير المحطة تفعيل Email/Password مرة واحدة.';
+      if (isGate) setLoginGateMessage(msg, true, true);
+      else {
+        setStatus(msg, true);
+        openEmailProviderHelpModal();
+      }
+    } else if (
+      code === 'auth/invalid-credential' ||
+      code === 'auth/wrong-password' ||
+      code === 'auth/user-not-found' ||
+      code === 'auth/invalid-email'
+    ) {
+      const msg = 'اسم المستخدم أو كلمة السر غير صحيحة. تأكد منهما من مدير المحطة.';
+      if (isGate) setLoginGateMessage(msg, true, false);
+      else setStatus(msg, true);
+    } else if (code === 'auth/too-many-requests') {
+      const msg = 'محاولات دخول كثيرة متتالية. انتظر دقيقتين ثم أعد المحاولة.';
+      if (isGate) setLoginGateMessage(msg, true, false);
+      else setStatus(msg, true);
+    } else if (code === 'auth/network-request-failed') {
+      const msg = 'تعذر الاتصال بالخادم. تحقق من اتصال الإنترنت.';
+      if (isGate) setLoginGateMessage(msg, true, false);
+      else setStatus(msg, true);
+    } else {
+      const msg = err?.message || 'تعذر تسجيل الدخول بكلمة السر.';
+      if (isGate) setLoginGateMessage(msg, true, false);
+      else setStatus(msg, true);
+    }
+  } finally {
+    isSigningIn = false;
+    renderSyncUI();
+  }
+}
+
+async function copyLastCreatedCreds() {
+  if (!lastCreatedShareText) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(lastCreatedShareText);
+      toast('تم نسخ بيانات الدخول جاهزة للإرسال عبر واتساب');
+      return;
+    }
+  } catch {
+    // fallback to textarea selection
+  }
+  const ta = $('csCreatedCredsBox');
+  if (ta) {
+    ta.select();
+    try {
+      document.execCommand('copy');
+      toast('تم نسخ بيانات الدخول');
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function createStaffPasswordAccount() {
+  if (isBusy || !db || !activeStationId || !canManageStation()) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    setStatus('يلزم الاتصال بالإنترنت لإنشاء حساب موظف جديد.', true);
+    return;
+  }
+  const nameIn = $('csNewStaffName');
+  const roleIn = $('csNewStaffRole');
+  const groupIn = $('csNewStaffGroup');
+  const codeIn = $('csNewStaffCode');
+  const passIn = $('csNewStaffPass');
+  const displayName = clampRawStr(String(nameIn?.value || '').replace(/\s+/g, ' ').trim(), 120);
+  const role = String(roleIn?.value || 'collector').trim();
+  const assignedGroup = role === 'collector' ? normalizeGroupCode(groupIn?.value) : '';
+  const rawLetters = normalizeCollectorCode(codeIn?.value).replace(/[^A-Z]/g, '').slice(0, 2);
+  const collectorCode = rawLetters.length === 2 ? rawLetters : suggestCollectorCode(role, assignedGroup, displayName);
+  const password = String(passIn?.value || '');
+
+  if (displayName.length < 2) {
+    setStatus('أدخل اسم الحساب (مثل: المتحصل رقم 1 أو المحاسب).', true);
+    nameIn?.focus();
+    return;
+  }
+  if (!['collector', 'editor', 'admin'].includes(role)) {
+    setStatus('اختر صلاحية صحيحة.', true);
+    return;
+  }
+  if (password.length < 6 || password.length > 128) {
+    setStatus('كلمة السر يجب أن تكون 6 أحرف أو أرقام على الأقل.', true);
+    passIn?.focus();
+    return;
+  }
+  const cfg = loadedFirebaseConfig || readCachedFirebaseConfig();
+  if (!cfg?.apiKey || !cfg?.projectId) {
+    setStatus('تعذر قراءة إعدادات Firebase لإنشاء الحساب.', true);
+    return;
+  }
+
+  isBusy = true;
+  renderSyncUI();
+  setStatus(`جارٍ إنشاء حساب «${displayName}» وتحديد صلاحيته (${roleShortAr(role)})…`);
+
+  let secondaryApp = null;
+  let newUid = '';
+  try {
+    const staffEmail = await deriveStaffEmail(activeStationId, displayName);
+    if (!STAFF_EMAIL_RE.test(staffEmail)) {
+      throw new Error('تعذر توليد معرّف صالح لهذا الاسم.');
+    }
+    const existingDup = membersList.find(
+      (m) => String(m.email || '').toLowerCase() === staffEmail
+    );
+    if (existingDup) {
+      setStatus(`يوجد بالفعل حساب مفعّل بنفس الاسم «${displayName}».`, true);
+      return;
+    }
+
+    secondaryApp = initializeApp(cfg, `almunir-staff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    const secondaryAuth = getAuth(secondaryApp);
+    await setPersistence(secondaryAuth, inMemoryPersistence);
+    const cred = await createUserWithEmailAndPassword(secondaryAuth, staffEmail, password);
+    newUid = cred.user.uid;
+    await updateProfile(cred.user, { displayName }).catch(() => {});
+    await signOut(secondaryAuth).catch(() => {});
+
+    const ts = serverTimestamp();
+    await setDoc(doc(db, 'stations', activeStationId, 'members', newUid), {
+      uid: newUid,
+      stationId: activeStationId,
+      email: staffEmail,
+      displayName,
+      role,
+      assignedGroup,
+      collectorCode,
+      addedBy: currentUser.uid,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+
+    if (nameIn) nameIn.value = '';
+    if (passIn) passIn.value = '';
+    if (codeIn) codeIn.value = '';
+    if (groupIn) groupIn.value = '';
+
+    const fixedLink = getFixedStationLink(activeStationId);
+    const stName = activeStationDoc?.name || 'المنير';
+    const shareText = [
+      `بيانات الدخول — ${stName}`,
+      `الرابط الثابت: ${fixedLink}`,
+      `اسم المستخدم: ${displayName}`,
+      `كلمة السر: ${password}`,
+      `الصلاحية: ${roleShortAr(role)}`,
+      collectorCode ? `رمز المحصّل في السندات: ${collectorCode}` : '',
+      role === 'collector' ? `المجموعة المخصصة: ${groupLabelAr(assignedGroup)}` : '',
+      `(بعد الدخول أول مرة يبقى الحساب مثبّتاً على الهاتف تلقائياً)`,
+    ].filter(Boolean).join('\n');
+    lastCreatedShareText = shareText;
+
+    setStatus(`تم إنشاء حساب «${displayName}» بصلاحية «${roleLabelAr(role)}»${collectorCode ? ` (رمز: ${collectorCode})` : ''} بنجاح.`);
+    toast(`تم إنشاء حساب ${displayName}`);
+
+    if (typeof window.openModal === 'function') {
+      window.openModal(
+        'تم إنشاء حساب الدخول بكلمة السر',
+        `<div class="notice" style="margin-bottom:10px">
+          احفظ أو أرسل هذه البيانات الآن — <b>كلمة السر لا تُخزَّن بشكل مكشوف</b> داخل قاعدة البيانات لحماية المحطة.
+        </div>
+        <textarea id="csCreatedCredsBox" readonly rows="6" style="width:100%;font-family:inherit;font-size:13px;line-height:1.7;padding:10px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;color:#0f2c44;margin-bottom:10px">${escHtml(shareText)}</textarea>
+        <div class="actions" style="flex-wrap:wrap">
+          <button type="button" class="good" onclick="AlmunirCloudSync.copyLastCreatedCreds()">نسخ البيانات للواتساب</button>
+          <button type="button" class="secondary" onclick="AlmunirCloudSync.clearLastCreatedCreds();closeModal()">تم الحفظ وإغلاق</button>
+        </div>`
+      );
+    }
+  } catch (err) {
+    const code = String(err?.code || '');
+    if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+      setStatus('يجب تفعيل خيار Email/Password مرة واحدة من لوحة Firebase أولاً.', true);
+      openEmailProviderHelpModal();
+    } else if (code === 'auth/email-already-in-use') {
+      setStatus(
+        `الاسم «${displayName}» مستخدم مسبقاً (ربما لحساب محذوف سابقاً). استخدم اسماً أو رقماً جديداً مثل: «${displayName} جديد» أو رمزاً آخر.`,
+        true
+      );
+    } else if (code === 'auth/weak-password') {
+      setStatus('كلمة السر ضعيفة — استخدم 6 أحرف أو أرقام على الأقل.', true);
+    } else {
+      setStatus(friendlyErrorAr(err), true);
+    }
+  } finally {
+    if (secondaryApp) {
+      await deleteApp(secondaryApp).catch(() => {});
+    }
+    isBusy = false;
+    renderSyncUI();
+  }
+}
+
+async function performSignOutNow() {
+  const wasCollector = isCollector() || pinnedSession?.role === 'collector';
+  isExplicitSignOut = true;
   clearStationListeners();
   activeStationId = '';
+  clearPinnedSession(false);
   setMyRole('');
+  if (wasCollector) clearCollectorLocalCache();
   userStations = [];
   pendingInvitesDetected = [];
   syncState = 'idle';
@@ -1977,12 +2917,56 @@ async function handleSignOut() {
     // ignore
   }
   try {
-    await signOut(auth);
+    if (auth) await signOut(auth);
   } finally {
     currentUser = null;
-    setStatus('تم تسجيل الخروج.');
+    isExplicitSignOut = false;
+    setStatus('تم تسجيل الخروج. يمكنك إعادة الدخول فوراً بنفس الحساب المسجّل.');
     renderActivityUI();
     renderSyncUI();
+  }
+}
+
+async function handleSignOut(force = false) {
+  const pending = pendingCountForStation();
+  if (pending > 0) {
+    const msg = `توجد ${pending} عملية (قراءة/تحصيل) محفوظة على هذا الجهاز ولم تُرفع للسحابة بعد. اتصل بالإنترنت واضغط «مزامنة الآن» أولاً قبل تسجيل الخروج حتى لا تفقد البيانات.`;
+    setStatus(msg, true);
+    if (typeof window.appNotice === 'function') {
+      window.appNotice(msg, 'لا يمكن تسجيل الخروج قبل المزامنة');
+    }
+    return;
+  }
+
+  if (force || typeof window.openModal !== 'function') {
+    await performSignOutNow();
+    return;
+  }
+
+  const col = isCollector() || pinnedSession?.role === 'collector';
+  const emailLabel = authEmailLower(currentUser) || pinnedSession?.email || '';
+  if (col) {
+    window.openModal(
+      'تسجيل الخروج من حساب المحصّل المثبّت',
+      `<div class="notice" style="background:#fef3c7;border-color:#f59e0b;color:#78350f;margin-bottom:10px">
+         <b>تنبيه:</b> تسجيل الدخول مثبّت على هذا الهاتف لحساب المحصّل <b class="num">${escHtml(emailLabel)}</b> الممنوح من إدارة المحطة لتسهيل الدخول التلقائي والمزامنة اليومية.
+       </div>
+       <label style="display:flex;align-items:center;gap:8px;margin:10px 0 14px;font-weight:600;color:#0f2c44">
+         <input id="csSignOutConfirmCb" type="checkbox" style="width:auto" onchange="const b=document.getElementById('csSignOutRunBtn');if(b)b.disabled=!this.checked;">
+         <span>أؤكد رغبتي في تسجيل الخروج وفك تثبيت الجلسة مؤقتاً على هذا الهاتف</span>
+       </label>
+       <div class="actions">
+         <button id="csSignOutRunBtn" type="button" class="danger" disabled onclick="closeModal();AlmunirCloudSync.confirmSignOutNow()">تأكيد تسجيل الخروج</button>
+         <button type="button" class="secondary" onclick="closeModal()">إبقاء الدخول مثبّتاً</button>
+       </div>`
+    );
+  } else {
+    window.appConfirm(
+      `تسجيل الخروج من الحساب المثبّت (${emailLabel}) على هذا الجهاز؟`,
+      () => performSignOutNow(),
+      'تأكيد تسجيل الخروج',
+      false
+    );
   }
 }
 
@@ -2089,7 +3073,7 @@ async function createStationWorkspace(usePrimary = false) {
 }
 
 async function joinStationById(rawStationId) {
-  if (isBusy || !db || !currentUser || !currentUser.emailVerified) return;
+  if (isBusy || !db || !currentUser || !isAuthorizedAuthUser(currentUser)) return;
   const sid = String(rawStationId ?? $('csJoinStationInput')?.value ?? '').trim();
   if (!sid || !SAFE_ID_RE.test(sid) || sid.length > 128) {
     setStatus('أدخل رمز محطة صحيح (أحرف إنجليزية وأرقام و _ أو - فقط).', true);
@@ -2101,11 +3085,11 @@ async function joinStationById(rawStationId) {
   setStatus(`جارٍ التحقق من صلاحية الوصول للمحطة «${sid}»…`);
 
   try {
-    const existingMember = await verifyMembership(sid, currentUser);
-    if (existingMember) {
+    const existingCheck = await verifyMembership(sid, currentUser);
+    if (existingCheck.status === 'ok' && existingCheck.data) {
       await connectToStation(sid);
-      setStatus(`تم الاتصال بالمحطة «${sid}» بنجاح.`);
-      toast('تم الاتصال بالمحطة بنجاح');
+      setStatus(`تم الاتصال بالمحطة «${sid}» وتثبيت الدخول بنجاح.`);
+      toast('تم الاتصال وتثبيت تسجيل الدخول بنجاح');
       return;
     }
 
@@ -2158,6 +3142,9 @@ async function inviteEmail(rawEmail, rawRole) {
   const email = String(rawEmail ?? $('csInviteEmail')?.value ?? '').trim().toLowerCase();
   const picked = String(rawRole ?? $('csInviteRole')?.value ?? 'collector');
   const role = ['admin', 'editor', 'collector'].includes(picked) ? picked : 'collector';
+  const assignedGroup = role === 'collector' ? normalizeGroupCode($('csInviteGroup')?.value) : '';
+  const rawInvLetters = normalizeCollectorCode($('csInviteCode')?.value).replace(/[^A-Z]/g, '').slice(0, 2);
+  const collectorCode = rawInvLetters.length === 2 ? rawInvLetters : suggestCollectorCode(role, assignedGroup, email);
 
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 200) {
     setStatus('يرجى إدخال بريد إلكتروني صحيح (مثل example@gmail.com).', true);
@@ -2193,6 +3180,8 @@ async function inviteEmail(rawEmail, rawRole) {
           stationName,
           email,
           role,
+          assignedGroup,
+          collectorCode,
           status: 'pending',
           invitedBy: currentUser.uid,
           acceptedBy: '',
@@ -2202,6 +3191,8 @@ async function inviteEmail(rawEmail, rawRole) {
       } else if (existing && existing.status === 'pending') {
         await updateDoc(invRef, {
           role,
+          assignedGroup,
+          collectorCode,
           stationName,
           updatedAt: serverTimestamp(),
         });
@@ -2209,6 +3200,8 @@ async function inviteEmail(rawEmail, rawRole) {
         await updateDoc(invRef, {
           status: 'pending',
           role,
+          assignedGroup,
+          collectorCode,
           acceptedBy: '',
           updatedAt: serverTimestamp(),
         });
@@ -2218,6 +3211,8 @@ async function inviteEmail(rawEmail, rawRole) {
           stationName,
           email,
           role,
+          assignedGroup,
+          collectorCode,
           status: 'pending',
           invitedBy: currentUser.uid,
           acceptedBy: '',
@@ -2231,7 +3226,11 @@ async function inviteEmail(rawEmail, rawRole) {
 
     const emailEl = $('csInviteEmail');
     if (emailEl) emailEl.value = '';
-    setStatus(`تمت إضافة ${email} بصلاحية «${roleLabelAr(role)}». عند تسجيل الدخول من الهاتف الآخر سيرتبط تلقائياً.`);
+    const invCodeEl = $('csInviteCode');
+    if (invCodeEl) invCodeEl.value = '';
+    const invGrpEl = $('csInviteGroup');
+    if (invGrpEl) invGrpEl.value = '';
+    setStatus(`تمت إضافة ${email} بصلاحية «${roleLabelAr(role)}»${collectorCode ? ` (رمز: ${collectorCode})` : ''}. عند تسجيل الدخول من الهاتف الآخر سيرتبط تلقائياً.`);
     toast(`تمت دعوة ${email} بنجاح`);
   } catch (err) {
     setStatus(friendlyErrorAr(err), true);
@@ -2281,6 +3280,44 @@ async function updateMemberRole(memberUid, nextRole) {
     });
     setStatus(`تم تحديث الصلاحية إلى «${roleLabelAr(nextRole)}».`);
     toast(`تم تحديث الصلاحية: ${roleShortAr(nextRole)}`);
+  } catch (err) {
+    setStatus(friendlyErrorAr(err), true);
+    try {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    } catch {
+      // logged
+    }
+  } finally {
+    isBusy = false;
+    renderSyncUI();
+  }
+}
+
+async function updateMemberAssignment(memberUid, nextGroup, nextCode) {
+  if (isBusy || !db || !activeStationId || !canManageStation()) return;
+  const target = membersList.find((m) => m.uid === memberUid);
+  if (!target) return;
+  if (target.role === 'owner' && memberUid !== currentUser?.uid && !isBootstrappedAdmin()) return;
+
+  const assignedGroup = normalizeGroupCode(nextGroup);
+  const collectorCode = normalizeCollectorCode(nextCode);
+
+  isBusy = true;
+  const path = `stations/${activeStationId}/members/${memberUid}`;
+  try {
+    await updateDoc(doc(db, 'stations', activeStationId, 'members', memberUid), {
+      assignedGroup,
+      collectorCode,
+      updatedAt: serverTimestamp(),
+    });
+    const label = [
+      collectorCode ? `رمز: ${collectorCode}` : '',
+      groupLabelAr(assignedGroup),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    setStatus(`تم تحديث تخصيص ${target.displayName || target.email}: ${label}`);
+    toast(`تم حفظ التخصيص (${label})`);
   } catch (err) {
     setStatus(friendlyErrorAr(err), true);
     try {
@@ -2353,8 +3390,7 @@ async function removeMember(memberUid, emailLabel = '') {
 }
 
 function getJoinLink() {
-  if (!activeStationId) return window.location.origin + '/';
-  return `${window.location.origin}/?station=${encodeURIComponent(activeStationId)}`;
+  return getFixedStationLink(activeStationId || PRIMARY_STATION_ID);
 }
 
 async function copyJoinLink() {
@@ -2538,9 +3574,11 @@ function renderHeaderButton() {
   const btn = $('headerSyncBtn');
   if (!btn) return;
   const online = typeof navigator === 'undefined' || navigator.onLine !== false;
-  const pending = pendingCountForStation();
+  const pending = pendingCountForStation(activeStationId || pinnedSession?.stationId || '');
   if (!online) {
-    btn.textContent = pending ? `أوفلاين (${pending} معلّقة)` : 'محلي (أوفلاين)';
+    btn.textContent = pending
+      ? `أوفلاين (${pending} معلّقة)`
+      : (pinnedSession ? 'مثبّت · أوفلاين' : 'محلي (أوفلاين)');
     btn.dataset.state = 'offline';
   } else if (currentUser && activeStationId) {
     if (syncState === 'syncing' || syncState === 'connecting') {
@@ -2553,6 +3591,9 @@ function renderHeaderButton() {
       btn.textContent = isCollector() ? 'متصل · محصّل' : 'متصل · مزامنة';
       btn.dataset.state = 'synced';
     }
+  } else if (pinnedSession && pinnedSession.stationId) {
+    btn.textContent = pending ? `مثبّت (${pending} معلّقة)` : 'دخول مثبّت';
+    btn.dataset.state = 'syncing';
   } else if (currentUser) {
     btn.textContent = 'اختر محطة';
     btn.dataset.state = 'idle';
@@ -2625,12 +3666,36 @@ function renderSyncUI() {
     msgEl.style.display = statusMessage ? 'block' : 'none';
   }
 
-  const isSignedIn = Boolean(currentUser);
-  const isConnected = Boolean(currentUser && activeStationId);
+  const hasPinnedOffline = Boolean(pinnedSession && pinnedSession.stationId && (!currentUser || !activeStationId));
+  const isSignedIn = Boolean(currentUser || hasPinnedOffline);
+  const isConnected = Boolean((currentUser && activeStationId) || hasPinnedOffline);
 
   if (signedOutEl) signedOutEl.style.display = !isSignedIn ? 'block' : 'none';
   if (noStationEl) noStationEl.style.display = isSignedIn && !isConnected ? 'block' : 'none';
   if (connectedEl) connectedEl.style.display = isConnected ? 'block' : 'none';
+
+  const lastHintBox = $('csLastAccountHint');
+  const lastEmail = readLastEmail();
+  if (lastHintBox) {
+    if (!isSignedIn && lastEmail && !isStaffEmail(lastEmail)) {
+      lastHintBox.style.display = 'flex';
+      const emEl = $('csLastEmailLabel');
+      if (emEl) emEl.textContent = lastEmail;
+    } else {
+      lastHintBox.style.display = 'none';
+    }
+  }
+  const staffUserInput = $('csStaffUser');
+  if (!isSignedIn && staffUserInput && !staffUserInput.value) {
+    const lastStaff = readLastStaffName();
+    if (lastStaff) staffUserInput.value = lastStaff;
+  }
+  renderUnifiedLoginGate();
+
+  const pinnedBadge = $('csPinnedBadge');
+  if (pinnedBadge) {
+    pinnedBadge.style.display = isConnected ? 'inline-flex' : 'none';
+  }
 
   if (signedInEmailNoSt && currentUser) {
     signedInEmailNoSt.textContent = currentUser.email || '';
@@ -2664,16 +3729,30 @@ function renderSyncUI() {
   }
 
   if (isConnected) {
-    if (stationNameEl) stationNameEl.textContent = activeStationDoc?.name || 'المنير';
-    if (stationIdEl) stationIdEl.textContent = activeStationId;
-    if (userEmailEl) userEmailEl.textContent = currentUser?.email || '';
-    if (userRoleEl) userRoleEl.textContent = roleLabelAr(myRole);
+    const shownStationName = activeStationDoc?.name || pinnedSession?.stationName || 'المنير';
+    const shownStationId = activeStationId || pinnedSession?.stationId || '—';
+    const shownEmail = currentUser?.email || pinnedSession?.email || '';
+    const shownDisplayName = pinnedSession?.displayName || currentUser?.displayName || '';
+    const shownRole = myRole || pinnedSession?.role || '';
+    const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+    if (stationNameEl) stationNameEl.textContent = shownStationName;
+    if (stationIdEl) stationIdEl.textContent = shownStationId;
+    if (userEmailEl) userEmailEl.textContent = formatUserIdentity(shownEmail, shownDisplayName);
+    if (userRoleEl) userRoleEl.textContent = roleLabelAr(shownRole);
+    const fixedLinkIn = $('csFixedStationLinkInput');
+    if (fixedLinkIn) fixedLinkIn.value = getFixedStationLink(shownStationId);
     if (lastSyncEl) {
-      lastSyncEl.textContent = lastSyncAt ? `آخر مزامنة: ${lastSyncAt}` : 'جارٍ الاتصال…';
+      if (currentUser && activeStationId) {
+        lastSyncEl.textContent = lastSyncAt ? `آخر مزامنة: ${lastSyncAt}` : 'جارٍ الاتصال…';
+      } else if (!isOnlineNow) {
+        lastSyncEl.textContent = 'جلسة مثبّتة (أوفلاين — ستتزامن تلقائياً)';
+      } else {
+        lastSyncEl.textContent = 'جارٍ استعادة الجلسة المثبّتة…';
+      }
     }
 
     shareBtns.forEach((b) => {
-      b.style.display = canManageStation() ? '' : 'none';
+      b.style.display = canManageStation() && currentUser && activeStationId ? '' : 'none';
     });
 
     if (switcherWrap && switcherSel) {
@@ -2706,15 +3785,23 @@ function renderSyncUI() {
       if (canManageStation() && invitesList.length) {
         invitesWrap.style.display = 'block';
         invitesEl.innerHTML = invitesList
-          .map(
-            (inv) => `<div class="rowline" style="align-items:center;flex-wrap:wrap">
+          .map((inv) => {
+            const iGrp = normalizeGroupCode(inv.assignedGroup);
+            const iCode = normalizeCollectorCode(inv.collectorCode);
+            const extra = [
+              iCode ? `رمز: ${iCode}` : '',
+              iGrp ? `مجموعة ${iGrp}` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            return `<div class="rowline" style="align-items:center;flex-wrap:wrap">
               <div>
                 <b class="num">${escHtml(inv.email)}</b>
-                <div class="muted">بانتظار تسجيل الدخول · الصلاحية: ${escHtml(roleLabelAr(inv.role))}</div>
+                <div class="muted">بانتظار تسجيل الدخول · ${escHtml(roleLabelAr(inv.role))}${extra ? ` · <b>${escHtml(extra)}</b>` : ''}</div>
               </div>
               <button type="button" class="small danger" data-cs-revoke-inv="${escHtml(inv.inviteId)}" data-cs-email="${escHtml(inv.email)}">إلغاء الدعوة</button>
-            </div>`
-          )
+            </div>`;
+          })
           .join('');
       } else {
         invitesWrap.style.display = 'none';
@@ -2732,27 +3819,66 @@ function renderSyncUI() {
           .map((m) => {
             const isMe = m.uid === currentUser?.uid;
             const isOwner = m.role === 'owner';
+            const isStaff = isStaffEmail(m.email);
+            const mGrp = normalizeGroupCode(m.assignedGroup);
+            const mCodeRaw = normalizeCollectorCode(m.collectorCode);
+            const mCode =
+              typeof window !== 'undefined' && typeof window.deriveCollectorInitials === 'function'
+                ? window.deriveCollectorInitials(m.displayName || m.email, mCodeRaw, '')
+                : mCodeRaw;
+            const labelForConfirm = isStaff ? (m.displayName || 'حساب موظف') : m.email;
+            const canEditAssign = allowManage && (!isOwner || isMe || isBootstrappedAdmin());
             const controls = [];
+            if (canEditAssign) {
+              controls.push(
+                `<input type="text" maxlength="2" value="${escHtml(mCode)}" placeholder="AH" data-cs-code-input="${escHtml(m.uid)}" aria-label="رمز المحصّل (حرفان إنجليزي)" title="حرفان إنجليزي بداية رقم سند التحصيل" oninput="this.value=this.value.replace(/[^a-zA-Z]/g,'').toUpperCase().slice(0,2)" style="width:58px;padding:4px 6px;font-size:11.5px;font-weight:700;direction:ltr;text-align:center;text-transform:uppercase">`
+              );
+              if (m.role === 'collector') {
+                controls.push(
+                  `<select class="small" style="width:auto;min-width:104px;padding:4px 6px;font-size:11.5px" data-cs-group-select="${escHtml(m.uid)}" aria-label="المجموعة المخصصة">
+                    <option value="" ${!mGrp ? 'selected' : ''}>كل المجموعات</option>
+                    <option value="1" ${mGrp === '1' ? 'selected' : ''}>مجموعة 1</option>
+                    <option value="2" ${mGrp === '2' ? 'selected' : ''}>مجموعة 2</option>
+                    <option value="3" ${mGrp === '3' ? 'selected' : ''}>مجموعة 3</option>
+                    <option value="4" ${mGrp === '4' ? 'selected' : ''}>مجموعة 4</option>
+                  </select>`
+                );
+              }
+              controls.push(
+                `<button type="button" class="small secondary" data-cs-save-assign="${escHtml(m.uid)}" title="حفظ الرمز والمجموعة">حفظ</button>`
+              );
+            }
             if (allowRoleChange && !isOwner && !isMe) {
               controls.push(
-                `<select class="small" style="width:auto;min-width:155px;padding:4px 8px;font-size:11.5px" data-cs-role-select="${escHtml(m.uid)}" aria-label="تغيير الصلاحية">
-                  <option value="collector" ${m.role === 'collector' ? 'selected' : ''}>محصّل وقارئ (محدود)</option>
-                  <option value="editor" ${m.role === 'editor' ? 'selected' : ''}>محرر عام</option>
+                `<select class="small" style="width:auto;min-width:140px;padding:4px 6px;font-size:11.5px" data-cs-role-select="${escHtml(m.uid)}" aria-label="تغيير الصلاحية">
+                  <option value="collector" ${m.role === 'collector' ? 'selected' : ''}>متحصّل (محدود)</option>
+                  <option value="editor" ${m.role === 'editor' ? 'selected' : ''}>محاسب / مشرف</option>
                   <option value="admin" ${m.role === 'admin' ? 'selected' : ''}>مدير مشارك</option>
                 </select>`
               );
             }
             if (allowManage && !isOwner && !isMe) {
               controls.push(
-                `<button type="button" class="small danger" data-cs-remove-uid="${escHtml(m.uid)}" data-cs-email="${escHtml(m.email)}">إزالة</button>`
+                `<button type="button" class="small danger" data-cs-remove-uid="${escHtml(m.uid)}" data-cs-email="${escHtml(labelForConfirm)}">إزالة</button>`
               );
             }
-            return `<div class="rowline" style="align-items:center;flex-wrap:wrap">
+            const subIdentity = isStaff
+              ? `<span style="color:#0f7653;font-weight:600">دخول بكلمة سر</span>`
+              : `<span class="num">${escHtml(m.email)}</span>`;
+            const badges = [
+              mCode ? `<span class="code-chip num">${escHtml(mCode)}</span>` : '',
+              m.role === 'collector'
+                ? `<span class="grp-chip ${mGrp ? `g-${mGrp}` : ''}">${escHtml(groupLabelAr(mGrp))}</span>`
+                : '',
+            ]
+              .filter(Boolean)
+              .join(' ');
+            return `<div class="rowline" style="align-items:center;flex-wrap:wrap;gap:8px">
               <div>
-                <b>${escHtml(m.displayName || m.email)}${isMe ? ' (أنت)' : ''}</b>
-                <div class="muted"><span class="num">${escHtml(m.email)}</span> · ${escHtml(roleLabelAr(m.role))}</div>
+                <b>${escHtml(m.displayName || m.email)}${isMe ? ' (أنت)' : ''}</b> ${badges}
+                <div class="muted">${subIdentity} · ${escHtml(roleLabelAr(m.role))}</div>
               </div>
-              ${controls.length ? `<div class="actions" style="align-items:center">${controls.join('')}</div>` : ''}
+              ${controls.length ? `<div class="actions" style="align-items:center;gap:5px">${controls.join('')}</div>` : ''}
             </div>`;
           })
           .join('');
@@ -2763,12 +3889,30 @@ function renderSyncUI() {
 
 // ── Startup Connection Validation ──
 async function testConnection() {
-  if (!db) return;
+  if (!db || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    if (error instanceof Error && (error.message.includes('the client is offline') || error.code === 'unavailable')) {
+      const cfg = loadedFirebaseConfig;
+      if (cfg?.projectId && cfg?.apiKey) {
+        const dbId = encodeURIComponent(cfg.firestoreDatabaseId || '(default)');
+        const probeUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${dbId}/documents/test/connection?key=${encodeURIComponent(cfg.apiKey)}`;
+        try {
+          const r = await fetch(probeUrl, { method: 'GET', cache: 'no-store' });
+          if (r.status === 404 || r.status === 400) {
+            console.error('Please check your Firebase configuration.');
+            return;
+          }
+        } catch {
+          // Network cannot reach Firestore right now; stay cleanly in offline mode
+        }
+      }
+      if (!activeStationId && syncState !== 'synced') {
+        syncState = 'offline';
+        renderSyncUI();
+      }
+      scheduleAutoReconnect();
     }
   }
 }
@@ -2797,6 +3941,15 @@ function bindEvents() {
         );
         return;
       }
+      const saveAssignBtn = target.closest('[data-cs-save-assign]');
+      if (saveAssignBtn) {
+        const uid = saveAssignBtn.getAttribute('data-cs-save-assign') || '';
+        const row = saveAssignBtn.closest('.rowline');
+        const codeEl = row?.querySelector(`[data-cs-code-input="${CSS.escape(uid)}"]`);
+        const grpEl = row?.querySelector(`[data-cs-group-select="${CSS.escape(uid)}"]`);
+        updateMemberAssignment(uid, grpEl ? grpEl.value : '', codeEl ? codeEl.value : '');
+        return;
+      }
       const accBtn = target.closest('[data-cs-accept]');
       if (accBtn) {
         joinStationById(accBtn.getAttribute('data-cs-accept') || '');
@@ -2809,6 +3962,14 @@ function bindEvents() {
       const uid = target.getAttribute('data-cs-role-select');
       if (uid) {
         updateMemberRole(uid, target.value);
+        return;
+      }
+      const grpUid = target.getAttribute('data-cs-group-select');
+      if (grpUid) {
+        const row = target.closest('.rowline');
+        const codeEl = row?.querySelector(`[data-cs-code-input="${CSS.escape(grpUid)}"]`);
+        const curCode = codeEl ? codeEl.value : '';
+        updateMemberAssignment(grpUid, target.value, curCode || (target.value ? `M${target.value}` : ''));
       }
     });
   }
@@ -2837,45 +3998,82 @@ async function initCloudSync() {
   }
 
   try {
-    let res = await fetch('/api/firebase-config').catch(() => null);
-    if (res && res.status === 503) {
-      syncState = 'offline';
-      renderSyncUI();
-      return;
+    let firebaseConfig = null;
+    if (
+      typeof window !== 'undefined' &&
+      window.__ALMUNIR_FIREBASE_CONFIG__?.apiKey &&
+      window.__ALMUNIR_FIREBASE_CONFIG__?.projectId
+    ) {
+      firebaseConfig = window.__ALMUNIR_FIREBASE_CONFIG__;
+      saveCachedFirebaseConfig(firebaseConfig);
+    } else {
+      let res = await fetch('/api/firebase-config').catch(() => null);
+      if (res && res.status === 503) {
+        firebaseConfig = readCachedFirebaseConfig();
+        if (!firebaseConfig) {
+          syncState = 'offline';
+          renderSyncUI();
+          return;
+        }
+      } else {
+        if (!res || !res.ok) {
+          res = await fetch('./firebase-config.json').catch(() => null);
+        }
+        if (res && res.ok) {
+          firebaseConfig = await res.json();
+          saveCachedFirebaseConfig(firebaseConfig);
+        } else {
+          firebaseConfig = readCachedFirebaseConfig();
+        }
+      }
     }
-    if (!res || !res.ok) {
-      res = await fetch('./firebase-config.json').catch(() => null);
-    }
-    if (!res) {
-      syncState = 'offline';
-      renderSyncUI();
-      return;
-    }
-    if (!res.ok) throw new Error('تعذر تحميل إعدادات الاتصال السحابي');
-    const firebaseConfig = await res.json();
     if (!firebaseConfig?.apiKey || !firebaseConfig?.projectId) {
-      throw new Error('إعدادات Firebase غير مكتملة');
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        syncState = 'offline';
+        renderSyncUI();
+        return;
+      }
+      throw new Error('تعذر تحميل إعدادات الاتصال السحابي');
     }
 
+    loadedFirebaseConfig = firebaseConfig;
     firebaseApp = getApps().length ? getApp() : initializeApp(firebaseConfig);
     auth = getAuth(firebaseApp);
-    db = firebaseConfig.firestoreDatabaseId
-      ? getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId)
-      : getFirestore(firebaseApp);
+    await ensureAuthPersistence();
+    db = createResilientFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
     googleProvider = new GoogleAuthProvider();
 
     testConnection();
 
     onAuthStateChanged(auth, (user) => {
+      authStateResolved = true;
       if (user) {
         handleSignedInUser(user);
       } else {
+        clearAutoReconnect();
+        const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
         clearStationListeners();
         currentUser = null;
         activeStationId = '';
-        setMyRole('');
         userStations = [];
         pendingInvitesDetected = [];
+        if (offlineNow && pinnedSession && !isExplicitSignOut) {
+          // Stay in pinned offline mode without kicking the collector out
+          syncState = 'offline';
+          renderSyncUI();
+          return;
+        }
+        if (!isExplicitSignOut && pinnedSession) {
+          // Browser cleared token (e.g. cookies cleared); keep last identity for quick restore
+          const wasCol = pinnedSession.role === 'collector';
+          const label = formatUserIdentity(pinnedSession.email, pinnedSession.displayName);
+          clearPinnedSession(false);
+          setMyRole('');
+          if (wasCol) clearCollectorLocalCache();
+          setStatus(`انتهت صلاحية جلسة المتصفح للحساب (${label}). أعد تسجيل الدخول للاستئناف فوراً.`, false);
+        } else {
+          setMyRole('');
+        }
         syncState = 'idle';
         renderActivityUI();
         renderSyncUI();
@@ -2883,9 +4081,12 @@ async function initCloudSync() {
     });
 
     const urlStation = getStationParamFromUrl();
-    if (urlStation && !auth.currentUser) {
-      setStatus(`تم فتح رابط دعوة للمحطة «${urlStation}». سجّل الدخول بحساب Google المضاف للاتصال تلقائياً.`);
-      openPanel('sync');
+    if (urlStation) {
+      savePendingStationParam(urlStation);
+    }
+    const pendingSt = urlStation || readPendingStationParam() || PRIMARY_STATION_ID;
+    if (urlStation && !auth.currentUser && !pinnedSession) {
+      setStatus(`جاهز للربط بالمحطة «${pendingSt}» — تسجيل الدخول اختياري ويمكنك إتمامه في أي وقت للمزامنة السحابية.`);
     }
 
     try {
@@ -2897,6 +4098,9 @@ async function initCloudSync() {
     console.warn('Cloud sync init error:', err?.message || err);
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       syncState = 'offline';
+    } else if (pinnedSession) {
+      syncState = 'offline';
+      setStatus('تم الاحتفاظ بالجلسة المثبّتة محلياً — ستتم إعادة المزامنة فور استقرار الاتصال.', false);
     } else {
       syncState = 'error';
       setStatus('تعذر تهيئة المزامنة السحابية حالياً. التطبيق يعمل محلياً بشكل طبيعي.', false);
@@ -2912,17 +4116,30 @@ function ensureInitialized() {
   return initPromise;
 }
 
+function tryReconnectIfNeeded() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (!auth) {
+    initPromise = null;
+    ensureInitialized();
+  } else if (auth.currentUser && !activeStationId) {
+    handleSignedInUser(auth.currentUser);
+  } else if (activeStationId) {
+    flushOfflineQueue().then(() => {
+      if (!isCollector()) pushLocalDiff(false);
+    });
+  } else {
+    renderSyncUI();
+  }
+}
+
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
-    if (!auth) {
-      initPromise = null;
-      ensureInitialized();
-    } else if (activeStationId) {
-      flushOfflineQueue().then(() => {
-        if (!isCollector()) pushLocalDiff(false);
-      });
-    } else {
-      renderSyncUI();
+    tryReconnectIfNeeded();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      tryReconnectIfNeeded();
     }
   });
 
@@ -2933,7 +4150,19 @@ if (typeof window !== 'undefined') {
 
   window.AlmunirCloudSync = {
     signIn,
-    signOut: handleSignOut,
+    signInWithPassword,
+    createStaffPasswordAccount,
+    copyLastCreatedCreds,
+    clearLastCreatedCreds: () => {
+      lastCreatedShareText = '';
+    },
+    openLoginGate,
+    dismissLoginGate,
+    openEmailProviderHelpModal,
+    signInWithSavedAccount: () => signIn({ selectAccount: false }),
+    signInSwitchAccount: () => signIn({ selectAccount: true }),
+    signOut: () => handleSignOut(false),
+    confirmSignOutNow: () => performSignOutNow(),
     createPrimaryStation: () => createStationWorkspace(true),
     createNewStation: () => createStationWorkspace(false),
     joinStationById,
@@ -2941,6 +4170,7 @@ if (typeof window !== 'undefined') {
     inviteEmail,
     revokeInvite,
     updateMemberRole,
+    updateMemberAssignment,
     removeMember,
     leaveStation: () => {
       if (currentUser?.uid) removeMember(currentUser.uid, currentUser.email || '');
@@ -2950,18 +4180,35 @@ if (typeof window !== 'undefined') {
     recordFieldOperation: enqueueFieldOperation,
     copyJoinLink,
     shareJoinLink,
+    getFixedStationLink,
     notifyLocalChange: schedulePush,
     openPanel,
     openActivityLog: () => openPanel('activity'),
     renderActivityUI,
     isConnected: () => Boolean(currentUser && activeStationId),
-    getActiveStationId: () => activeStationId,
-    getRole: () => myRole,
+    hasPinnedSession: () => Boolean(pinnedSession && pinnedSession.stationId),
+    getActiveStationId: () => activeStationId || pinnedSession?.stationId || '',
+    getRole: () => myRole || pinnedSession?.role || '',
+    getAssignedGroup: () => normalizeGroupCode(myAssignedGroup || pinnedSession?.assignedGroup || ''),
+    getCollectorCode: () => normalizeCollectorCode(myCollectorCode || pinnedSession?.collectorCode || ''),
+    getUserUid: () => currentUser?.uid || pinnedSession?.uid || '',
+    getMembersList: () =>
+      (membersList || []).map((m) => ({
+        uid: m.uid || m.id || '',
+        displayName: m.displayName || '',
+        email: m.email || '',
+        role: m.role || '',
+        assignedGroup: normalizeGroupCode(m.assignedGroup),
+        collectorCode: normalizeCollectorCode(m.collectorCode),
+      })),
     isCollector,
     canManageStation,
     getUserDisplayName: () =>
-      currentUser?.displayName || authEmailLower(currentUser).split('@')[0] || '',
-    getUserEmail: () => authEmailLower(currentUser),
+      pinnedSession?.displayName ||
+      currentUser?.displayName ||
+      (isStaffEmail(authEmailLower(currentUser)) ? readLastStaffName() : authEmailLower(currentUser).split('@')[0]) ||
+      (pinnedSession?.email && !isStaffEmail(pinnedSession.email) ? pinnedSession.email.split('@')[0] : ''),
+    getUserEmail: () => authEmailLower(currentUser) || pinnedSession?.email || '',
     getPendingCount: () => pendingCountForStation(),
   };
 
