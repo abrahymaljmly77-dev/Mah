@@ -849,18 +849,36 @@
     return num.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
   }
 
+  function isCollectorOwnTodayPayment(p, today, myUid) {
+    if (!p) return false;
+    if (String(p.method || '').trim() === 'خصم') return false;
+    if (String(p.date || '') !== today) return false;
+    if (myUid && p._updatedBy && String(p._updatedBy) !== myUid) return false;
+    return true;
+  }
+
   function buildCustomerFinanceIndex(cycleFilter) {
     const D = global.D || {};
     const col = Boolean(global.isCollectorMode?.());
+    const myUid = col ? String(global.AlmunirCloudSync?.getUserUid?.() || '') : '';
     const today = localDayStr();
+    const curMonth = today.slice(0, 7);
+    const activeCycle = cycleFilter || curMonth;
     const latestBillByCust = new Map();
     const cycleBillByCust = new Map();
+    const allBillsByCust = new Map();
     const paysByCust = new Map();
 
     for (const b of (D.bills || [])) {
       const cid = String(b.customerId ?? '');
       if (!cid) continue;
-      if (cycleFilter && b.cycle === cycleFilter && !cycleBillByCust.has(cid)) {
+      let bArr = allBillsByCust.get(cid);
+      if (!bArr) {
+        bArr = [];
+        allBillsByCust.set(cid, bArr);
+      }
+      bArr.push(b);
+      if (activeCycle && b.cycle === activeCycle && !cycleBillByCust.has(cid)) {
         cycleBillByCust.set(cid, b);
       }
       const prev = latestBillByCust.get(cid);
@@ -874,7 +892,7 @@
     }
 
     for (const p of (D.payments || [])) {
-      if (col && String(p.date || '') !== today) continue;
+      if (col && !isCollectorOwnTodayPayment(p, today, myUid)) continue;
       const cid = String(p.customerId ?? '');
       if (!cid) continue;
       let arr = paysByCust.get(cid);
@@ -889,7 +907,7 @@
       arr.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
     }
 
-    return { latestBillByCust, cycleBillByCust, paysByCust, col, today };
+    return { latestBillByCust, cycleBillByCust, allBillsByCust, paysByCust, col, myUid, today, activeCycle };
   }
 
   function computeCustomerCardStats(s, idx) {
@@ -901,7 +919,12 @@
       : String(s.accountNo || s.legacyCode || '—');
 
     let collected = 0;
-    if (latestBill && latestBill.date) {
+    if (idx.col) {
+      // Collectors always see ONLY today's collection — never cumulative or cycle totals
+      for (const p of pays) {
+        collected += Number(p.amount) || 0;
+      }
+    } else if (latestBill && latestBill.date) {
       const bd = String(latestBill.date);
       for (const p of pays) {
         if (String(p.date || '') >= bd) collected += Number(p.amount) || 0;
@@ -932,6 +955,7 @@
   function renderCardDrawerContent(customerId, mode) {
     const D = global.D || {};
     const col = Boolean(global.isCollectorMode?.());
+    const myUid = col ? String(global.AlmunirCloudSync?.getUserUid?.() || '') : '';
     const today = localDayStr();
     const s = (D.customers || []).find((x) => String(x.id) === String(customerId));
     if (!s) return '<div class="sc-drw-empty">تعذر العثور على بيانات المشترك.</div>';
@@ -939,17 +963,15 @@
     const members = global.AlmunirCloudSync?.getMembersList?.() || [];
     const mMap = new Map(members.map((m) => [String(m.uid), m]));
     const pays = (D.payments || [])
-      .filter((p) => String(p.customerId) === String(s.id) && (!col || String(p.date || '') === today))
+      .filter((p) => String(p.customerId) === String(s.id) && (!col || isCollectorOwnTodayPayment(p, today, myUid)))
       .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
 
-    const bal = Number(s.balance) || 0;
     const g = normGroup(s.group);
     const bills = (D.bills || [])
       .filter((b) => String(b.customerId) === String(s.id))
       .sort((a, b) => `${b.cycle || ''}|${b.date || ''}`.localeCompare(`${a.cycle || ''}|${a.date || ''}`));
     const latestBill = bills[0] || null;
-    const fromSpotlight = mode === 'spotlight';
-    const closePrefix = fromSpotlight ? 'AlmunirSearch.close();' : '';
+    const closePrefix = '';
 
     const paysHtml = pays.length
       ? pays.slice(0, 12).map((p) => {
@@ -1014,10 +1036,9 @@
       <div class="sc-rc-list">${paysHtml}</div>
       ${billLine}
       <div class="sc-drw-actions">
-        <button type="button" class="small good" onclick="${closePrefix}openPayment(${jsStr(s.id)})">+ سند قبض</button>
-        <button type="button" class="small" onclick="${closePrefix}openMeter(${jsStr(s.id)})">إدخال قراءة</button>
-        ${bal > 0 ? `<button type="button" class="small secondary" onclick="AlmunirTools.sendQuickWaReminderDirect(${jsStr(s.id)})">تذكير واتساب</button>` : ''}
-        ${!col ? `<button type="button" class="small secondary" onclick="${closePrefix}setStatement(${jsStr(s.id)})">كشف PDF</button>` : ''}
+        <button type="button" class="small good" onclick="openPayment(${jsStr(s.id)})">+ سند قبض</button>
+        <button type="button" class="small" onclick="openMeter(${jsStr(s.id)})">إدخال قراءة</button>
+        ${!col ? `<button type="button" class="small secondary" onclick="setStatement(${jsStr(s.id)})">كشف PDF</button>` : ''}
         ${!col && mode === 'customers' ? `${grpSelect}<button type="button" class="small secondary" onclick="openCustomer(${jsStr(s.id)})">تعديل</button><button type="button" class="small danger" onclick="removeCustomer(${jsStr(s.id)})">حذف</button>` : ''}
       </div>
     `;
@@ -1035,7 +1056,7 @@
     const g = normGroup(s.group);
     const cleanPhone = cleanSmsPhone(s.phone || '');
     const hasPhone = cleanPhone.replace(/\D/g, '').length >= 7;
-    const closePrefix = mode === 'spotlight' ? 'AlmunirSearch.close();' : '';
+    const closePrefix = '';
 
     // Check debt alert icon for customers page
     const limit = options.debtLimit || 0;
@@ -1072,7 +1093,7 @@
           <div class="sc-line"><span class="sc-lbl">العنوان:</span> <span class="sc-val">${hl(s.address || '—')}</span></div>
           <div class="sc-line"><span class="sc-lbl">الفاتورة:</span> <span class="sc-val num">${hl(stats.invoiceNo)}</span></div>
           <div class="sc-line"><span class="sc-lbl">المستحق:</span> <span class="sc-val num">${esc(fmtPlainNum(stats.due))}</span></div>
-          <div class="sc-line"><span class="sc-lbl">التحصيل:</span> <span class="sc-val num${stats.collected > 0 ? ' green' : ''}">${esc(fmtPlainNum(stats.collected))}</span></div>
+          <div class="sc-line"><span class="sc-lbl">${idx.col ? 'تحصيل اليوم:' : 'التحصيل:'}</span> <span class="sc-val num${stats.collected > 0 ? ' green' : ''}">${esc(fmtPlainNum(stats.collected))}</span></div>
           <div class="sc-line"><span class="sc-lbl">المتبقي:</span> <span class="sc-val num ${remClass}">${esc(fmtPlainNum(stats.remaining))}${remSuffix}</span></div>
         </div>
         <div class="sc-foot">
@@ -1102,7 +1123,8 @@
     const el = document.getElementById(drawerId);
     if (!el) return;
     const willOpen = el.style.display === 'none' || !el.style.display;
-    const card = el.closest('.sc-card');
+    const card = el.closest('.sc-card, .sc-list-row');
+    const isList = Boolean(card && card.classList.contains('sc-list-row'));
     if (willOpen) {
       _openCardDrawers.add(drawerKey);
       el.innerHTML = renderCardDrawerContent(customerId, mode || 'search');
@@ -1110,7 +1132,7 @@
       card?.classList.add('is-open');
       if (btnEl) {
         btnEl.setAttribute('aria-expanded', 'true');
-        btnEl.textContent = 'إخفاء السندات';
+        btnEl.textContent = isList ? 'إخفاء' : 'إخفاء السندات';
       }
     } else {
       _openCardDrawers.delete(drawerKey);
@@ -1118,672 +1140,347 @@
       card?.classList.remove('is-open');
       if (btnEl) {
         const col = Boolean(global.isCollectorMode?.());
+        const myUid = col ? String(global.AlmunirCloudSync?.getUserUid?.() || '') : '';
         const today = localDayStr();
-        const cnt = (global.D?.payments || []).filter((p) => String(p.customerId) === String(customerId) && (!col || String(p.date || '') === today)).length;
+        const cnt = (global.D?.payments || []).filter((p) => String(p.customerId) === String(customerId) && (!col || isCollectorOwnTodayPayment(p, today, myUid))).length;
         btnEl.setAttribute('aria-expanded', 'false');
-        btnEl.textContent = cnt > 0 ? `عرض السندات (${cnt})` : 'عرض السندات';
+        btnEl.textContent = isList
+          ? (cnt > 0 ? `السندات (${cnt})` : 'السندات')
+          : (cnt > 0 ? `عرض السندات (${cnt})` : 'عرض السندات');
       }
     }
   }
 
-  // Dedicated Card Search Page Controller (#cardSearch)
-  let _cardPageLimit = 30;
-  function renderCardSearchPage(resetLimit = false) {
+  // Enhanced Normal Search Page Controller (#cardSearch)
+  // Includes deep search across all bills/receipts/fields, filter chips, group chips (owner),
+  // cards/list view toggle, relevance ranking, smart Arabic keywords, and ZERO truncation.
+  let _cardFilter = 'all'; // 'all' | 'debt' | 'clear' | 'read' | 'unread' | 'paid_today'
+  let _cardGroup = 'all';  // 'all' | '1' | '2' | '3' | '4' | 'none'
+  let _cardView = 'cards'; // 'cards' | 'list'
+
+  function parseSmartQuery(rawQ) {
+    let qNorm = normSearch(rawQ);
+    let impliedFilter = '';
+    const phraseRules = [
+      { re: /(?:^|\s)(?:لم تقرا|غير مقروء|بدون قراءه|بانتظار القراءه)(?=\s|$)/g, f: 'unread' },
+      { re: /(?:^|\s)(?:تمت القراءه|مقروء|مقروءه)(?=\s|$)/g, f: 'read' },
+      { re: /(?:^|\s)(?:دفع اليوم|تحصيل اليوم|اليوم)(?=\s|$)/g, f: 'paid_today' },
+      { re: /(?:^|\s)(?:مديونين|مديونون|مديون|متاخرين|متاخرون|متاخر|عليه رصيد)(?=\s|$)/g, f: 'debt' },
+      { re: /(?:^|\s)(?:مسددين|مسددون|مسدد|خالص|دائن|دائنون)(?=\s|$)/g, f: 'clear' },
+    ];
+    for (const rule of phraseRules) {
+      if (rule.re.test(qNorm)) {
+        if (!impliedFilter) impliedFilter = rule.f;
+        qNorm = qNorm.replace(rule.re, ' ').replace(/\s+/g, ' ').trim();
+      }
+    }
+    const tokens = qNorm ? qNorm.split(' ').filter(Boolean) : [];
+    return { qNorm, tokens, impliedFilter };
+  }
+
+  function renderCompactSearchRowHtml(s, hlQuery, idx) {
+    const cid = String(s.id ?? '');
+    const stats = computeCustomerCardStats(s, idx);
+    const hl = (t) => (hlQuery ? highlightMatch(t, hlQuery) : esc(t));
+    const g = normGroup(s.group);
+    const cyBill = idx.cycleBillByCust.get(cid);
+    const drawerKey = `cspl:${cid}`;
+    const drawerId = `sc-drw-cspl-${cid.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    const isOpen = _openCardDrawers.has(drawerKey);
+    const accNo = String(s.accountNo || s.legacyCode || '').trim();
+    const cleanPhone = cleanSmsPhone(s.phone || '');
+    const hasPhone = cleanPhone.replace(/\D/g, '').length >= 7;
+    const remClass = stats.remaining > 0 ? 'red' : (stats.remaining < 0 ? 'green' : '');
+    const remSuffix = stats.remaining < 0 ? ' (دائن)' : '';
+    const debtLimit = Number(global.D?.settings?.debtAlertThreshold) || 0;
+    const over = debtLimit > 0 && stats.remaining > debtLimit;
+    const vouchersLabel = isOpen
+      ? 'إخفاء'
+      : (stats.pays.length > 0 ? `السندات (${stats.pays.length})` : 'السندات');
+
+    const metaParts = [
+      `عداد: <b class="num">${hl(stats.meterNo)}</b>`,
+      accNo && accNo !== stats.meterNo ? `حساب: <span class="num">${hl(accNo)}</span>` : '',
+      stats.invoiceNo && stats.invoiceNo !== '—' ? `فاتورة: <span class="num">${hl(stats.invoiceNo)}</span>` : '',
+      g ? `<span>م${esc(g)}</span>` : '',
+      s.address ? hl(s.address) : '',
+      s.phone ? `<span class="num">${hl(s.phone)}</span>` : '',
+      cyBill ? `<span class="green">تمت القراءة (${esc(cyBill.units)} kWh)</span>` : '<span class="muted">بانتظار القراءة</span>',
+    ].filter(Boolean);
+
+    const callHtml = hasPhone
+      ? `<a href="tel:${esc(cleanPhone)}" class="small secondary" style="display:inline-flex;align-items:center;justify-content:center;text-decoration:none" aria-label="اتصال بـ ${esc(s.name || 'المشترك')}" title="اتصال: ${esc(s.phone || '')}">اتصال</a>`
+      : '';
+
+    return `
+      <article class="sc-list-row ${isOpen ? 'is-open' : ''}${over ? ' is-warn' : ''}" data-cid="${esc(cid)}">
+        <div class="sc-list-row-top">
+          <div class="sc-list-row-main">
+            <div class="sc-list-row-title">${over ? '<span class="sc-warn-dot" title="تجاوز حد المديونية">!</span> ' : ''}${hl(s.name || '—')}</div>
+            <div class="sc-list-row-meta">${metaParts.join(' · ')}</div>
+          </div>
+          <div class="sc-list-row-nums">
+            <div class="num ${remClass}" style="font-weight:700;font-size:14px">${esc(fmtPlainNum(stats.remaining))}${remSuffix}</div>
+            <div class="muted" style="font-size:11px">${idx.col ? 'اليوم:' : 'تحصيل:'} <span class="num${stats.collected > 0 ? ' green' : ''}">${esc(fmtPlainNum(stats.collected))}</span></div>
+          </div>
+          <div class="btn-row-act sc-list-row-acts">
+            <button type="button" class="small good" onclick="openPayment(${jsStr(s.id)})">تحصيل</button>
+            <button type="button" class="small" onclick="openMeter(${jsStr(s.id)})">قراءة</button>
+            <button type="button" class="small secondary" aria-expanded="${isOpen ? 'true' : 'false'}" onclick="AlmunirTools.toggleCardReceipts(${jsStr(drawerId)},${jsStr(drawerKey)},${jsStr(s.id)},this,'search')">${esc(vouchersLabel)}</button>
+            ${!idx.col ? `<button type="button" class="small secondary" onclick="setStatement(${jsStr(s.id)})">كشف</button>` : ''}
+            ${callHtml}
+          </div>
+        </div>
+        <div class="sc-drawer" id="${esc(drawerId)}" style="display:${isOpen ? 'block' : 'none'}">${isOpen ? renderCardDrawerContent(s.id, 'search') : ''}</div>
+      </article>
+    `;
+  }
+
+  function renderCardSearchPage() {
     const listEl = document.getElementById('cardSearchList');
     const inp = document.getElementById('cardSearchInput');
     const clearBtn = document.getElementById('cardSearchClear');
     const infoEl = document.getElementById('cardSearchInfo');
+    const toolbarEl = document.getElementById('cardSearchToolbar');
     if (!listEl) return;
 
-    if (resetLimit) _cardPageLimit = 30;
     const rawQ = String(inp?.value || '').trim();
     if (clearBtn) clearBtn.style.display = rawQ ? 'inline-flex' : 'none';
 
     const col = Boolean(global.isCollectorMode?.());
+    if (col) _cardGroup = 'all';
     const ag = col ? normGroup(global.getMyAssignedGroup?.() || '') : '';
-    const scope = typeof global.visibleCustomersForRole === 'function'
+    const scopeAll = typeof global.visibleCustomersForRole === 'function'
       ? global.visibleCustomersForRole()
       : (global.D?.customers || []);
-    const idx = buildCustomerFinanceIndex('');
-    const qNorm = normSearch(rawQ);
-    const tokens = qNorm ? qNorm.split(' ').filter(Boolean) : [];
+    const activeCycle = document.getElementById('meterCycle')?.value || '';
+    const idx = buildCustomerFinanceIndex(activeCycle);
+    const today = idx.today;
 
-    let matched = [];
-    for (const s of scope) {
-      const lb = idx.latestBillByCust.get(String(s.id));
-      const invNo = lb ? String(lb.invoiceNumber || String(lb.id || '').slice(-5)) : '';
-      const g = normGroup(s.group);
-      if (!tokens.length) {
-        matched.push({ s, score: 0 });
-        continue;
-      }
-      const hay = normSearch(`${s.name || ''} ${s.meterNo || ''} ${s.address || ''} ${invNo} ${s.phone || ''} ${s.accountNo || s.legacyCode || ''} ${g ? `مجموعه ${g} م${g}` : ''} ${s.balance ?? ''}`);
-      if (tokens.every((t) => hay.includes(t))) {
-        let score = 1;
-        if (String(s.meterNo || '').trim() === rawQ || invNo === rawQ) score = 5;
-        else if (normSearch(s.name || '').startsWith(qNorm)) score = 3;
-        matched.push({ s, score });
-      }
-    }
+    const groupScope = !col && _cardGroup !== 'all'
+      ? scopeAll.filter((s) => {
+          const g = normGroup(s.group);
+          return _cardGroup === 'none' ? !g : g === _cardGroup;
+        })
+      : scopeAll;
 
-    if (tokens.length) {
-      matched.sort((a, b) => b.score - a.score || (Number(b.s.balance) || 0) - (Number(a.s.balance) || 0));
-    }
+    const { qNorm, tokens, impliedFilter } = parseSmartQuery(rawQ);
+    const rawTrim = rawQ.trim();
+    const rawLower = rawTrim.toLowerCase();
 
-    const total = matched.length;
-    const shown = matched.slice(0, _cardPageLimit).map((x) => x.s);
-
-    if (infoEl) {
-      if (!scope.length) {
-        infoEl.textContent = ag ? `لا يوجد مشتركون مسجلون في مجموعة ${ag} بعد.` : 'لا يوجد مشتركون مسجلون بعد.';
-      } else if (rawQ) {
-        infoEl.innerHTML = `النتائج: <b class="num">${total}</b> من <span class="num">${scope.length}</span>${ag ? ` · مجموعة ${esc(ag)}` : ''}`;
-      } else {
-        infoEl.innerHTML = `عرض <b class="num">${shown.length}</b> من <span class="num">${total}</span> مشترك${ag ? ` · مجموعة ${esc(ag)}` : ''}`;
-      }
-    }
-
-    if (!shown.length) {
-      listEl.innerHTML = `
-        <div class="sc-empty">
-          <div style="font-weight:700;color:#1e293b;margin-bottom:4px">${rawQ ? `لا توجد نتائج مطابقة لـ «${esc(rawQ)}»` : 'لا يوجد مشتركون للعرض'}</div>
-          ${rawQ ? '<div class="muted" style="font-size:12.5px">جرّب البحث بالاسم أو رقم العداد أو رقم الفاتورة أو العنوان أو الهاتف.</div>' : ''}
-        </div>
-      `;
-      return;
-    }
-
-    const cardsHtml = `<div class="sc-list">${shown.map((s) => renderSubscriberCardHtml(s, rawQ, { mode: 'search', prefix: 'csp' }, idx)).join('')}</div>`;
-    const moreHtml = total > shown.length
-      ? `<div class="sc-more-wrap"><button type="button" class="secondary" onclick="AlmunirCardSearch.showMore()">عرض المزيد (${total - shown.length} متبقي)</button></div>`
-      : '';
-    listEl.innerHTML = cardsHtml + moreHtml;
-  }
-
-  // ── 4. Professional Global Spotlight Search (بحث سريع — Preserved) ──
-  let _searchState = {
-    open: false,
-    query: '',
-    cat: 'all',
-    activeIdx: -1,
-    results: [],
-    custView: 'list', // 'list' (compact quick search) | 'cards' (stacked cards)
-  };
-
-  function ensureSearchOverlay() {
-    let ov = document.getElementById('globalSearchOverlay');
-    if (ov) return ov;
-    ov = document.createElement('div');
-    ov.id = 'globalSearchOverlay';
-    ov.className = 'gs-overlay no-print';
-    ov.setAttribute('role', 'dialog');
-    ov.setAttribute('aria-modal', 'true');
-    ov.setAttribute('aria-label', 'البحث السريع في بيانات المحطة');
-    ov.innerHTML = `
-      <div class="gs-dialog" id="gsDialog">
-        <div class="gs-input-bar">
-          <svg class="gs-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input id="gsInput" type="search" placeholder="ابحث عن مشترك، رقم عداد، فاتورة، هاتف، رقم سند، متحصل، أو حساب…" autocomplete="off" spellcheck="false">
-          <button type="button" id="gsClearBtn" class="gs-clear" style="display:none" aria-label="مسح البحث">مسح</button>
-          <button type="button" id="gsCloseBtn" class="gs-close" aria-label="إغلاق">إغلاق</button>
-        </div>
-        <div class="gs-tabs" id="gsTabs" role="tablist"></div>
-        <div class="gs-body" id="gsBody"></div>
-        <div class="gs-footer">
-          <span id="gsFooterCount" class="muted">ابدأ الكتابة للبحث الفوري في جميع السجلات</span>
-          <span class="gs-kbd-hint muted">↑↓ للتنقل · Enter للفتح · Esc للإغلاق</span>
-        </div>
-      </div>
-    `;
-    document.body.appendChild(ov);
-
-    ov.addEventListener('click', (e) => {
-      if (e.target === ov) closeSearch();
-    });
-    const inp = document.getElementById('gsInput');
-    inp?.addEventListener('input', (e) => {
-      _searchState.query = e.target.value || '';
-      _searchState.activeIdx = -1;
-      renderSearchResults();
-    });
-    inp?.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        closeSearch();
-      } else if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        if (_searchState.results.length) {
-          _searchState.activeIdx = (_searchState.activeIdx + 1) % _searchState.results.length;
-          updateActiveRowHighlight();
-        }
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        if (_searchState.results.length) {
-          _searchState.activeIdx = (_searchState.activeIdx - 1 + _searchState.results.length) % _searchState.results.length;
-          updateActiveRowHighlight();
-        }
-      } else if (e.key === 'Enter' && _searchState.activeIdx >= 0) {
-        const activeBtn = document.querySelector(`.gs-row[data-idx="${_searchState.activeIdx}"]`);
-        if (activeBtn) {
-          e.preventDefault();
-          const fn = _searchState.results[_searchState.activeIdx]?.onPrimary;
-          if (typeof fn === 'function') fn();
-        }
-      }
-    });
-    document.getElementById('gsClearBtn')?.addEventListener('click', () => {
-      _searchState.query = '';
-      _searchState.activeIdx = -1;
-      if (inp) {
-        inp.value = '';
-        inp.focus();
-      }
-      renderSearchResults();
-    });
-    document.getElementById('gsCloseBtn')?.addEventListener('click', closeSearch);
-    return ov;
-  }
-
-  function updateActiveRowHighlight() {
-    document.querySelectorAll('#gsBody .gs-row').forEach((el) => {
-      const active = Number(el.dataset.idx) === _searchState.activeIdx;
-      el.classList.toggle('is-active', active);
-      if (active) el.scrollIntoView({ block: 'nearest' });
-    });
-  }
-
-  function collectSearchData(rawQuery) {
-    const D = global.D || {};
-    const q = normSearch(rawQuery);
-    const tokens = q ? q.split(' ') : [];
-    const match = (text) => {
-      if (!tokens.length) return true;
-      const h = normSearch(text);
-      return tokens.every((t) => h.includes(t));
-    };
-
-    const col = Boolean(global.isCollectorMode?.());
-    const today = localDayStr();
-    const members = global.AlmunirCloudSync?.getMembersList?.() || [];
-    const mMap = new Map(members.map((m) => [String(m.uid), m]));
-    const custScope = typeof global.visibleCustomersForRole === 'function'
-      ? global.visibleCustomersForRole()
-      : (D.customers || []);
-    const allowedCustIds = new Set(custScope.map((c) => String(c.id)));
-    const cMap = new Map(custScope.map((c) => [String(c.id), c]));
-    const finIdx = buildCustomerFinanceIndex('');
-
-    const buckets = {
-      customers: [],
-      payments: [],
-      bills: [],
-      collectors: [],
-      accounts: [],
-      solar: [],
-      _finIdx: finIdx,
-    };
-
-    if (!tokens.length) return buckets;
-
-    // Special smart Arabic keywords
-    const wantOverdue = q === 'متاخر' || q === 'متاخرين' || q === 'متخلفين' || q === 'مديونين';
-    const wantToday = q === 'اليوم';
-    const wantUnread = q === 'بانتظار القراءه' || q === 'لم تقرا' || q === 'غير مقروء';
-    const curCycle = document.getElementById('meterCycle')?.value || today.slice(0, 7);
-    const billedSet = new Set((D.bills || []).filter((b) => b.cycle === curCycle).map((b) => String(b.customerId)));
-
-    // 1. Customers (now also matches latest invoice number)
-    for (const s of custScope) {
+    // Match by text tokens first so filter chip counts reflect the current search text
+    const textMatched = [];
+    for (const s of groupScope) {
+      const cid = String(s.id ?? '');
+      const bills = idx.allBillsByCust.get(cid) || [];
+      const pays = idx.paysByCust.get(cid) || [];
       const g = normGroup(s.group);
       const bal = Number(s.balance) || 0;
-      const lb = finIdx.latestBillByCust.get(String(s.id));
-      const invNo = lb ? String(lb.invoiceNumber || String(lb.id || '').slice(-5)) : '';
-      const hay = `${s.name || ''} ${s.phone || ''} ${s.meterNo || ''} ${invNo} ${s.accountNo || s.legacyCode || ''} ${s.address || ''} ${g ? `مجموعه ${g} م${g}` : ''} ${bal}`;
-      const ok =
-        (wantOverdue && bal > 0) ||
-        (wantUnread && !billedSet.has(String(s.id))) ||
-        (!wantOverdue && !wantUnread && !wantToday && match(hay));
-      if (ok) {
-        buckets.customers.push({
-          cat: 'customers',
-          title: s.name || '—',
-          meta: [
-            g ? `مجموعة ${g}` : 'بدون مجموعة',
-            s.meterNo ? `عداد ${s.meterNo}` : '',
-            invNo ? `فاتورة ${invNo}` : '',
-            s.phone ? s.phone : '',
-            s.address ? s.address : '',
-          ].filter(Boolean),
-          valueText: moneyFmt(bal),
-          valueTone: bal > 0 ? 'red' : 'green',
-          subValue: `قراءة: ${s.currentRead !== undefined ? s.currentRead : (s.meter ?? 0)}`,
-          raw: s,
-          score: (String(s.meterNo || '') === rawQuery.trim() || invNo === rawQuery.trim()) ? 4 : (normSearch(s.name || '').startsWith(q) ? 3 : 1),
-          onPrimary: () => {
-            closeSearch();
-            if (col) global.openPayment?.(s.id);
-            else {
-              global.show?.('customers');
-              const cs = document.getElementById('customerSearch');
-              if (cs) cs.value = s.name || '';
-              global.drawCustomers?.();
-            }
-          },
-          actionsHtml: `
-            <button type="button" class="small good" onclick="AlmunirSearch.runAction('pay',${jsStr(s.id)})">تحصيل</button>
-            <button type="button" class="small" onclick="AlmunirSearch.runAction('meter',${jsStr(s.id)})">قراءة</button>
-            ${bal > 0 ? `<button type="button" class="small secondary" onclick="AlmunirSearch.runAction('wa_remind',${jsStr(s.id)})">واتساب</button>` : ''}
-            ${!col ? `<button type="button" class="small secondary" onclick="AlmunirSearch.runAction('stmt',${jsStr(s.id)})">كشف</button>` : ''}
-          `,
-        });
-      }
-    }
-    buckets.customers.sort((a, b) => b.score - a.score || (Number(b.raw.balance) || 0) - (Number(a.raw.balance) || 0));
+      const isRead = idx.cycleBillByCust.has(cid);
+      const paidToday = pays.some((p) => String(p.date || '') === today && String(p.method || '').trim() !== 'خصم');
 
-    // 2. Payments (collectors: today's own only)
-    const payPool = col
-      ? (D.payments || []).filter((p) => String(p.date || '') === today)
-      : (D.payments || []);
-    for (const p of payPool) {
-      const m = p._updatedBy ? mMap.get(String(p._updatedBy)) : null;
-      const c = cMap.get(String(p.customerId));
-      const cName = String(p.collectorName || m?.displayName || '').trim();
-      const cCode = deriveCollectorInitials(cName, p.collectorCode || m?.collectorCode || '', '');
-      const g = normGroup(p.collectorGroup || c?.group || m?.assignedGroup || '');
-      const hay = `${p.receipt || ''} ${p.customerName || ''} ${p.date || ''} ${p.amount || ''} ${cCode} ${cName} ${g ? `مجموعه ${g} م${g}` : ''} نقدا`;
-      if ((wantToday && String(p.date || '') === today) || (!wantOverdue && !wantUnread && match(hay))) {
-        buckets.payments.push({
-          cat: 'payments',
-          title: `${p.customerName || '—'}`,
-          codePrefix: p.receipt || '—',
-          meta: [
-            p.date || '—',
-            'نقداً',
-            cName ? `${cName} (${cCode})` : (cCode ? `رمز ${cCode}` : ''),
-            g ? `مجموعة ${g}` : '',
-          ].filter(Boolean),
-          valueText: moneyFmt(p.amount),
-          valueTone: 'green',
-          subValue: p.balanceAfter !== undefined ? `المتبقي: ${moneyFmt(p.balanceAfter)}` : '',
-          raw: p,
-          onPrimary: () => {
-            closeSearch();
-            openPostReceiptModal(p, false);
-          },
-          actionsHtml: `
-            <button type="button" class="small good" onclick="AlmunirSearch.runAction('rc_msg',${jsStr(p.id)})">رسالة</button>
-            <button type="button" class="small secondary" onclick="AlmunirSearch.runAction('rc_pdf',${jsStr(p.id)})">PDF</button>
-            <button type="button" class="small secondary" onclick="AlmunirSearch.runAction('rc_th',${jsStr(p.id)})">حراري</button>
-          `,
-        });
+      if (!tokens.length) {
+        textMatched.push({ s, score: 0, bal, isRead, paidToday });
+        continue;
       }
-    }
 
-    // 3. Bills / Readings
-    const billPool = col
-      ? (D.bills || []).filter((b) => allowedCustIds.has(String(b.customerId)))
-      : (D.bills || []);
-    for (const b of billPool) {
-      const m = b._updatedBy ? mMap.get(String(b._updatedBy)) : null;
-      const c = cMap.get(String(b.customerId));
-      const rName = String(m?.displayName || '').trim();
-      const rCode = rName ? deriveCollectorInitials(rName, m?.collectorCode || '', '') : '';
-      const g = normGroup(c?.group || m?.assignedGroup || '');
-      const hay = `${b.invoiceNumber || ''} ${b.customerName || ''} ${b.meterNo || ''} ${b.cycle || ''} ${b.date || ''} ${b.units || ''} ${b.amount || ''} ${rName} ${rCode} ${g ? `مجموعه ${g} م${g}` : ''}`;
-      if ((wantToday && String(b.date || '') === today) || (!wantOverdue && !wantUnread && match(hay))) {
-        buckets.bills.push({
-          cat: 'bills',
-          title: b.customerName || '—',
-          codePrefix: `#${b.invoiceNumber || String(b.id || '').slice(-5)}`,
-          meta: [
-            `دورة ${b.cycle || '—'}`,
-            `${b.previous} ← ${b.current} (${b.units} kWh)`,
-            g ? `مجموعة ${g}` : '',
-            rName ? `القارئ: ${rName}` : '',
-          ].filter(Boolean),
-          valueText: moneyFmt(b.amount),
-          valueTone: 'navy',
-          subValue: b.date || '',
-          raw: b,
-          onPrimary: () => {
-            closeSearch();
-            global.printInvoice?.(b.id);
-          },
-          actionsHtml: `
-            <button type="button" class="small secondary" onclick="AlmunirSearch.runAction('inv_pdf',${jsStr(b.id)})">PDF</button>
-            <button type="button" class="small good" onclick="AlmunirSearch.runAction('inv_wa',${jsStr(b.id)})">واتساب</button>
-          `,
-        });
-      }
-    }
+      const billTokens = bills.map((b) => `${b.invoiceNumber || ''} ${String(b.id || '').slice(-5)} ${b.cycle || ''} ${b.amount ?? ''} ${b.units ?? ''}`).join(' ');
+      const payTokens = pays.map((p) => `${p.receipt || ''} ${p.date || ''} ${p.amount ?? ''} ${p.collectorCode || ''} ${p.collectorName || ''}`).join(' ');
+      const accNo = String(s.accountNo || s.legacyCode || '').trim();
+      const hay = normSearch(
+        `${s.name || ''} ${s.meterNo || ''} ${accNo} ${s.phone || ''} ${s.address || ''} ${s.notes || ''} ${g ? `مجموعه ${g} م${g}` : ''} ${bal} ${billTokens} ${payTokens}`
+      );
 
-    // Privileged categories (hidden completely from collectors)
-    if (!col) {
-      // 4. Collectors / Team Members
-      for (const m of members) {
-        const name = m.displayName || m.email || 'عضو';
-        const code = deriveCollectorInitials(name, m.collectorCode || '');
-        const g = normGroup(m.assignedGroup);
-        const hay = `${name} ${code} ${m.collectorCode || ''} ${g ? `مجموعه ${g} م${g}` : ''} ${m.role || ''}`;
-        if (!wantOverdue && !wantUnread && !wantToday && match(hay)) {
-          const pays = (D.payments || []).filter((p) => String(p._updatedBy || '') === String(m.uid));
-          const tot = pays.reduce((sum, x) => sum + (Number(x.amount) || 0), 0);
-          const reads = (D.bills || []).filter((b) => String(b._updatedBy || '') === String(m.uid)).length;
-          buckets.collectors.push({
-            cat: 'collectors',
-            title: name,
-            codePrefix: code,
-            meta: [
-              m.role === 'collector' ? 'متحصّل' : (m.role === 'owner' ? 'مالك' : (m.role === 'admin' ? 'مدير' : 'محاسب')),
-              g ? `مجموعة ${g}` : 'كل المجموعات',
-              `${pays.length} سند · ${reads} قراءة`,
-            ],
-            valueText: moneyFmt(tot),
-            valueTone: 'green',
-            subValue: 'إجمالي التحصيل',
-            raw: m,
-            onPrimary: () => {
-              closeSearch();
-              if (global.AlmunirOwnerReports?.openForCollector) {
-                global.AlmunirOwnerReports.openForCollector('u:' + m.uid);
-              } else {
-                global.show?.('cash');
-                global.setPaymentCollectorFilter?.('u:' + m.uid);
-              }
-            },
-            actionsHtml: `
-              <button type="button" class="small" onclick="AlmunirSearch.runAction('col_rep',${jsStr('u:' + m.uid)})">تقرير المحصّل</button>
-            `,
-          });
+      if (tokens.every((t) => hay.includes(t))) {
+        let score = 1;
+        const meterTrim = String(s.meterNo || '').trim().toLowerCase();
+        const accLower = accNo.toLowerCase();
+        const exactBill = bills.some((b) => String(b.invoiceNumber || '').trim().toLowerCase() === rawLower || String(b.id || '').slice(-5).toLowerCase() === rawLower);
+        const exactPay = pays.some((p) => String(p.receipt || '').trim().toLowerCase() === rawLower);
+        const nameNorm = normSearch(s.name || '');
+
+        if ((rawLower && (meterTrim === rawLower || accLower === rawLower)) || exactBill || exactPay) {
+          score = 6;
+        } else if (qNorm && nameNorm.startsWith(qNorm)) {
+          score = 4;
+        } else if (tokens.every((t) => nameNorm.includes(t))) {
+          score = 2;
         }
-      }
-
-      // 5. Ledger Accounts
-      for (const a of (D.accounts || [])) {
-        const hay = `${a.name || ''} ${a.note || ''}`;
-        if (!wantOverdue && !wantUnread && !wantToday && match(hay)) {
-          const bal = typeof global.accountBalance === 'function' ? global.accountBalance(a.id) : 0;
-          buckets.accounts.push({
-            cat: 'accounts',
-            title: a.name || '—',
-            meta: [a.note || 'حساب في الدفتر'].filter(Boolean),
-            valueText: `${moneyFmt(Math.abs(bal))} ${bal >= 0 ? 'له' : 'عليه'}`,
-            valueTone: bal >= 0 ? 'green' : 'red',
-            subValue: 'رصيد الحساب',
-            raw: a,
-            onPrimary: () => {
-              closeSearch();
-              global.viewAccountStatement?.(a.id);
-            },
-            actionsHtml: `
-              <button type="button" class="small secondary" onclick="AlmunirSearch.runAction('acc_view',${jsStr(a.id)})">كشف الحساب</button>
-            `,
-          });
-        }
-      }
-
-      // 6. Solar Systems
-      for (const sys of (D.solarSystems || [])) {
-        const hay = `${sys.name || ''} ${sys.location || ''} ${sys.note || ''} ${sys.capacityKw || ''}`;
-        if (!wantOverdue && !wantUnread && !wantToday && match(hay)) {
-          buckets.solar.push({
-            cat: 'solar',
-            title: sys.name || '—',
-            meta: [sys.capacityKw ? `${sys.capacityKw} kW` : '', sys.location || ''].filter(Boolean),
-            valueText: sys.capacityKw ? `${sys.capacityKw} kW` : 'منظومة',
-            valueTone: 'navy',
-            subValue: 'الطاقة الشمسية',
-            raw: sys,
-            onPrimary: () => {
-              closeSearch();
-              global.show?.('solar');
-            },
-            actionsHtml: `
-              <button type="button" class="small secondary" onclick="AlmunirSearch.runAction('solar_open','')">فتح المنظومات</button>
-            `,
-          });
-        }
+        textMatched.push({ s, score, bal, isRead, paidToday });
       }
     }
 
-    return buckets;
+    // Compute live chip counts from textMatched
+    const counts = {
+      all: textMatched.length,
+      debt: 0,
+      clear: 0,
+      unread: 0,
+      read: 0,
+      paid_today: 0,
+    };
+    for (const item of textMatched) {
+      if (item.bal > 0) counts.debt++;
+      else counts.clear++;
+      if (item.isRead) counts.read++;
+      else counts.unread++;
+      if (item.paidToday) counts.paid_today++;
+    }
+
+    const effectiveFilter = _cardFilter !== 'all' ? _cardFilter : (impliedFilter || 'all');
+
+    const matchesStatus = (item, f) => {
+      if (f === 'debt') return item.bal > 0;
+      if (f === 'clear') return item.bal <= 0;
+      if (f === 'read') return item.isRead;
+      if (f === 'unread') return !item.isRead;
+      if (f === 'paid_today') return item.paidToday;
+      return true;
+    };
+
+    const filtered = textMatched.filter((item) => matchesStatus(item, effectiveFilter));
+
+    if (tokens.length || effectiveFilter === 'debt') {
+      filtered.sort((a, b) => b.score - a.score || b.bal - a.bal || String(a.s.name || '').localeCompare(String(b.s.name || ''), 'ar'));
+    }
+
+    // Render toolbar: status chips + cards/list view toggle (+ owner-only group chips)
+    if (toolbarEl) {
+      const statusDefs = [
+        { k: 'all', lbl: 'الكل', c: counts.all },
+        { k: 'debt', lbl: 'مديونون', c: counts.debt },
+        { k: 'clear', lbl: 'مسددون', c: counts.clear },
+        { k: 'unread', lbl: 'لم تُقرأ', c: counts.unread },
+        { k: 'read', lbl: 'تمت القراءة', c: counts.read },
+        { k: 'paid_today', lbl: 'دفع اليوم', c: counts.paid_today },
+      ];
+      const statusHtml = statusDefs.map((d) => (
+        `<button type="button" class="sc-chip ${effectiveFilter === d.k ? 'active' : ''}" onclick="AlmunirCardSearch.setFilter(${jsStr(d.k)})">${esc(d.lbl)} <span class="num">(${d.c})</span></button>`
+      )).join('');
+
+      const viewToggleHtml = `
+        <div class="sc-view-toggle" role="group" aria-label="طريقة العرض">
+          <button type="button" class="sc-chip ${_cardView === 'cards' ? 'active' : ''}" onclick="AlmunirCardSearch.setView('cards')">بطاقات</button>
+          <button type="button" class="sc-chip ${_cardView === 'list' ? 'active' : ''}" onclick="AlmunirCardSearch.setView('list')">قائمة</button>
+        </div>
+      `;
+
+      let groupRowHtml = '';
+      if (!col) {
+        const gDefs = [
+          { k: 'all', lbl: 'كل المجموعات' },
+          { k: '1', lbl: 'م1' },
+          { k: '2', lbl: 'م2' },
+          { k: '3', lbl: 'م3' },
+          { k: '4', lbl: 'م4' },
+          { k: 'none', lbl: 'غير مصنّف' },
+        ];
+        groupRowHtml = `<div class="sc-toolbar-row"><div class="sc-chips" role="group" aria-label="المجموعة">${gDefs.map((gd) => (
+          `<button type="button" class="sc-chip ${_cardGroup === gd.k ? 'active' : ''}" onclick="AlmunirCardSearch.setGroup(${jsStr(gd.k)})">${esc(gd.lbl)}</button>`
+        )).join('')}</div></div>`;
+      }
+
+      toolbarEl.innerHTML = `
+        <div class="sc-toolbar-row">
+          <div class="sc-chips" role="tablist" aria-label="تصفية نتائج البحث">${statusHtml}</div>
+          ${viewToggleHtml}
+        </div>
+        ${groupRowHtml}
+      `;
+    }
+
+    const total = filtered.length;
+    const allShown = filtered.map((x) => x.s);
+    const debtLimit = Number(global.D?.settings?.debtAlertThreshold) || 0;
+    const hlQuery = tokens.length ? qNorm : '';
+
+    if (infoEl) {
+      if (!scopeAll.length) {
+        infoEl.textContent = ag ? `لا يوجد مشتركون مسجلون في مجموعة ${ag} بعد.` : 'لا يوجد مشتركون مسجلون بعد.';
+      } else if (rawQ || effectiveFilter !== 'all' || (!col && _cardGroup !== 'all')) {
+        infoEl.innerHTML = `النتائج: <b class="num">${total}</b> من <span class="num">${scopeAll.length}</span> مشترك (عرض جميع المطابقين)${ag ? ` · مجموعة ${esc(ag)}` : ''}`;
+      } else {
+        infoEl.innerHTML = `إجمالي المشتركين: <b class="num">${total}</b> مشترك${ag ? ` · مجموعة ${esc(ag)}` : ''}`;
+      }
+    }
+
+    if (!allShown.length) {
+      listEl.innerHTML = `
+        <div class="sc-empty">
+          <div style="font-weight:700;color:#1e293b;margin-bottom:4px">${rawQ ? `لا توجد نتائج مطابقة لـ «${esc(rawQ)}»` : 'لا يوجد مشتركون ضمن هذه التصفية'}</div>
+          <div class="muted" style="font-size:12.5px">جرّب البحث بالاسم أو رقم العداد أو الحساب أو رقم الفاتورة أو رقم السند أو العنوان أو الهاتف أو المبلغ.</div>
+          ${(rawQ || _cardFilter !== 'all' || (!col && _cardGroup !== 'all')) ? '<div style="margin-top:8px"><button type="button" class="small secondary" onclick="AlmunirCardSearch.clear()">إعادة ضبط البحث</button></div>' : ''}
+        </div>
+      `;
+      return;
+    }
+
+    // Show ALL matching subscribers with ZERO truncation
+    if (_cardView === 'list') {
+      listEl.innerHTML = `<div class="sc-list">${allShown.map((s) => renderCompactSearchRowHtml(s, hlQuery, idx)).join('')}</div>`;
+    } else {
+      listEl.innerHTML = `<div class="sc-list">${allShown.map((s) => renderSubscriberCardHtml(s, hlQuery, { mode: 'search', prefix: 'csp', debtLimit }, idx)).join('')}</div>`;
+    }
   }
 
-  function renderSearchResults() {
-    const tabsEl = document.getElementById('gsTabs');
-    const bodyEl = document.getElementById('gsBody');
-    const footEl = document.getElementById('gsFooterCount');
-    const clearBtn = document.getElementById('gsClearBtn');
-    if (!bodyEl || !tabsEl) return;
+  // ── 4. Normal Search Redirect (Quick Search spotlight overlay removed) ──
+  function closeSearch() {
+    const ov = document.getElementById('globalSearchOverlay');
+    if (ov) ov.remove();
+  }
 
-    const rawQ = _searchState.query || '';
-    const trimmed = rawQ.trim();
-    if (clearBtn) clearBtn.style.display = trimmed ? '' : 'none';
-    const col = Boolean(global.isCollectorMode?.());
-    const ag = col ? normGroup(global.getMyAssignedGroup?.() || '') : '';
-
-    if (!trimmed) {
-      tabsEl.innerHTML = '';
-      _searchState.results = [];
-      const shortcuts = [
-        { label: 'المتأخرون عن السداد', q: 'متأخرين' },
-        { label: 'تحصيلات اليوم', q: 'اليوم' },
-        { label: 'بانتظار القراءة', q: 'بانتظار القراءة' },
-        ...(!col
-          ? [
-              { label: 'مجموعة 1', q: 'مجموعة 1' },
-              { label: 'مجموعة 2', q: 'مجموعة 2' },
-              { label: 'مجموعة 3', q: 'مجموعة 3' },
-              { label: 'مجموعة 4', q: 'مجموعة 4' },
-            ]
-          : []),
-      ];
-      bodyEl.innerHTML = `
-        <div class="gs-empty-guide">
-          <div class="gs-guide-title">بحث سريع ومباشر${col && ag ? ` · مجموعة ${esc(ag)}` : ''}</div>
-          <p class="muted" style="margin:4px 0 12px;font-size:12.5px">اكتب اسم المشترك أو رقم العداد أو الفاتورة أو الهاتف أو رقم السند (مثل AH-) أو اسم المتحصل أو المبلغ.</p>
-          <div class="gs-shortcuts">
-            ${shortcuts.map((sc) => `<button type="button" class="gs-shortcut-btn" onclick="AlmunirSearch.setQuery(${jsStr(sc.q)})">${esc(sc.label)}</button>`).join('')}
-          </div>
-          <div class="gs-quick-jump">
-            <button type="button" class="small" onclick="AlmunirSearch.openInCards()">فتح بحث البطاقات</button>
-            <button type="button" class="small good" onclick="AlmunirSearch.close();openPayment()">+ سند قبض جديد</button>
-            <button type="button" class="small secondary" onclick="AlmunirSearch.close();AlmunirTools.openOverdueRemindersModal()">تذكير المتأخرين (واتساب / SMS)</button>
-            ${!col && global.isOwnerOrAdminMode?.() ? '<button type="button" class="small secondary" onclick="AlmunirSearch.close();show(\'ownerReports\')">تقارير المتحصلين والقراءات</button>' : ''}
-          </div>
-        </div>
-      `;
-      if (footEl) footEl.textContent = 'اكتب أي حرف أو رقم لإظهار النتائج مصنفة فوراً';
-      return;
-    }
-
-    const buckets = collectSearchData(rawQ);
-    const catDefs = [
-      { key: 'customers', label: 'المشتركون', items: buckets.customers },
-      { key: 'payments', label: 'سندات التحصيل', items: buckets.payments },
-      { key: 'bills', label: 'القراءات والفواتير', items: buckets.bills },
-      ...(!col
-        ? [
-            { key: 'collectors', label: 'المتحصلون', items: buckets.collectors },
-            { key: 'accounts', label: 'الحسابات', items: buckets.accounts },
-            { key: 'solar', label: 'الطاقة الشمسية', items: buckets.solar },
-          ]
-        : []),
-    ];
-
-    const totalAll = catDefs.reduce((s, c) => s + c.items.length, 0);
-    if (_searchState.cat !== 'all' && !catDefs.some((c) => c.key === _searchState.cat && c.items.length > 0)) {
-      _searchState.cat = 'all';
-    }
-
-    const viewSwitchHtml = buckets.customers.length > 0
-      ? `<span class="gs-view-pill">
-           <button type="button" class="gs-tab ${_searchState.custView === 'list' ? 'active' : ''}" onclick="AlmunirSearch.setCustView('list')" title="عرض القائمة السريعة">قائمة</button>
-           <button type="button" class="gs-tab ${_searchState.custView === 'cards' ? 'active' : ''}" onclick="AlmunirSearch.setCustView('cards')" title="عرض بطاقات المشتركين">بطاقات</button>
-         </span>`
-      : '';
-
-    tabsEl.innerHTML = `
-      <button type="button" class="gs-tab ${_searchState.cat === 'all' ? 'active' : ''}" onclick="AlmunirSearch.setCat('all')">الكل <span class="num">(${totalAll})</span></button>
-      ${catDefs
-        .filter((c) => c.items.length > 0)
-        .map((c) => `<button type="button" class="gs-tab ${_searchState.cat === c.key ? 'active' : ''}" onclick="AlmunirSearch.setCat('${c.key}')">${esc(c.label)} <span class="num">(${c.items.length})</span></button>`)
-        .join('')}
-      ${viewSwitchHtml}
-    `;
-
-    if (totalAll === 0) {
-      _searchState.results = [];
-      bodyEl.innerHTML = `
-        <div class="gs-no-res">
-          <div style="font-size:15px;font-weight:700;color:#0f2c44;margin-bottom:4px">لا توجد نتائج مطابقة لعبارة «${esc(trimmed)}»</div>
-          <div class="muted" style="font-size:12.5px">جرّب البحث بجزء من الاسم، أو رقم العداد، أو رقم الفاتورة، أو آخر أرقام الهاتف، أو رمز السند.</div>
-        </div>
-      `;
-      if (footEl) footEl.textContent = '0 نتائج';
-      return;
-    }
-
-    const flat = [];
-    const sectionsHtml = [];
-    const maxPerCat = _searchState.cat === 'all' ? 8 : 40;
-
-    for (const cd of catDefs) {
-      if (_searchState.cat !== 'all' && _searchState.cat !== cd.key) continue;
-      if (!cd.items.length) continue;
-      const shown = cd.items.slice(0, maxPerCat);
-
-      let innerHtml = '';
-      if (cd.key === 'customers' && _searchState.custView === 'cards') {
-        const cards = shown.map((item) => {
-          flat.push(item);
-          return renderSubscriberCardHtml(item.raw, trimmed, { mode: 'spotlight', prefix: 'gsp' }, buckets._finIdx);
-        }).join('');
-        innerHtml = `<div class="sc-list gs-cards-pad">${cards}</div>`;
-      } else {
-        innerHtml = shown
-          .map((item) => {
-            const idx = flat.length;
-            flat.push(item);
-            const metaStr = item.meta.map((m) => highlightMatch(m, trimmed)).join(' <span class="gs-sep" aria-hidden="true">·</span> ');
-            return `
-              <div class="gs-row ${idx === _searchState.activeIdx ? 'is-active' : ''}" data-idx="${idx}" onclick="AlmunirSearch.triggerPrimary(${idx}, event)">
-                <div class="gs-row-main">
-                  <div class="gs-row-title">
-                    ${item.codePrefix ? `<span class="gs-code num">${highlightMatch(item.codePrefix, trimmed)}</span>` : ''}
-                    <span>${highlightMatch(item.title, trimmed)}</span>
-                  </div>
-                  <div class="gs-row-meta">${metaStr}</div>
-                </div>
-                <div class="gs-row-val">
-                  <div class="gs-val-num num ${item.valueTone || ''}">${esc(item.valueText)}</div>
-                  ${item.subValue ? `<div class="gs-val-sub">${esc(item.subValue)}</div>` : ''}
-                </div>
-                <div class="gs-row-acts btn-row-act" onclick="event.stopPropagation()">
-                  ${item.actionsHtml}
-                </div>
-              </div>
-            `;
-          })
-          .join('');
-      }
-
-      const moreBtn = cd.items.length > maxPerCat
-        ? `<button type="button" class="gs-more-btn" onclick="AlmunirSearch.setCat('${cd.key}')">عرض الكل (${cd.items.length})</button>`
-        : '';
-
-      sectionsHtml.push(`
-        <div class="gs-group">
-          <div class="gs-group-head">
-            <span>${esc(cd.label)} <span class="muted num">(${cd.items.length})</span></span>
-            ${moreBtn}
-          </div>
-          ${innerHtml}
-        </div>
-      `);
-    }
-
-    _searchState.results = flat;
-    bodyEl.innerHTML = sectionsHtml.join('');
-    if (footEl) footEl.textContent = `تم العثور على ${totalAll} نتيجة مطابقة`;
+  function findActiveSearchInput() {
+    const activePage = document.querySelector('section.page.active');
+    const pageId = activePage ? activePage.id : '';
+    const map = {
+      cardSearch: 'cardSearchInput',
+      customers: 'customerSearch',
+      meter: 'meterSearch',
+      cash: 'paymentSearch',
+      accounts: 'accountSearch',
+      solar: 'solarSearch',
+    };
+    const id = map[pageId];
+    return id ? document.getElementById(id) : null;
   }
 
   function openSearch(initialQuery) {
-    const ov = ensureSearchOverlay();
-    _searchState.open = true;
-    _searchState.cat = 'all';
-    _searchState.activeIdx = -1;
-    if (typeof initialQuery === 'string') _searchState.query = initialQuery;
-    ov.classList.add('open');
-    document.body.classList.add('no-scroll');
-    const inp = document.getElementById('gsInput');
-    if (inp) {
-      inp.value = _searchState.query;
-      setTimeout(() => {
-        inp.focus();
-        inp.select();
-      }, 30);
+    closeSearch();
+    const hasQuery = typeof initialQuery === 'string' && initialQuery.trim().length > 0;
+    let target = !hasQuery ? findActiveSearchInput() : null;
+    if (!target) {
+      global.show?.('cardSearch');
+      target = document.getElementById('cardSearchInput');
     }
-    renderSearchResults();
-  }
-
-  function closeSearch() {
-    _searchState.open = false;
-    document.getElementById('globalSearchOverlay')?.classList.remove('open');
-    if (!document.getElementById('modal')?.classList.contains('open')) {
-      document.body.classList.remove('no-scroll');
+    if (target) {
+      if (typeof initialQuery === 'string') {
+        target.value = initialQuery;
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      target.focus();
+      try { target.select(); } catch (_) {}
     }
   }
 
-  function openInCards() {
-    const q = _searchState.query || '';
+  function openInCards(initialQuery) {
     closeSearch();
     global.show?.('cardSearch');
     const inp = document.getElementById('cardSearchInput');
     if (inp) {
-      inp.value = q;
-      setTimeout(() => inp.focus(), 40);
+      if (typeof initialQuery === 'string') inp.value = initialQuery;
+      renderCardSearchPage();
+      inp.focus();
     }
-    renderCardSearchPage(true);
   }
 
-  function triggerPrimary(idx, ev) {
-    if (ev && ev.target && ev.target.closest('button, a')) return;
-    const item = _searchState.results[idx];
-    if (item && typeof item.onPrimary === 'function') item.onPrimary();
-  }
-
-  function runAction(kind, id) {
-    closeSearch();
-    if (kind === 'pay') global.openPayment?.(id);
-    else if (kind === 'meter') global.openMeter?.(id);
-    else if (kind === 'wa_remind') sendQuickWaReminderDirect(id);
-    else if (kind === 'stmt') global.setStatement?.(id);
-    else if (kind === 'rc_msg') openPostReceiptModal(id, false);
-    else if (kind === 'rc_pdf') global.reprint?.(id);
-    else if (kind === 'rc_th') global.printThermalReceipt?.(id);
-    else if (kind === 'inv_pdf') global.printInvoice?.(id);
-    else if (kind === 'inv_wa') global.sendInvoiceWhatsApp?.(id);
-    else if (kind === 'col_rep') {
-      if (global.AlmunirOwnerReports?.openForCollector && global.isOwnerOrAdminMode?.()) {
-        global.AlmunirOwnerReports.openForCollector(id);
-      } else {
-        global.show?.('cash');
-        global.setPaymentCollectorFilter?.(id);
-      }
-    } else if (kind === 'acc_view') global.viewAccountStatement?.(id);
-    else if (kind === 'solar_open') global.show?.('solar');
-  }
-
-  // Global keyboard shortcuts: Ctrl/Cmd+K or "/" outside text fields
+  // Global keyboard shortcuts: Ctrl/Cmd+K or "/" focuses the normal search input
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 'k') {
       e.preventDefault();
-      if (_searchState.open) closeSearch();
-      else openSearch();
+      openSearch();
       return;
     }
-    if (e.key === '/' && !_searchState.open) {
+    if (e.key === '/') {
       const tag = String(document.activeElement?.tagName || '').toLowerCase();
       const gateOpen = document.getElementById('unifiedLoginGate')?.style.display === 'flex';
       const modalOpen = document.getElementById('modal')?.classList.contains('open');
@@ -1847,46 +1544,36 @@
   };
 
   global.AlmunirCardSearch = {
-    render: (resetLimit = false) => renderCardSearchPage(resetLimit),
+    render: () => renderCardSearchPage(),
+    setFilter: (f) => {
+      _cardFilter = f || 'all';
+      renderCardSearchPage();
+    },
+    setGroup: (g) => {
+      _cardGroup = g || 'all';
+      renderCardSearchPage();
+    },
+    setView: (v) => {
+      _cardView = v === 'list' ? 'list' : 'cards';
+      renderCardSearchPage();
+    },
     clear: () => {
+      _cardFilter = 'all';
+      _cardGroup = 'all';
       const inp = document.getElementById('cardSearchInput');
       if (inp) {
         inp.value = '';
         inp.focus();
       }
-      renderCardSearchPage(true);
+      renderCardSearchPage();
     },
-    showMore: () => {
-      _cardPageLimit += 40;
-      renderCardSearchPage(false);
-    },
+    showMore: () => renderCardSearchPage(),
   };
 
   global.AlmunirSearch = {
     open: openSearch,
     close: closeSearch,
     openInCards,
-    setQuery: (q) => {
-      _searchState.query = String(q || '');
-      _searchState.activeIdx = -1;
-      const inp = document.getElementById('gsInput');
-      if (inp) {
-        inp.value = _searchState.query;
-        inp.focus();
-      }
-      renderSearchResults();
-    },
-    setCat: (cat) => {
-      _searchState.cat = cat || 'all';
-      _searchState.activeIdx = -1;
-      renderSearchResults();
-    },
-    setCustView: (mode) => {
-      _searchState.custView = mode === 'cards' ? 'cards' : 'list';
-      _searchState.activeIdx = -1;
-      renderSearchResults();
-    },
-    triggerPrimary,
-    runAction,
+    setQuery: (q) => openInCards(String(q || '')),
   };
 })(window);

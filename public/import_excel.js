@@ -371,15 +371,14 @@ function importExcelSubscribers(event) {
       const existingCodes = new Set(
         customers.map((s) => codeKey(s.legacyCode || s.accountNo)).filter(Boolean)
       );
-      const existingNamePhones = new Set(
-        customers
-          .map((s) => nameKey(s.name) + '|' + phoneKey(s.phone))
-          .filter((k) => !k.startsWith('|') && !k.endsWith('|'))
+      const existingMeters = new Set(
+        customers.map((s) => codeKey(s.meterNo)).filter(Boolean)
       );
-      const existingNameAddresses = new Set(
-        customers
-          .map((s) => nameKey(s.name) + '|' + addressKey(s.address))
-          .filter((k) => !k.startsWith('|') && !k.endsWith('|'))
+      const existingNames = new Set(
+        customers.map((s) => nameKey(s.name)).filter(Boolean)
+      );
+      const existingPhones = new Set(
+        customers.map((s) => phoneKey(s.phone)).filter((p) => p.length >= 6)
       );
 
       const additions = [];
@@ -398,15 +397,17 @@ function importExcelSubscribers(event) {
         const code = text(cell(row, columns.code));
         const address = text(cell(row, columns.address));
         const place = text(cell(row, columns.place));
+        const meterNoRaw = text(cell(row, columns.meterNo));
         const codeId = codeKey(code);
+        const mKey = codeKey(meterNoRaw);
         const pKey = phoneKey(phone);
         const nKey = nameKey(name);
-        const aKey = addressKey(address);
 
         if (
           (codeId && existingCodes.has(codeId)) ||
-          (!codeId && pKey && existingNamePhones.has(nKey + '|' + pKey)) ||
-          (!codeId && !pKey && aKey && existingNameAddresses.has(nKey + '|' + aKey))
+          (mKey && existingMeters.has(mKey)) ||
+          (nKey && existingNames.has(nKey)) ||
+          (pKey.length >= 6 && existingPhones.has(pKey))
         ) {
           skipped++;
           continue;
@@ -466,8 +467,9 @@ function importExcelSubscribers(event) {
         });
 
         if (codeId) existingCodes.add(codeId);
-        if (pKey) existingNamePhones.add(nKey + '|' + pKey);
-        if (aKey) existingNameAddresses.add(nKey + '|' + aKey);
+        if (mKey) existingMeters.add(mKey);
+        if (nKey) existingNames.add(nKey);
+        if (pKey.length >= 6) existingPhones.add(pKey);
       }
 
       if (!additions.length) {

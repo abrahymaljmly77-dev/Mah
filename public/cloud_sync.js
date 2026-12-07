@@ -7,6 +7,7 @@ import {
 import {
   getAuth,
   GoogleAuthProvider,
+  EmailAuthProvider,
   setPersistence,
   indexedDBLocalPersistence,
   browserLocalPersistence,
@@ -15,6 +16,9 @@ import {
   signInWithRedirect,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
+  linkWithCredential,
+  updatePassword,
+  sendPasswordResetEmail,
   updateProfile,
   getRedirectResult,
   onAuthStateChanged,
@@ -30,6 +34,7 @@ import {
   collection,
   query,
   where,
+  limit,
   getDoc,
   getDocFromServer,
   getDocs,
@@ -55,9 +60,11 @@ const STAFF_EMAIL_DOMAIN = 'almunir-staff.app';
 const STAFF_EMAIL_RE = /^st_[0-9a-f]{24}@almunir-staff\.app$/;
 const FIREBASE_AUTH_PROVIDERS_URL =
   'https://console.firebase.google.com/project/gen-lang-client-0406012233/authentication/providers';
+const FIREBASE_AUTH_DOMAINS_URL =
+  'https://console.firebase.google.com/project/gen-lang-client-0406012233/authentication/settings';
 const SAFE_ID_RE = /^[a-zA-Z0-9_\-]+$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const BATCH_LIMIT = 350;
+const BATCH_LIMIT = 80;
 const PUSH_DEBOUNCE_MS = 900;
 
 export const OperationType = Object.freeze({
@@ -76,7 +83,8 @@ let db = null;
 let googleProvider = null;
 let initPromise = null;
 let authStateResolved = false;
-let loginGateDismissed = true;
+let loginGateDismissed = false;
+let unauthGateMessage = '';
 let lastCreatedShareText = '';
 
 let currentUser = null;
@@ -1615,27 +1623,105 @@ function buildLocalNormalizedMaps(stationId, uid) {
   };
 }
 
+function sanitizeRemoteDocForHash(colName, docId, raw, stationId, uid) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const withId = { ...raw, id: raw.id ?? docId };
+  switch (colName) {
+    case 'customers':
+      return sanitizeCustomer(withId, stationId, uid) || withId;
+    case 'bills':
+      return sanitizeBill(withId, stationId, uid) || withId;
+    case 'payments':
+      return sanitizePayment(withId, stationId, uid) || withId;
+    case 'accounts':
+      return sanitizeAccount(withId, stationId, uid) || withId;
+    case 'ledger':
+      return sanitizeLedgerEntry(withId, stationId, uid) || withId;
+    case 'energy':
+      return sanitizeEnergyRecord(withId, stationId, uid) || withId;
+    case 'solarSystems':
+      return sanitizeSolarSystem(withId, stationId, uid) || withId;
+    case 'solarReadings':
+      return sanitizeSolarReading(withId, stationId, uid) || withId;
+    default:
+      return withId;
+  }
+}
+
+function isPermissionDeniedError(err) {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '');
+  return code === 'permission-denied' || msg.includes('Missing or insufficient permissions') || msg.includes('permission-denied');
+}
+
+async function commitSingleSlice(slice) {
+  const batch = writeBatch(db);
+  for (const op of slice) {
+    if (op.type === 'set') batch.set(op.ref, op.data);
+    else if (op.type === 'update') batch.update(op.ref, op.data);
+    else if (op.type === 'delete') batch.delete(op.ref);
+  }
+  await batch.commit();
+}
+
+async function commitOpsResilient(slice) {
+  if (!slice.length) return;
+  try {
+    await commitSingleSlice(slice);
+  } catch (err) {
+    if (isOfflineFirestoreError(err)) {
+      syncState = 'offline';
+      renderSyncUI();
+      scheduleAutoReconnect();
+      throw err;
+    }
+    if (slice.length > 1 && isPermissionDeniedError(err)) {
+      // Retry in smaller chunks (protects against cumulative Firestore batch rule-lookup limits
+      // and isolates any single rejected document so valid writes succeed and exact path is reported).
+      const step = slice.length > 5 ? 5 : 1;
+      let firstHardErr = null;
+      let firstHardPath = '';
+      for (let j = 0; j < slice.length; j += step) {
+        const sub = slice.slice(j, j + step);
+        try {
+          if (sub.length > 1) {
+            await commitOpsResilient(sub);
+          } else {
+            await commitSingleSlice(sub);
+          }
+        } catch (subErr) {
+          if (isOfflineFirestoreError(subErr)) throw subErr;
+          if (!firstHardErr) {
+            firstHardErr = subErr;
+            firstHardPath = sub[0]?.path || `stations/${activeStationId}`;
+          }
+        }
+      }
+      if (firstHardErr) {
+        if (String(firstHardErr?.message || '').startsWith('{')) throw firstHardErr;
+        handleFirestoreError(firstHardErr, OperationType.WRITE, firstHardPath);
+      }
+      return;
+    }
+    handleFirestoreError(err, OperationType.WRITE, slice[0]?.path || `stations/${activeStationId}`);
+  }
+}
+
 async function commitOpsChunked(ops) {
   if (!ops.length) return;
-  for (let i = 0; i < ops.length; i += BATCH_LIMIT) {
-    const slice = ops.slice(i, i + BATCH_LIMIT);
-    const batch = writeBatch(db);
-    for (const op of slice) {
-      if (op.type === 'set') batch.set(op.ref, op.data);
-      else if (op.type === 'update') batch.update(op.ref, op.data);
-      else if (op.type === 'delete') batch.delete(op.ref);
+  // Deduplicate conflicting writes to the exact same path within a batch commit (last write wins)
+  const dedupedMap = new Map();
+  for (const op of ops) {
+    const key = op.path || op.ref?.path || '';
+    if (key) {
+      dedupedMap.delete(key);
+      dedupedMap.set(key, op);
     }
-    try {
-      await batch.commit();
-    } catch (err) {
-      if (isOfflineFirestoreError(err)) {
-        syncState = 'offline';
-        renderSyncUI();
-        scheduleAutoReconnect();
-        throw err;
-      }
-      handleFirestoreError(err, OperationType.WRITE, slice[0]?.path || `stations/${activeStationId}`);
-    }
+  }
+  const uniqueOps = Array.from(dedupedMap.values());
+  for (let i = 0; i < uniqueOps.length; i += BATCH_LIMIT) {
+    const slice = uniqueOps.slice(i, i + BATCH_LIMIT);
+    await commitOpsResilient(slice);
   }
 }
 
@@ -1653,6 +1739,10 @@ async function pushLocalDiff(forceAll = false) {
     if (forceAll && pendingCountForStation() === 0) {
       setStatus('جميع قراءاتك وتحصيلاتك متزامنة مع المحطة.');
     }
+    return;
+  }
+
+  if (!forceAll && !requiredCollectionsForRole().every((k) => initialLoadFlags[k])) {
     return;
   }
 
@@ -1707,6 +1797,19 @@ async function pushLocalDiff(forceAll = false) {
     if (!forceAll) {
       for (const prevId of prevHashes.keys()) {
         if (!localCol.has(prevId)) {
+          if (colName === 'solarReadings' && remoteCollections.solarReadings.get(prevId)?.locked === true) {
+            // Firestore rules forbid directly deleting locked monthly baselines; unlock first outside delete batch
+            try {
+              await updateDoc(doc(db, 'stations', sid, 'solarReadings', prevId), {
+                locked: false,
+                lockedAt: '',
+                updatedAt: serverTimestamp(),
+                updatedBy: currentUser.uid,
+              });
+            } catch {
+              continue;
+            }
+          }
           ops.push({
             type: 'delete',
             ref: doc(db, 'stations', sid, colName, prevId),
@@ -1842,6 +1945,33 @@ async function loadUserStations(user) {
   }
 }
 
+async function loadOwnedStations(user) {
+  if (!db || !user?.uid || !user?.emailVerified) return [];
+  try {
+    const q = query(
+      collection(db, 'stations'),
+      where('ownerId', '==', user.uid),
+      limit(20)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data() || {};
+      return {
+        id: d.id,
+        userId: user.uid,
+        stationId: d.id,
+        stationName: clampStr(data.name, 120, 'المنير'),
+        role: 'owner',
+      };
+    });
+  } catch (err) {
+    if (isOfflineFirestoreError(err)) {
+      throw err;
+    }
+    return [];
+  }
+}
+
 async function probePendingInvite(stationId, user) {
   if (!stationId || !SAFE_ID_RE.test(stationId) || !user?.emailVerified) return null;
   const email = authEmailLower(user);
@@ -1904,9 +2034,27 @@ async function acceptInviteAtomic(invite, user) {
 async function verifyMembership(stationId, user) {
   try {
     const mSnap = await getDoc(doc(db, 'stations', stationId, 'members', user.uid));
-    return mSnap.exists()
-      ? { status: 'ok', data: mSnap.data() }
-      : { status: 'missing', data: null };
+    if (mSnap.exists()) {
+      return { status: 'ok', data: mSnap.data() };
+    }
+    if (isBootstrappedAdmin(user)) {
+      const stSnap = await getDoc(doc(db, 'stations', stationId));
+      if (stSnap.exists()) {
+        return {
+          status: 'ok',
+          data: {
+            uid: user.uid,
+            stationId,
+            email: authEmailLower(user),
+            displayName: clampRawStr(user.displayName || authEmailLower(user).split('@')[0] || '', 120),
+            role: 'owner',
+            assignedGroup: '',
+            collectorCode: '',
+          },
+        };
+      }
+    }
+    return { status: 'missing', data: null };
   } catch (err) {
     const code = String(err?.code || '');
     if (code === 'permission-denied') {
@@ -1945,22 +2093,25 @@ async function connectToStation(stationId) {
     activeStationId = '';
     clearPinnedSession(false);
     setMyRole('');
-    if (wasCollector) clearCollectorLocalCache();
+    clearCollectorLocalCache();
     try {
       localStorage.removeItem(LOCAL_ACTIVE_STATION_KEY);
     } catch {
       // ignore
     }
     syncState = 'idle';
-    setStatus('تم إلغاء صلاحية الوصول لهذه المحطة من قبل الإدارة أو لم تعد متاحة.', true);
+    loginGateDismissed = false;
+    unauthGateMessage = 'تم إلغاء صلاحية الوصول لهذه المحطة من قبل المالك أو لم تعد متاحة.';
+    setStatus(unauthGateMessage, true);
     renderSyncUI();
     return;
   }
 
   activeStationId = stationId;
-  const resolvedRole = member.role || 'collector';
-  myAssignedGroup = normalizeGroupCode(member.assignedGroup);
-  myCollectorCode = normalizeCollectorCode(member.collectorCode);
+  const isOwnerAccount = isBootstrappedAdmin(currentUser);
+  const resolvedRole = isOwnerAccount ? 'owner' : (member.role || 'collector');
+  myAssignedGroup = isOwnerAccount ? '' : normalizeGroupCode(member.assignedGroup);
+  myCollectorCode = isOwnerAccount ? '' : normalizeCollectorCode(member.collectorCode);
   setMyRole(resolvedRole);
   try {
     localStorage.setItem(LOCAL_ACTIVE_STATION_KEY, stationId);
@@ -2038,9 +2189,11 @@ async function connectToStation(stationId) {
           activeStationId = '';
           clearPinnedSession(false);
           setMyRole('');
-          if (wasCol) clearCollectorLocalCache();
+          clearCollectorLocalCache();
           syncState = 'idle';
+          loginGateDismissed = false;
           setStatus('تم حذف هذه المحطة من السحابة.', true);
+          renderSyncUI();
           return;
         }
         activeStationDoc = snap.data();
@@ -2056,6 +2209,11 @@ async function connectToStation(stationId) {
         initialLoadFlags.station = true;
         applyRemoteToApp();
         renderSyncUI();
+        if (typeof window !== 'undefined' && window.AlmunirAppUpdater?.evaluateCloudUpdate) {
+          window.AlmunirAppUpdater.evaluateCloudUpdate(activeStationDoc, {
+            isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
+          });
+        }
       },
       (err) => {
         if (isOfflineFirestoreError(err)) {
@@ -2097,7 +2255,8 @@ async function connectToStation(stationId) {
           snap.forEach((docSnap) => {
             const d = docSnap.data();
             map.set(docSnap.id, d);
-            hashes.set(docSnap.id, stableHash(d));
+            const normDoc = sanitizeRemoteDocForHash(colName, docSnap.id, d, sid, uid);
+            hashes.set(docSnap.id, stableHash(normDoc));
           });
           remoteCollections[colName] = map;
           lastSyncedHashes[colName] = hashes;
@@ -2193,8 +2352,12 @@ async function connectToStation(stationId) {
             activeStationId = '';
             clearPinnedSession(false);
             setMyRole('');
+            clearCollectorLocalCache();
             syncState = 'idle';
-            setStatus('تمت إزالة حسابك من هذه المحطة.', true);
+            loginGateDismissed = false;
+            unauthGateMessage = 'تمت إزالة حسابك من هذه المحطة من قبل المالك.';
+            setStatus(unauthGateMessage, true);
+            renderSyncUI();
             return;
           }
           if (me) {
@@ -2212,17 +2375,20 @@ async function connectToStation(stationId) {
               }
             }
           }
-          if (me && me.role !== myRole) {
-            // If demoted to collector, reconnect cleanly to drop privileged listeners
-            if (me.role === 'collector') {
-              connectToStation(sid);
-              return;
+          if (me) {
+            const effectiveRole = isBootstrappedAdmin() ? 'owner' : me.role;
+            if (effectiveRole && effectiveRole !== myRole) {
+              // If demoted to collector, reconnect cleanly to drop privileged listeners
+              if (effectiveRole === 'collector') {
+                connectToStation(sid);
+                return;
+              }
+              setMyRole(effectiveRole);
+              if (pinnedSession && pinnedSession.stationId === sid) {
+                writePinnedSession({ ...pinnedSession, role: effectiveRole });
+              }
+              attachAdminListenersIfAllowed(sid);
             }
-            setMyRole(me.role);
-            if (pinnedSession && pinnedSession.stationId === sid) {
-              writePinnedSession({ ...pinnedSession, role: me.role });
-            }
-            attachAdminListenersIfAllowed(sid);
           }
           renderSyncUI();
           if (typeof window.drawPayments === 'function') window.drawPayments();
@@ -2304,7 +2470,7 @@ function attachAdminListenersIfAllowed(sid) {
         seenActivityIds.add(docSnap.id);
       });
       items.sort((a, b) => b._sortMs - a._sortMs);
-      activityList = items.slice(0, 500);
+      activityList = items.slice(0, 10000);
       activityInitialLoaded = true;
 
       if (newlyArrived.length === 1) {
@@ -2356,9 +2522,13 @@ async function handleSignedInUser(user) {
   const staffAccount = isStaffEmail(user.email);
   if (!isAuthorizedAuthUser(user)) {
     syncState = 'error';
-    setStatus('بريد حساب Google غير مؤكد. استخدم حساب Google موثّق أو حساب كلمة السر المعتمد من المدير.', true);
+    loginGateDismissed = false;
+    unauthGateMessage = 'بريد هذا الحساب غير مؤكد. استخدم حساب Google موثّقاً أو حساب كلمة السر المعتمد من المالك.';
+    setStatus(unauthGateMessage, true);
+    renderSyncUI();
     return;
   }
+  unauthGateMessage = '';
 
   syncState = 'connecting';
   pendingInvitesDetected = [];
@@ -2462,8 +2632,24 @@ async function handleSignedInUser(user) {
       }
     }
 
+    if (user.emailVerified && userStations.length === 0) {
+      const ownedStations = await loadOwnedStations(user);
+      if (ownedStations.length) {
+        for (const st of ownedStations) {
+          if (!userStations.some((s) => s.stationId === st.stationId)) {
+            userStations.push(st);
+          }
+        }
+        userStations.sort((a, b) =>
+          String(a.stationName || '').localeCompare(String(b.stationName || ''), 'ar')
+        );
+      }
+    }
+
+    let primaryCheckStatus = '';
     if (isBootstrappedAdmin(user) && !userStations.some((s) => s.stationId === PRIMARY_STATION_ID)) {
       const m = await verifyMembership(PRIMARY_STATION_ID, user);
+      primaryCheckStatus = m.status;
       if (m.status === 'ok' && m.data) autoJoinedStationId = PRIMARY_STATION_ID;
     }
 
@@ -2484,30 +2670,61 @@ async function handleSignedInUser(user) {
       }
     }
 
+    const wasGateOpen = $('unifiedLoginGate')?.style.display === 'flex';
     if (chosen) {
       clearAutoReconnect();
       if (urlStation && chosen === urlStation) clearStationParamFromUrl();
       setStatus('');
+      setLoginGateMessage('', false, false);
+      setGoogleAuthHelp('');
       loginGateDismissed = true;
       await connectToStation(chosen);
+      if (wasGateOpen && isBootstrappedAdmin(user)) {
+        toast('مرحباً — تم تسجيل الدخول بصلاحية المالك ومزامنة المحطة');
+      }
+    } else if (
+      !urlStation &&
+      isBootstrappedAdmin(user) &&
+      user.emailVerified &&
+      primaryCheckStatus === 'missing' &&
+      userStations.length === 0 &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    ) {
+      clearAutoReconnect();
+      setLoginGateMessage('', false, false);
+      setGoogleAuthHelp('');
+      loginGateDismissed = true;
+      renderUnifiedLoginGate();
+      await createStationWorkspace(true);
     } else if (urlStation) {
       clearAutoReconnect();
       clearPinnedSession(false);
       setMyRole('');
+      clearCollectorLocalCache();
       syncState = 'idle';
-      setStatus(
-        `لم يتم العثور على دعوة مفعّلة لبريدك (${user.email}) على المحطة «${urlStation}». اطلب من مالك المحطة إضافة بريدك ثم اضغط «الانضمام للمحطة».`,
-        false
-      );
-      renderSyncUI();
+      loginGateDismissed = false;
+      setGoogleAuthHelp('');
+      unauthGateMessage = `هذا الحساب (${user.email}) غير مصرح له بالدخول للمحطة «${urlStation}». اطلب من المالك إضافة بريدك ثم اضغط «تحقق وانضمام».`;
+      setStatus(unauthGateMessage, true);
       const input = $('csJoinStationInput');
       if (input) input.value = urlStation;
+      const lgIn = $('lgJoinStationInput');
+      if (lgIn) lgIn.value = urlStation;
+      renderUnifiedLoginGate();
+      renderSyncUI();
     } else {
       clearAutoReconnect();
       clearPinnedSession(false);
       setMyRole('');
+      clearCollectorLocalCache();
       syncState = 'idle';
-      setStatus('');
+      loginGateDismissed = false;
+      setGoogleAuthHelp('');
+      unauthGateMessage = `هذا الحساب (${user.email}) غير مصرح له باستخدام التطبيق. اطلب من مالك المحطة إضافته وتفعيله أولاً، أو بدّل الحساب.`;
+      setStatus(unauthGateMessage, true);
+      const lgIn = $('lgJoinStationInput');
+      if (lgIn && !lgIn.value) lgIn.value = PRIMARY_STATION_ID;
+      renderUnifiedLoginGate();
       renderSyncUI();
     }
   } catch (err) {
@@ -2527,11 +2744,88 @@ async function handleSignedInUser(user) {
   }
 }
 
+function isAndroidWebView() {
+  if (typeof navigator === 'undefined') return false;
+  const ua = String(navigator.userAgent || '');
+  return /\bAndroid\b/i.test(ua) && (/\bwv\b/i.test(ua) || /;\s*wv\)/i.test(ua));
+}
+
+function setGoogleAuthHelp(html = '') {
+  for (const id of ['csGoogleHelp', 'lgGoogleHelp']) {
+    const el = $(id);
+    if (!el) continue;
+    el.innerHTML = html;
+    el.style.display = html ? 'block' : 'none';
+  }
+}
+
+function buildGoogleErrorHelpHtml(code) {
+  if (code === 'auth/unauthorized-domain') {
+    const host = typeof location !== 'undefined' ? String(location.hostname || '') : '';
+    const safeHost = escHtml(host || 'النطاق الحالي');
+    const copyBtn = host
+      ? `<button type="button" class="small secondary" onclick="if(window.copyQuickText)copyQuickText('${safeHost}','النطاق');else navigator.clipboard?.writeText('${safeHost}')">نسخ النطاق</button>`
+      : '';
+    return `<div style="background:#fff8eb;border:1px solid #f0c36d;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.7;color:#5c3d00">
+      <div>أضف النطاق <b class="num" dir="ltr">${safeHost}</b> إلى <b>Authorized domains</b> في إعدادات Firebase ثم أعد المحاولة:</div>
+      <div class="actions" style="margin-top:6px;gap:6px">
+        ${copyBtn}
+        <a href="${FIREBASE_AUTH_DOMAINS_URL}" target="_blank" rel="noopener noreferrer" class="btn-like small" style="background:#0f2c44;color:#fff">فتح إعدادات النطاقات (Firebase)</a>
+      </div>
+    </div>`;
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return `<div style="background:#fff8eb;border:1px solid #f0c36d;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.7;color:#5c3d00">
+      <div>مزوّد <b>Google</b> غير مفعّل في مشروع Firebase. فعّله من لوحة التحكم ثم أعد المحاولة:</div>
+      <div class="actions" style="margin-top:6px">
+        <a href="${FIREBASE_AUTH_PROVIDERS_URL}" target="_blank" rel="noopener noreferrer" class="btn-like small" style="background:#0f2c44;color:#fff">تفعيل Google في Firebase</a>
+      </div>
+    </div>`;
+  }
+  if (code === 'auth/webview-disallowed') {
+    const shareUrl = 'https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main';
+    return `<div style="background:#f4f8fb;border:1px solid #b6c6d6;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.7;color:#1e3a52">
+      <div>سياسة Google تمنع تسجيل الدخول بحساب Google داخل نافذة WebView المضمّنة. افتح التطبيق عبر <b>Chrome</b> (أو حزمة <b>PWABuilder</b>) أو استخدم الدخول باسم المستخدم وكلمة السر.</div>
+      <div class="actions" style="margin-top:6px">
+        <a href="${shareUrl}" target="_blank" rel="noopener noreferrer" class="btn-like small good">فتح في المتصفح</a>
+      </div>
+    </div>`;
+  }
+  if (code === 'auth/iframe-popup-blocked') {
+    const curUrl = typeof location !== 'undefined' && /^https?:$/i.test(location.protocol)
+      ? location.href
+      : 'https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main';
+    return `<div style="background:#f4f8fb;border:1px solid #b6c6d6;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.7;color:#1e3a52">
+      <div>المتصفح منع النافذة المنبثقة داخل المعاينة. افتح التطبيق في تبويب مستقل ثم اضغط دخول بحساب Google:</div>
+      <div class="actions" style="margin-top:6px">
+        <a href="${escHtml(curUrl)}" target="_blank" rel="noopener noreferrer" class="btn-like small good">فتح في تبويب جديد</a>
+      </div>
+    </div>`;
+  }
+  return '';
+}
+
+function reportGoogleAuthMsg(msg, isError = false, helpCode = '') {
+  setStatus(msg, isError);
+  setLoginGateMessage(msg, isError, false);
+  setGoogleAuthHelp(helpCode ? buildGoogleErrorHelpHtml(helpCode) : '');
+  if (isError && msg) toast(msg);
+}
+
 // ── Public Actions ──
 async function signIn(options = {}) {
   if (isSigningIn) return;
+  setGoogleAuthHelp('');
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    setStatus('أنت تعمل الآن دون اتصال بالإنترنت. يمكنك المتابعة محلياً والمزامنة فور عودة الشبكة.', false);
+    reportGoogleAuthMsg('أنت تعمل الآن دون اتصال بالإنترنت. يمكنك المتابعة محلياً والمزامنة فور عودة الشبكة.', false);
+    return;
+  }
+  if (typeof location !== 'undefined' && !/^https?:$/i.test(location.protocol)) {
+    reportGoogleAuthMsg('تسجيل الدخول بحساب Google يتطلب فتح التطبيق عبر رابط ويب (HTTPS).', true);
+    return;
+  }
+  if (isAndroidWebView()) {
+    reportGoogleAuthMsg('لا يسمح Google بتسجيل الدخول داخل WebView مباشرة. افتح التطبيق في Chrome أو استخدم اسم المستخدم وكلمة السر.', true, 'auth/webview-disallowed');
     return;
   }
   const urlSt = getStationParamFromUrl();
@@ -2539,46 +2833,53 @@ async function signIn(options = {}) {
 
   await ensureInitialized();
   if (!auth || !googleProvider) {
-    setStatus('تعذر تهيئة خدمة تسجيل الدخول. تحقق من الاتصال ثم أعد المحاولة.', true);
+    reportGoogleAuthMsg('تعذر تهيئة خدمة تسجيل الدخول بحساب Google. تحقق من الاتصال ثم أعد المحاولة.', true);
     return;
   }
 
   await ensureAuthPersistence();
   isSigningIn = true;
   renderSyncUI();
-  setStatus('جارٍ فتح نافذة تسجيل الدخول بحساب Google وتثبيت الجلسة…');
+  setStatus('جارٍ فتح نافذة تسجيل الدخول بحساب Google…');
+  setLoginGateMessage('جارٍ فتح نافذة تسجيل الدخول بحساب Google…', false, false);
 
   try {
     const rememberedEmail = readLastEmail();
-    const forceSelect = Boolean(options?.selectAccount);
-    const customParams = {};
-    if (rememberedEmail && !forceSelect) {
-      customParams.login_hint = rememberedEmail;
-    } else {
-      customParams.prompt = 'select_account';
-    }
+    const useSavedHint = options?.selectAccount === false && rememberedEmail && !isStaffEmail(rememberedEmail);
+    const customParams = useSavedHint
+      ? { login_hint: rememberedEmail }
+      : { prompt: 'select_account' };
     googleProvider.setCustomParameters(customParams);
     await signInWithPopup(auth, googleProvider);
   } catch (err) {
     const code = err?.code || '';
     if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') {
       if (!isEmbeddedIframe()) {
-        setStatus('تم حظر النافذة المنبثقة. جارٍ التحويل لتسجيل الدخول…');
+        setStatus('تم حظر النافذة المنبثقة. جارٍ التحويل لتسجيل الدخول بحساب Google…');
+        setLoginGateMessage('تم حظر النافذة المنبثقة. جارٍ التحويل لتسجيل الدخول بحساب Google…', false, false);
         try {
           await signInWithRedirect(auth, googleProvider);
           return;
         } catch (rErr) {
-          setStatus(rErr?.message || 'تعذر تسجيل الدخول', true);
+          const rCode = rErr?.code || '';
+          reportGoogleAuthMsg(rErr?.message || 'تعذر تسجيل الدخول بحساب Google.', true, rCode);
         }
       } else {
-        setStatus('المتصفح منع النافذة المنبثقة داخل المعاينة. افتح التطبيق في تبويب مستقل ثم سجّل الدخول.', true);
+        reportGoogleAuthMsg('المتصفح منع النافذة المنبثقة داخل المعاينة. افتح التطبيق في تبويب مستقل ثم سجّل الدخول بحساب Google.', true, 'auth/iframe-popup-blocked');
       }
     } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-      setStatus('تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية.');
+      setStatus('تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية.', false);
+      setLoginGateMessage('تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية.', false, false);
     } else if (code === 'auth/unauthorized-domain') {
-      setStatus('هذا النطاق غير مصرح به لتسجيل الدخول. افتح التطبيق عبر الرابط الرسمي.', true);
+      reportGoogleAuthMsg('هذا النطاق غير مضاف في النطاقات المصرح بها لحساب Google في Firebase.', true, 'auth/unauthorized-domain');
+    } else if (code === 'auth/operation-not-allowed') {
+      reportGoogleAuthMsg('خيار الدخول بحساب Google غير مفعّل في لوحة تحكم Firebase.', true, 'auth/operation-not-allowed');
+    } else if (code === 'auth/network-request-failed') {
+      reportGoogleAuthMsg('تعذر الاتصال بخوادم Google. تحقق من الإنترنت ثم أعد المحاولة.', true);
+    } else if (code === 'auth/user-disabled') {
+      reportGoogleAuthMsg('تم تعطيل هذا الحساب. تواصل مع إدارة المحطة.', true);
     } else {
-      setStatus(err?.message || 'تعذر تسجيل الدخول بحساب Google', true);
+      reportGoogleAuthMsg(err?.message || 'تعذر تسجيل الدخول بحساب Google.', true);
     }
   } finally {
     isSigningIn = false;
@@ -2599,21 +2900,101 @@ function setLoginGateMessage(msg = '', isError = false, showProviderHelp = false
   }
 }
 
+const VALID_ROLES = new Set(['owner', 'admin', 'editor', 'collector']);
+
+function hasValidPinnedSession() {
+  return Boolean(
+    pinnedSession &&
+    pinnedSession.uid &&
+    pinnedSession.stationId &&
+    VALID_ROLES.has(String(pinnedSession.role || ''))
+  );
+}
+
+function isAccessGranted() {
+  const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (currentUser) {
+    if (isAuthorizedAuthUser(currentUser) && activeStationId && VALID_ROLES.has(myRole)) {
+      return true;
+    }
+    if (
+      syncState === 'connecting' &&
+      hasValidPinnedSession() &&
+      pinnedSession.uid === currentUser.uid
+    ) {
+      return true;
+    }
+    if (
+      offlineNow &&
+      hasValidPinnedSession() &&
+      pinnedSession.uid === currentUser.uid &&
+      !isExplicitSignOut
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (!authStateResolved && hasValidPinnedSession()) return true;
+  if (offlineNow && hasValidPinnedSession() && !isExplicitSignOut) return true;
+  return false;
+}
+
 function renderUnifiedLoginGate() {
   const gate = $('unifiedLoginGate');
+  const unlocked = isAccessGranted();
+  if (typeof window !== 'undefined' && typeof window.applyAuthLockState === 'function') {
+    window.applyAuthLockState(!unlocked);
+  } else if (typeof document !== 'undefined' && document.body) {
+    document.body.classList.toggle('auth-locked', !unlocked);
+  }
   if (!gate) return;
-  const isSignedIn = Boolean(currentUser || (pinnedSession && pinnedSession.stationId));
+  gate.style.display = unlocked ? 'none' : 'flex';
+  if (unlocked) return;
+
   const pendingSt = getStationParamFromUrl() || readPendingStationParam() || PRIMARY_STATION_ID;
-  const shouldShow = !isSignedIn && !loginGateDismissed;
-  gate.style.display = shouldShow ? 'flex' : 'none';
-  if (shouldShow) {
-    const stBadge = $('lgStationCode');
-    if (stBadge) stBadge.textContent = pendingSt;
-    const uIn = $('lgStaffUser');
-    if (uIn && !uIn.value) {
-      const lastStaff = readLastStaffName();
-      if (lastStaff) uIn.value = lastStaff;
+  const stBadge = $('lgStationCode');
+  if (stBadge) stBadge.textContent = pendingSt;
+
+  const formBox = $('lgFormBox');
+  const unauthBox = $('lgUnauthorizedBox');
+  const showUnauth = Boolean(currentUser && !activeStationId && syncState !== 'connecting');
+
+  if (formBox) formBox.style.display = showUnauth ? 'none' : 'block';
+  if (unauthBox) unauthBox.style.display = showUnauth ? 'block' : 'none';
+
+  if (showUnauth) {
+    const emailEl = $('lgUnauthEmail');
+    if (emailEl) emailEl.textContent = authEmailLower(currentUser) || '';
+    const msgEl = $('lgUnauthMsg');
+    if (msgEl) {
+      msgEl.textContent =
+        unauthGateMessage ||
+        'لا يحق لهذا الحساب استخدام التطبيق إلا بعد إضافته وتفعيله من قِبل مالك المحطة.';
     }
+    const joinWrap = $('lgUnauthJoinWrap');
+    if (joinWrap) joinWrap.style.display = isAuthorizedAuthUser(currentUser) ? 'flex' : 'none';
+    const joinIn = $('lgJoinStationInput');
+    if (joinIn && !joinIn.value) joinIn.value = pendingSt;
+    return;
+  }
+
+  const wvHint = $('lgWebViewHint');
+  if (wvHint) wvHint.style.display = isAndroidWebView() ? 'block' : 'none';
+
+  const uIn = $('lgStaffUser');
+  if (uIn && !uIn.value) {
+    const lastStaff = readLastStaffName();
+    if (lastStaff) uIn.value = lastStaff;
+  }
+
+  const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const statusEl = $('lgStatusMsg');
+  if (offlineNow && statusEl && !statusEl.textContent) {
+    setLoginGateMessage(
+      'يتطلب استخدام التطبيق تسجيل الدخول أولاً — اتصل بالإنترنت لإتمام أول تسجيل دخول، وبعدها يبقى الدخول مثبّتاً حتى بدون إنترنت.',
+      true,
+      false
+    );
   }
 }
 
@@ -2627,20 +3008,21 @@ function openLoginGate() {
   const pendingSt = getStationParamFromUrl() || readPendingStationParam() || PRIMARY_STATION_ID;
   savePendingStationParam(pendingSt);
   setLoginGateMessage('', false, false);
-  gate.style.display = 'flex';
-  const stBadge = $('lgStationCode');
-  if (stBadge) stBadge.textContent = pendingSt;
-  const uIn = $('lgStaffUser');
-  if (uIn && !uIn.value) {
-    const lastStaff = readLastStaffName();
-    if (lastStaff) uIn.value = lastStaff;
-  }
+  setGoogleAuthHelp('');
+  renderUnifiedLoginGate();
 }
 
 function dismissLoginGate() {
+  if (!isAccessGranted()) {
+    renderUnifiedLoginGate();
+    return;
+  }
   loginGateDismissed = true;
   const gate = $('unifiedLoginGate');
   if (gate) gate.style.display = 'none';
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.classList.remove('auth-locked');
+  }
 }
 
 async function signInWithPassword(source = 'panel') {
@@ -2717,7 +3099,10 @@ async function signInWithPassword(source = 'panel') {
       code === 'auth/user-not-found' ||
       code === 'auth/invalid-email'
     ) {
-      const msg = 'اسم المستخدم أو كلمة السر غير صحيحة. تأكد منهما من مدير المحطة.';
+      const isOwnerEmailTry = rawUser.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL;
+      const msg = isOwnerEmailTry
+        ? 'كلمة السر غير صحيحة أو لم تُعيَّن كلمة سر لبريد المالك بعد. اضغط «تعيين / نسيت كلمة سر المالك» بالأسفل لتعيينها عبر بريدك.'
+        : 'البريد/اسم المستخدم أو كلمة السر غير صحيحة. تأكد منهما من مالك المحطة.';
       if (isGate) setLoginGateMessage(msg, true, false);
       else setStatus(msg, true);
     } else if (code === 'auth/too-many-requests') {
@@ -2736,6 +3121,254 @@ async function signInWithPassword(source = 'panel') {
   } finally {
     isSigningIn = false;
     renderSyncUI();
+  }
+}
+
+async function sendOwnerPasswordReset(explicitEmail = '') {
+  if (isSigningIn || isBusy) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const msg = 'اتصل بالإنترنت أولاً لإرسال رابط تعيين كلمة السر إلى بريد المالك.';
+    setLoginGateMessage(msg, true, false);
+    setStatus(msg, true);
+    return;
+  }
+  const typed = String(explicitEmail || $('lgStaffUser')?.value || '').trim().toLowerCase();
+  const targetEmail =
+    typed && typed.includes('@') && typed.includes('.') && !isStaffEmail(typed)
+      ? typed
+      : BOOTSTRAP_ADMIN_EMAIL;
+
+  await ensureInitialized();
+  if (!auth) {
+    const msg = 'تعذر تهيئة خدمة Firebase. تحقق من الإنترنت وأعد المحاولة.';
+    setLoginGateMessage(msg, true, false);
+    setStatus(msg, true);
+    return;
+  }
+
+  isBusy = true;
+  const waitMsg = `جارٍ إرسال رابط تعيين كلمة السر إلى ${targetEmail}…`;
+  setLoginGateMessage(waitMsg, false, false);
+  setStatus(waitMsg, false);
+  try {
+    await sendPasswordResetEmail(auth, targetEmail);
+    const okMsg = `تم إرسال رابط تعيين/استعادة كلمة السر إلى ${targetEmail}. افتح بريدك (وتفقّد الرسائل غير المرغوب فيها) لتعيين كلمة السر، ثم سجّل الدخول بها هنا أو داخل تطبيق APK.`;
+    setLoginGateMessage(okMsg, false, false);
+    setStatus(okMsg, false);
+    const uIn = $('lgStaffUser');
+    if (uIn && !uIn.value.trim()) uIn.value = targetEmail;
+    toast('تم إرسال رابط تعيين كلمة السر إلى البريد');
+  } catch (err) {
+    const code = String(err?.code || '');
+    if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+      const msg = 'يلزم تفعيل خيار البريد وكلمة السر (Email/Password) مرة واحدة من لوحة Firebase.';
+      setLoginGateMessage(msg, true, true);
+      setStatus(msg, true);
+    } else if (code === 'auth/user-not-found') {
+      const msg = `لم يُنشأ حساب للبريد ${targetEmail} بعد — سجّل الدخول مرة واحدة بحساب Google من المتصفح ثم عيّن كلمة سر المالك من الضبط.`;
+      setLoginGateMessage(msg, true, false);
+      setStatus(msg, true);
+    } else if (code === 'auth/too-many-requests') {
+      const msg = 'تم إرسال عدة طلبات متتالية. انتظر قليلاً وتفقّد بريدك الوارد.';
+      setLoginGateMessage(msg, true, false);
+      setStatus(msg, true);
+    } else {
+      const msg = friendlyErrorAr(err);
+      setLoginGateMessage(msg, true, false);
+      setStatus(msg, true);
+    }
+  } finally {
+    isBusy = false;
+    renderSyncUI();
+  }
+}
+
+async function setOwnerPassword() {
+  if (isBusy || !auth || !currentUser || !isBootstrappedAdmin(currentUser)) {
+    setStatus('هذه الميزة متاحة لحساب المالك فقط.', true);
+    return;
+  }
+  const p1El = $('csOwnerNewPass');
+  const p2El = $('csOwnerNewPassConfirm');
+  const pass = String(p1El?.value || '');
+  const pass2 = String(p2El?.value || '');
+  if (pass.length < 6) {
+    setStatus('أدخل كلمة سر من 6 أحرف أو أرقام على الأقل.', true);
+    p1El?.focus();
+    return;
+  }
+  if (pass !== pass2) {
+    setStatus('كلمتا السر غير متطابقتين. تأكد من إعادة الكتابة.', true);
+    p2El?.focus();
+    return;
+  }
+  const email = authEmailLower(currentUser);
+  const alreadyLinked = Array.isArray(currentUser.providerData) &&
+    currentUser.providerData.some((p) => p?.providerId === 'password');
+
+  isBusy = true;
+  setStatus('جارٍ حفظ كلمة سر دخول المالك…');
+  try {
+    if (alreadyLinked) {
+      await updatePassword(currentUser, pass);
+    } else {
+      const cred = EmailAuthProvider.credential(email, pass);
+      try {
+        await linkWithCredential(currentUser, cred);
+      } catch (linkErr) {
+        const lc = String(linkErr?.code || '');
+        if (lc === 'auth/provider-already-linked' || lc === 'auth/credential-already-in-use') {
+          await updatePassword(currentUser, pass);
+        } else {
+          throw linkErr;
+        }
+      }
+    }
+    if (p1El) p1El.value = '';
+    if (p2El) p2El.value = '';
+    setStatus(`تم حفظ كلمة سر المالك بنجاح. يمكنك الآن الدخول من تطبيق WebIntoApp APK أو أي هاتف بالبريد (${email}) وكلمة السر هذه.`);
+    toast('تم حفظ كلمة سر المالك بنجاح');
+  } catch (err) {
+    const code = String(err?.code || '');
+    if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+      setStatus('فعّل مزوّد البريد وكلمة السر (Email/Password) في Firebase أولاً.', true);
+      openEmailProviderHelpModal();
+    } else if (code === 'auth/requires-recent-login') {
+      setStatus('لدواعي الأمان: اضغط «إرسال رابط تعيين للبريد» بالأسفل، أو أعد تسجيل الدخول بحساب Google ثم احفظ كلمة السر.', true);
+    } else if (code === 'auth/weak-password') {
+      setStatus('كلمة السر ضعيفة — استخدم 6 أحرف وأرقام على الأقل.', true);
+    } else {
+      setStatus(friendlyErrorAr(err), true);
+    }
+  } finally {
+    isBusy = false;
+    renderSyncUI();
+  }
+}
+
+async function publishAppUpdate() {
+  if (isBusy || !db || !currentUser || !activeStationId) return;
+  if (!isBootstrappedAdmin(currentUser) && myRole !== 'owner') {
+    setStatus('نشر تحديثات التطبيق متاح للمالك فقط.', true);
+    return;
+  }
+  const verEl = $('csUpdVer');
+  const buildEl = $('csUpdBuild');
+  const urlEl = $('csUpdUrl');
+  const notesEl = $('csUpdNotes');
+  const mandEl = $('csUpdMandatory');
+
+  const ver = String(verEl?.value || '').trim();
+  const buildNum = Number.parseInt(String(buildEl?.value || '').trim(), 10);
+  const updUrl = String(urlEl?.value || '').trim();
+  const notes = clampRawStr(notesEl?.value || '', 400);
+  const mandatory = Boolean(mandEl?.checked);
+
+  if (!ver || ver.length > 32 || !/^[0-9a-zA-Z._\-]+$/.test(ver)) {
+    setStatus('أدخل رقم إصدار صحيح (مثل: 3.0.0 — أحرف إنجليزية وأرقام ونقاط فقط).', true);
+    verEl?.focus();
+    return;
+  }
+  if (!Number.isInteger(buildNum) || buildNum < 1 || buildNum > 1000000) {
+    setStatus('أدخل رقم بناء صحيح أكبر من 0 (مثلاً 30).', true);
+    buildEl?.focus();
+    return;
+  }
+  if (!updUrl || updUrl.length > 500 || !/^https:\/\/[^\s<>"']+$/.test(updUrl)) {
+    setStatus('أدخل رابط تحديث مباشر يبدأ بـ https:// (مثل رابط ملف APK الجديد أو رابط التطبيق).', true);
+    urlEl?.focus();
+    return;
+  }
+
+  isBusy = true;
+  setStatus('جارٍ نشر التحديث وإشعار جميع الهواتف المتصلة…');
+  try {
+    await updateDoc(doc(db, 'stations', activeStationId), {
+      appLatestVersion: ver,
+      appLatestBuild: buildNum,
+      appUpdateUrl: updUrl,
+      appUpdateNotes: notes,
+      appUpdateMandatory: mandatory,
+      appUpdatePublishedAt: new Date().toISOString().slice(0, 19) + 'Z',
+      updatedAt: serverTimestamp(),
+      updatedBy: currentUser.uid,
+    });
+    setStatus(`تم نشر الإصدار ${ver} (بناء ${buildNum}) — سيظهر إشعار التحديث تلقائياً على جميع الهواتف المثبّتة.`);
+    toast(`تم نشر التحديث v${ver} لجميع الهواتف`);
+  } catch (err) {
+    setStatus(friendlyErrorAr(err), true);
+    handleFirestoreError(err, OperationType.UPDATE, `stations/${activeStationId}`);
+  } finally {
+    isBusy = false;
+    renderSyncUI();
+  }
+}
+
+async function clearAppUpdate() {
+  if (isBusy || !db || !currentUser || !activeStationId) return;
+  if (!isBootstrappedAdmin(currentUser) && myRole !== 'owner') {
+    setStatus('إيقاف إشعار التحديث متاح للمالك فقط.', true);
+    return;
+  }
+  isBusy = true;
+  setStatus('جارٍ إيقاف إشعار التحديث على الهواتف…');
+  try {
+    await updateDoc(doc(db, 'stations', activeStationId), {
+      appLatestVersion: '',
+      appLatestBuild: 0,
+      appUpdateUrl: '',
+      appUpdateNotes: '',
+      appUpdateMandatory: false,
+      appUpdatePublishedAt: '',
+      updatedAt: serverTimestamp(),
+      updatedBy: currentUser.uid,
+    });
+    const box = $('csAppUpdateBox');
+    if (box) box.dataset.hydratedSid = '';
+    if ($('csUpdNotes')) $('csUpdNotes').value = '';
+    if ($('csUpdUrl')) $('csUpdUrl').value = '';
+    if ($('csUpdMandatory')) $('csUpdMandatory').checked = false;
+    setStatus('تم إيقاف إشعار التحديث عن جميع الهواتف.');
+    toast('تم إيقاف إشعار التحديث');
+  } catch (err) {
+    setStatus(friendlyErrorAr(err), true);
+  } finally {
+    isBusy = false;
+    renderSyncUI();
+  }
+}
+
+async function checkAppUpdateNow() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    toast('اتصل بالإنترنت أولاً للتحقق من وجود تحديث');
+    return;
+  }
+  toast('جارٍ التحقق من وجود تحديث جديد…');
+  let foundCloud = false;
+  if (db && currentUser && activeStationId) {
+    try {
+      const snap = await getDocFromServer(doc(db, 'stations', activeStationId));
+      if (snap.exists()) {
+        activeStationDoc = snap.data();
+        if (window.AlmunirAppUpdater?.evaluateCloudUpdate) {
+          foundCloud = Boolean(
+            window.AlmunirAppUpdater.evaluateCloudUpdate(activeStationDoc, {
+              forceShow: true,
+              isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
+            })
+          );
+        }
+      }
+    } catch {
+      // fall back to web version check
+    }
+  }
+  if (!foundCloud && window.AlmunirAppUpdater?.checkWebVersion) {
+    const foundWeb = await window.AlmunirAppUpdater.checkWebVersion(true);
+    if (!foundWeb) {
+      const curVer = window.ALMUNIR_APP_VERSION || '2.10.0';
+      toast(`تطبيقك محدّث على آخر إصدار (${curVer})`);
+    }
   }
 }
 
@@ -2811,11 +3444,33 @@ async function createStaffPasswordAccount() {
     if (!STAFF_EMAIL_RE.test(staffEmail)) {
       throw new Error('تعذر توليد معرّف صالح لهذا الاسم.');
     }
+    const normAcc = (v) =>
+      typeof window !== 'undefined' && typeof window.normSearch === 'function'
+        ? window.normSearch(v)
+        : String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const targetNameKey = normAcc(displayName);
     const existingDup = membersList.find(
-      (m) => String(m.email || '').toLowerCase() === staffEmail
+      (m) =>
+        String(m.email || '').toLowerCase() === staffEmail ||
+        (targetNameKey && normAcc(m.displayName || '') === targetNameKey)
     );
     if (existingDup) {
-      setStatus(`يوجد بالفعل حساب مفعّل بنفس الاسم «${displayName}».`, true);
+      setStatus(`لا يمكن قبول حسابين بنفس المعلومات: يوجد بالفعل حساب باسم «${existingDup.displayName || displayName}».`, true);
+      if (typeof window.appNotice === 'function') {
+        window.appNotice(`يوجد بالفعل حساب مسجل بنفس الاسم «${existingDup.displayName || displayName}». يرجى اختيار اسم مختلف.`, 'حساب مكرر');
+      }
+      return;
+    }
+    const codeDup = collectorCode
+      ? membersList.find((m) => normalizeCollectorCode(m.collectorCode) === collectorCode) ||
+        invitesList.find((inv) => normalizeCollectorCode(inv.collectorCode) === collectorCode)
+      : null;
+    if (codeDup) {
+      const dupLabel = codeDup.displayName || codeDup.email || 'حساب آخر';
+      setStatus(`لا يمكن قبول حسابين بنفس المعلومات: رمز السند «${collectorCode}» مستخدم مسبقاً لدى (${dupLabel}).`, true);
+      if (typeof window.appNotice === 'function') {
+        window.appNotice(`رمز السند «${collectorCode}» مستخدم مسبقاً لدى «${dupLabel}». اختر حرفين مختلفين.`, 'رمز مكرر');
+      }
       return;
     }
 
@@ -2901,15 +3556,16 @@ async function createStaffPasswordAccount() {
 }
 
 async function performSignOutNow() {
-  const wasCollector = isCollector() || pinnedSession?.role === 'collector';
   isExplicitSignOut = true;
   clearStationListeners();
   activeStationId = '';
   clearPinnedSession(false);
   setMyRole('');
-  if (wasCollector) clearCollectorLocalCache();
+  clearCollectorLocalCache();
   userStations = [];
   pendingInvitesDetected = [];
+  unauthGateMessage = '';
+  loginGateDismissed = false;
   syncState = 'idle';
   try {
     localStorage.removeItem(LOCAL_ACTIVE_STATION_KEY);
@@ -2921,13 +3577,18 @@ async function performSignOutNow() {
   } finally {
     currentUser = null;
     isExplicitSignOut = false;
-    setStatus('تم تسجيل الخروج. يمكنك إعادة الدخول فوراً بنفس الحساب المسجّل.');
+    setStatus('تم تسجيل الخروج. سجّل الدخول للمتابعة.');
+    setLoginGateMessage('تم تسجيل الخروج بنجاح. سجّل الدخول لاستخدام التطبيق.', false, false);
     renderActivityUI();
     renderSyncUI();
   }
 }
 
 async function handleSignOut(force = false) {
+  if (!activeStationId) {
+    await performSignOutNow();
+    return;
+  }
   const pending = pendingCountForStation();
   if (pending > 0) {
     const msg = `توجد ${pending} عملية (قراءة/تحصيل) محفوظة على هذا الجهاز ولم تُرفع للسحابة بعد. اتصل بالإنترنت واضغط «مزامنة الآن» أولاً قبل تسجيل الخروج حتى لا تفقد البيانات.`;
@@ -2975,7 +3636,7 @@ async function createStationWorkspace(usePrimary = false) {
   if (!isBootstrappedAdmin(currentUser)) {
     setStatus('إضافة أو إنشاء محطة جديدة متاح لإدارة المحطة فقط.', true);
     if (typeof window.appNotice === 'function') {
-      window.appNotice('إضافة أو إنشاء محطة جديدة متاح لإدارة المحطة فقط. للانضمام، اطلب من الإدارة إضافة بريدك الإلكتروني أولاً.', 'صلاحية محدودة');
+      window.appNotice('إضافة أو إنشاء محطة جديدة غير متاح لهذا الحساب.', 'تنبيه');
     }
     return;
   }
@@ -2992,6 +3653,17 @@ async function createStationWorkspace(usePrimary = false) {
       usePrimary && isBootstrappedAdmin(currentUser)
         ? PRIMARY_STATION_ID
         : `st_${currentUser.uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10)}_${Date.now().toString(36)}`;
+
+    if (usePrimary) {
+      const existingSnap = await getDoc(doc(db, 'stations', sid));
+      if (existingSnap.exists()) {
+        await loadUserStations(currentUser);
+        await connectToStation(sid);
+        setStatus('تم ربط المحطة الرئيسية بصلاحية المالك ومزامنة بياناتها بنجاح.');
+        toast('مرحباً — تم تسجيل الدخول بصلاحية المالك ومزامنة المحطة');
+        return;
+      }
+    }
 
     const stFields = sanitizeStationUpdate(raw.settings || {}, currentUser.uid);
     const ts = serverTimestamp();
@@ -3074,19 +3746,25 @@ async function createStationWorkspace(usePrimary = false) {
 
 async function joinStationById(rawStationId) {
   if (isBusy || !db || !currentUser || !isAuthorizedAuthUser(currentUser)) return;
-  const sid = String(rawStationId ?? $('csJoinStationInput')?.value ?? '').trim();
+  const sid = String(rawStationId ?? $('csJoinStationInput')?.value ?? $('lgJoinStationInput')?.value ?? '').trim();
   if (!sid || !SAFE_ID_RE.test(sid) || sid.length > 128) {
-    setStatus('أدخل رمز محطة صحيح (أحرف إنجليزية وأرقام و _ أو - فقط).', true);
+    const msg = 'أدخل رمز محطة صحيح (أحرف إنجليزية وأرقام و _ أو - فقط).';
+    unauthGateMessage = msg;
+    setStatus(msg, true);
+    renderUnifiedLoginGate();
     return;
   }
 
   isBusy = true;
   syncState = 'connecting';
-  setStatus(`جارٍ التحقق من صلاحية الوصول للمحطة «${sid}»…`);
+  unauthGateMessage = `جارٍ التحقق من صلاحية الوصول للمحطة «${sid}»…`;
+  setStatus(unauthGateMessage);
+  renderUnifiedLoginGate();
 
   try {
     const existingCheck = await verifyMembership(sid, currentUser);
     if (existingCheck.status === 'ok' && existingCheck.data) {
+      unauthGateMessage = '';
       await connectToStation(sid);
       setStatus(`تم الاتصال بالمحطة «${sid}» وتثبيت الدخول بنجاح.`);
       toast('تم الاتصال وتثبيت تسجيل الدخول بنجاح');
@@ -3096,10 +3774,10 @@ async function joinStationById(rawStationId) {
     const inv = await probePendingInvite(sid, currentUser);
     if (!inv) {
       syncState = activeStationId ? 'synced' : 'idle';
-      setStatus(
-        `لا توجد دعوة مفعّلة لبريدك (${currentUser.email}) على المحطة «${sid}». اطلب من مالك المحطة إضافة بريدك أولاً.`,
-        true
-      );
+      const msg = `لا توجد دعوة مفعّلة لبريدك (${currentUser.email}) على المحطة «${sid}». اطلب من مالك المحطة إضافة بريدك أولاً.`;
+      unauthGateMessage = msg;
+      setStatus(msg, true);
+      renderUnifiedLoginGate();
       return;
     }
 
@@ -3151,7 +3829,23 @@ async function inviteEmail(rawEmail, rawRole) {
     return;
   }
   if (membersList.some((m) => String(m.email || '').toLowerCase() === email)) {
-    setStatus('هذا البريد مضاف بالفعل كعضو نشط في المحطة. يمكنك تغيير صلاحيته من القائمة أدناه.', false);
+    setStatus('لا يمكن قبول حسابين بنفس المعلومات: هذا البريد مسجل بالفعل كمستخدم نشط.', true);
+    if (typeof window.appNotice === 'function') {
+      window.appNotice(`البريد «${email}» مسجل بالفعل ضمن مستخدمي التطبيق.`, 'حساب مكرر');
+    }
+    return;
+  }
+  if (invitesList.some((inv) => String(inv.email || '').toLowerCase() === email)) {
+    setStatus('لا يمكن قبول حسابين بنفس المعلومات: توجد دعوة معلّقة لهذا البريد مسبقاً.', true);
+    return;
+  }
+  const invCodeDup = collectorCode
+    ? membersList.find((m) => normalizeCollectorCode(m.collectorCode) === collectorCode) ||
+      invitesList.find((inv) => normalizeCollectorCode(inv.collectorCode) === collectorCode)
+    : null;
+  if (invCodeDup) {
+    const dupLabel = invCodeDup.displayName || invCodeDup.email || 'حساب آخر';
+    setStatus(`لا يمكن قبول حسابين بنفس المعلومات: رمز السند «${collectorCode}» مستخدم مسبقاً لدى (${dupLabel}).`, true);
     return;
   }
 
@@ -3302,6 +3996,20 @@ async function updateMemberAssignment(memberUid, nextGroup, nextCode) {
   const assignedGroup = normalizeGroupCode(nextGroup);
   const collectorCode = normalizeCollectorCode(nextCode);
 
+  if (collectorCode) {
+    const dup =
+      membersList.find((m) => m.uid !== memberUid && normalizeCollectorCode(m.collectorCode) === collectorCode) ||
+      invitesList.find((inv) => normalizeCollectorCode(inv.collectorCode) === collectorCode);
+    if (dup) {
+      const dupLabel = dup.displayName || dup.email || 'حساب آخر';
+      setStatus(`لا يمكن تكرار رمز السند «${collectorCode}»؛ مستخدم مسبقاً لدى (${dupLabel}).`, true);
+      if (typeof window.appNotice === 'function') {
+        window.appNotice(`رمز السند «${collectorCode}» مستخدم مسبقاً لدى «${dupLabel}». اختر رمزاً مختلفاً.`, 'معلومات مكررة');
+      }
+      return;
+    }
+  }
+
   isBusy = true;
   const path = `stations/${activeStationId}/members/${memberUid}`;
   try {
@@ -3335,9 +4043,9 @@ async function removeMember(memberUid, emailLabel = '') {
   if (isBusy || !db || !activeStationId) return;
   const isSelf = memberUid === currentUser?.uid;
   if (isSelf && isCollector()) {
-    setStatus('لا يملك المحصّل صلاحية حذف أو مغادرة المحطة.', true);
+    setStatus('تعذر تنفيذ هذا الإجراء من هذا الحساب.', true);
     if (typeof window.appNotice === 'function') {
-      window.appNotice('حذف أو مغادرة المحطة غير متاح للمحصّلين. يمكن لإدارة المحطة فقط تعديل أو إلغاء الصلاحية.', 'صلاحية محدودة');
+      window.appNotice('هذا الإجراء غير متاح من هذا الحساب.', 'تنبيه');
     }
     return;
   }
@@ -3453,11 +4161,515 @@ function openPanel(subTab = 'sync') {
 }
 
 // ── Live Activity Log UI Renderer (Owner / Admin) ──
-function formatEventTime(ev) {
+const ACT_STATE_KEY = 'almunir_act_period_v1';
+const ACT_PAGE_STEP = 150;
+let activityQuickMode = 'today';
+let activityRangeInit = false;
+let activityVisibleLimit = ACT_PAGE_STEP;
+
+const ACT_PRESET_TITLES = {
+  today: 'اليوم',
+  yesterday: 'أمس',
+  week: 'آخر 7 أيام',
+  this_week: 'هذا الأسبوع',
+  last30: 'آخر 30 يوماً',
+  month: 'هذا الشهر',
+  prev_month: 'الشهر الماضي',
+  quarter: 'آخر 3 أشهر',
+  year: 'هذه السنة',
+  all: 'جميع الفترات',
+};
+
+function actPad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function actToAsciiDigits(s) {
+  return String(s ?? '')
+    .replace(/[\u0660-\u0669]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (c) => String(c.charCodeAt(0) - 0x06F0));
+}
+
+function actNormAr(s) {
+  return actToAsciiDigits(s)
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/[ىئ]/g, 'ي')
+    .replace(/ؤ/g, 'و')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function actMatchSearch(haystack, query) {
+  if (!query) return true;
+  if (typeof window.matchesQuery === 'function') {
+    try {
+      return Boolean(window.matchesQuery(haystack, query));
+    } catch {
+      // fallback
+    }
+  }
+  const h = actNormAr(haystack);
+  const parts = actNormAr(query).split(' ').filter(Boolean);
+  return parts.every((w) => h.includes(w));
+}
+
+function actFmtDate(d) {
+  return `${d.getFullYear()}-${actPad2(d.getMonth() + 1)}-${actPad2(d.getDate())}`;
+}
+
+function actLocalDay(offsetDays = 0) {
+  const d = new Date();
+  if (offsetDays) d.setDate(d.getDate() + offsetDays);
+  return actFmtDate(d);
+}
+
+function actParseYmd(s) {
+  const m = String(s || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function actAddDays(ymd, delta) {
+  const d = actParseYmd(ymd);
+  if (!d) return ymd;
+  d.setDate(d.getDate() + delta);
+  return actFmtDate(d);
+}
+
+function actDaysInclusive(from, to) {
+  const a = actParseYmd(from);
+  const b = actParseYmd(to);
+  if (!a || !b) return 0;
+  return Math.round(Math.abs(Date.UTC(b.getFullYear(), b.getMonth(), b.getDate()) - Date.UTC(a.getFullYear(), a.getMonth(), a.getDate())) / 86400000) + 1;
+}
+
+function actMonthRange(year, month1to12) {
+  const d = new Date(year, month1to12 - 1, 1);
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  const last = new Date(y, m, 0).getDate();
+  return {
+    ym: `${y}-${actPad2(m)}`,
+    from: `${y}-${actPad2(m)}-01`,
+    to: `${y}-${actPad2(m)}-${actPad2(last)}`,
+  };
+}
+
+function actIsFullMonth(from, to) {
+  const a = actParseYmd(from);
+  const b = actParseYmd(to);
+  if (!a || !b) return false;
+  if (a.getFullYear() !== b.getFullYear() || a.getMonth() !== b.getMonth()) return false;
+  return a.getDate() === 1 && b.getDate() === new Date(a.getFullYear(), a.getMonth() + 1, 0).getDate();
+}
+
+function actIsFullYear(from, to) {
+  return /^\d{4}-01-01$/.test(from) && /^\d{4}-12-31$/.test(to) && from.slice(0, 4) === to.slice(0, 4);
+}
+
+function actDaysAr(n) {
+  if (!n || n < 1) return '';
+  if (n === 1) return 'يوم واحد';
+  if (n === 2) return 'يومان';
+  if (n >= 3 && n <= 10) return `${n} أيام`;
+  return `${n} يوماً`;
+}
+
+function actWeekdayAr(ymd) {
+  const d = actParseYmd(ymd);
+  if (!d) return '';
+  return ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'][d.getDay()] || '';
+}
+
+function actMonthAr(ym) {
+  const m = String(ym || '').match(/^(\d{4})-(\d{2})$/);
+  if (!m) return ym || '';
+  const months = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+  return months[Number(m[2]) - 1] ? `${months[Number(m[2]) - 1]} ${m[1]}` : ym;
+}
+
+function actNormDateStr(raw) {
+  const dt = actToAsciiDigits(raw).trim();
+  if (!dt) return '';
+  const iso = dt.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (iso) return `${iso[1]}-${actPad2(iso[2])}-${actPad2(iso[3])}`;
+  const sl = dt.match(/^(\d{4})[\/.](\d{1,2})[\/.](\d{1,2})/);
+  if (sl) return `${sl[1]}-${actPad2(sl[2])}-${actPad2(sl[3])}`;
+  const dmy = dt.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})/);
+  if (dmy) return `${dmy[3]}-${actPad2(dmy[2])}-${actPad2(dmy[1])}`;
+  return dt;
+}
+
+function getEventDateObj(ev) {
+  const iso = ev?.clientAt || '';
+  const serverDate = ev?.createdAt?.toDate ? ev.createdAt.toDate() : null;
+  if (iso) {
+    const d = new Date(iso);
+    if (!Number.isNaN(d.getTime())) return d;
+  }
+  if (serverDate && !Number.isNaN(serverDate.getTime())) return serverDate;
+  return null;
+}
+
+function getEventDay(ev) {
+  const nd = actNormDateStr(ev?.date);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(nd)) return nd;
+  const d = getEventDateObj(ev);
+  return d ? actFmtDate(d) : '';
+}
+
+function getEventTimeHHMM(ev) {
+  const d = getEventDateObj(ev);
+  if (!d) return '';
+  return `${actPad2(d.getHours())}:${actPad2(d.getMinutes())}`;
+}
+
+function resolveEventGroup(ev, custGroupMap, memberGroupMap) {
+  if (ev?.customerId && custGroupMap.has(String(ev.customerId))) {
+    const cg = custGroupMap.get(String(ev.customerId));
+    if (cg) return cg;
+  }
+  const sumMatch = String(ev?.summary || '').match(/(?:^|[\s·(])م([1-4])(?:$|[\s·)])/);
+  if (sumMatch) return sumMatch[1];
+  if (ev?.actorUid && memberGroupMap.has(String(ev.actorUid))) {
+    return memberGroupMap.get(String(ev.actorUid)) || '';
+  }
+  return '';
+}
+
+function actComputeQuickDates(mode) {
+  const today = actLocalDay();
+  const now = new Date();
+  if (mode === 'today') return { from: today, to: today };
+  if (mode === 'yesterday') {
+    const y = actLocalDay(-1);
+    return { from: y, to: y };
+  }
+  if (mode === 'week') return { from: actLocalDay(-6), to: today };
+  if (mode === 'this_week') {
+    const d = new Date();
+    const diff = (d.getDay() + 1) % 7; // Saturday start
+    d.setDate(d.getDate() - diff);
+    return { from: actFmtDate(d), to: today };
+  }
+  if (mode === 'last30') return { from: actLocalDay(-29), to: today };
+  if (mode === 'month') return { from: today.slice(0, 7) + '-01', to: today };
+  if (mode === 'prev_month') return actMonthRange(now.getFullYear(), now.getMonth());
+  if (mode === 'quarter') {
+    const r = actMonthRange(now.getFullYear(), now.getMonth() - 1);
+    return { from: r.from, to: today };
+  }
+  if (mode === 'year') return { from: `${now.getFullYear()}-01-01`, to: today };
+  if (mode === 'all') return { from: '', to: '' };
+  return { from: today, to: today };
+}
+
+function saveActivityPeriodState() {
+  try {
+    sessionStorage.setItem(
+      ACT_STATE_KEY,
+      JSON.stringify({
+        mode: activityQuickMode,
+        from: $('csActFrom')?.value || '',
+        to: $('csActTo')?.value || '',
+      })
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function syncActivityQuickBar(from, to) {
+  document.querySelectorAll('#csActQuickBar button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.actq === activityQuickMode);
+  });
+  const mEl = $('csActMonth');
+  if (mEl) {
+    if (actIsFullMonth(from, to)) {
+      mEl.value = from.slice(0, 7);
+    } else if (activityQuickMode === 'month' && /^\d{4}-\d{2}-01$/.test(from)) {
+      mEl.value = from.slice(0, 7);
+    } else {
+      mEl.value = '';
+    }
+  }
+}
+
+function ensureActivityDefaults() {
+  if (activityRangeInit) return;
+  const fEl = $('csActFrom');
+  const tEl = $('csActTo');
+  if (!fEl && !tEl) return;
+  activityRangeInit = true;
+  let saved = null;
+  try {
+    const raw = sessionStorage.getItem(ACT_STATE_KEY);
+    if (raw) saved = JSON.parse(raw);
+  } catch {
+    saved = null;
+  }
+  if (saved && typeof saved.mode === 'string') {
+    activityQuickMode = saved.mode || 'today';
+    if (saved.mode === 'all') {
+      if (fEl) fEl.value = '';
+      if (tEl) tEl.value = '';
+    } else if (saved.from || saved.to) {
+      if (fEl) fEl.value = saved.from || '';
+      if (tEl) tEl.value = saved.to || '';
+    } else {
+      const r = actComputeQuickDates(activityQuickMode);
+      if (fEl) fEl.value = r.from;
+      if (tEl) tEl.value = r.to;
+    }
+  } else {
+    const today = actLocalDay();
+    activityQuickMode = 'today';
+    if (fEl && !fEl.value) fEl.value = today;
+    if (tEl && !tEl.value) tEl.value = today;
+  }
+  syncActivityQuickBar(fEl?.value || '', tEl?.value || '');
+}
+
+function setActivityQuickRange(mode) {
+  activityRangeInit = true;
+  activityQuickMode = mode || 'today';
+  activityVisibleLimit = ACT_PAGE_STEP;
+  const r = actComputeQuickDates(activityQuickMode);
+  if ($('csActFrom')) $('csActFrom').value = r.from;
+  if ($('csActTo')) $('csActTo').value = r.to;
+  syncActivityQuickBar(r.from, r.to);
+  saveActivityPeriodState();
+  renderActivityUI();
+}
+
+function onActivityMonthPick(ym) {
+  activityRangeInit = true;
+  activityVisibleLimit = ACT_PAGE_STEP;
+  const clean = actToAsciiDigits(ym).trim();
+  if (!/^\d{4}-\d{2}$/.test(clean)) {
+    setActivityQuickRange('all');
+    return;
+  }
+  const [y, m] = clean.split('-').map(Number);
+  const r = actMonthRange(y, m);
+  const todayYm = actLocalDay().slice(0, 7);
+  const prevYm = actMonthRange(new Date().getFullYear(), new Date().getMonth()).ym;
+  activityQuickMode = clean === todayYm ? 'month' : (clean === prevYm ? 'prev_month' : 'month_pick');
+  if ($('csActFrom')) $('csActFrom').value = r.from;
+  if ($('csActTo')) $('csActTo').value = r.to;
+  syncActivityQuickBar(r.from, r.to);
+  saveActivityPeriodState();
+  renderActivityUI();
+}
+
+function onActivityCustomDate() {
+  activityRangeInit = true;
+  activityVisibleLimit = ACT_PAGE_STEP;
+  const f = $('csActFrom')?.value || '';
+  const t = $('csActTo')?.value || '';
+  const today = actLocalDay();
+  const prevYm = actMonthRange(new Date().getFullYear(), new Date().getMonth()).ym;
+  if (!f && !t) activityQuickMode = 'all';
+  else if (f === today && t === today) activityQuickMode = 'today';
+  else if (f === actLocalDay(-1) && t === actLocalDay(-1)) activityQuickMode = 'yesterday';
+  else if (actIsFullMonth(f, t)) {
+    const ym = f.slice(0, 7);
+    activityQuickMode = ym === today.slice(0, 7) ? 'month' : (ym === prevYm ? 'prev_month' : 'month_pick');
+  } else {
+    activityQuickMode = 'custom';
+  }
+  syncActivityQuickBar(f, t);
+  saveActivityPeriodState();
+  renderActivityUI();
+}
+
+function shiftActivityPeriod(dir) {
+  ensureActivityDefaults();
+  activityVisibleLimit = ACT_PAGE_STEP;
+  const step = dir >= 0 ? 1 : -1;
+  let from = $('csActFrom')?.value || '';
+  let to = $('csActTo')?.value || '';
+  const today = actLocalDay();
+  const prevYm = actMonthRange(new Date().getFullYear(), new Date().getMonth()).ym;
+
+  if (!from && !to) {
+    const now = new Date();
+    const r = actMonthRange(now.getFullYear(), now.getMonth() + 1 + (step < 0 ? -1 : 0));
+    from = r.from;
+    to = r.to;
+    activityQuickMode = step < 0 ? 'prev_month' : 'month';
+  } else if (from && !to) {
+    from = actAddDays(from, step * 7);
+    activityQuickMode = 'custom';
+  } else if (!from && to) {
+    to = actAddDays(to, step * 7);
+    activityQuickMode = 'custom';
+  } else {
+    if (from > to) {
+      const tmp = from;
+      from = to;
+      to = tmp;
+    }
+    const a = actParseYmd(from);
+    if (actIsFullYear(from, to) || activityQuickMode === 'year') {
+      const ny = a.getFullYear() + step;
+      from = `${ny}-01-01`;
+      to = `${ny}-12-31`;
+      activityQuickMode = ny === new Date().getFullYear() ? 'year' : 'custom';
+    } else if (
+      actIsFullMonth(from, to) ||
+      ((activityQuickMode === 'month' || activityQuickMode === 'prev_month' || activityQuickMode === 'month_pick') && a && a.getDate() === 1)
+    ) {
+      const r = actMonthRange(a.getFullYear(), a.getMonth() + 1 + step);
+      from = r.from;
+      to = r.to;
+      activityQuickMode = r.ym === today.slice(0, 7) ? 'month' : (r.ym === prevYm ? 'prev_month' : 'month_pick');
+    } else if (from === to) {
+      const nd = actAddDays(from, step);
+      from = nd;
+      to = nd;
+      activityQuickMode = nd === today ? 'today' : (nd === actLocalDay(-1) ? 'yesterday' : 'custom');
+    } else {
+      const span = actDaysInclusive(from, to);
+      from = actAddDays(from, step * span);
+      to = actAddDays(to, step * span);
+      activityQuickMode = 'custom';
+    }
+  }
+
+  if ($('csActFrom')) $('csActFrom').value = from;
+  if ($('csActTo')) $('csActTo').value = to;
+  syncActivityQuickBar(from, to);
+  saveActivityPeriodState();
+  renderActivityUI();
+}
+
+function resetActivityFilters() {
+  if ($('csActTypeFilter')) $('csActTypeFilter').value = 'all';
+  if ($('csActActorFilter')) $('csActActorFilter').value = 'all';
+  if ($('csActGroupFilter')) $('csActGroupFilter').value = 'all';
+  if ($('csActSort')) $('csActSort').value = 'newest';
+  if ($('csActSearch')) $('csActSearch').value = '';
+  if ($('csActTimeFrom')) $('csActTimeFrom').value = '';
+  if ($('csActTimeTo')) $('csActTimeTo').value = '';
+  if ($('csActGroupByDay')) $('csActGroupByDay').checked = true;
+  setActivityQuickRange('today');
+}
+
+function showMoreActivityRows(showAll = false) {
+  activityVisibleLimit = showAll ? Number.MAX_SAFE_INTEGER : activityVisibleLimit + ACT_PAGE_STEP;
+  renderActivityUI();
+}
+
+function buildFilteredActivityView() {
+  ensureActivityDefaults();
+  const typeFilter = $('csActTypeFilter')?.value || 'all';
+  const actorFilter = $('csActActorFilter')?.value || 'all';
+  const groupFilter = $('csActGroupFilter')?.value || 'all';
+  const sortMode = $('csActSort')?.value || 'newest';
+  const searchQ = ($('csActSearch')?.value || '').trim();
+  let timeFrom = ($('csActTimeFrom')?.value || '').trim();
+  let timeTo = ($('csActTimeTo')?.value || '').trim();
+  if (timeFrom && timeTo && timeFrom > timeTo) {
+    const tmp = timeFrom;
+    timeFrom = timeTo;
+    timeTo = tmp;
+  }
+
+  let from = actNormDateStr($('csActFrom')?.value || '');
+  let to = actNormDateStr($('csActTo')?.value || '');
+  let swapped = false;
+  if (from && to && from > to) {
+    const tmp = from;
+    from = to;
+    to = tmp;
+    swapped = true;
+  }
+
+  const custGroupMap = new Map();
+  for (const c of window.D?.customers || []) {
+    custGroupMap.set(String(c.id), normalizeGroupCode(c.group));
+  }
+  const memberGroupMap = new Map();
+  for (const m of membersList || []) {
+    memberGroupMap.set(String(m.uid || m.id || ''), normalizeGroupCode(m.assignedGroup));
+  }
+
+  const filtered = activityList.filter((ev) => {
+    if (typeFilter !== 'all' && ev.action !== typeFilter) return false;
+    if (actorFilter !== 'all' && ev.actorEmail !== actorFilter) return false;
+    const evDay = getEventDay(ev);
+    if (from && (!evDay || evDay < from)) return false;
+    if (to && (!evDay || evDay > to)) return false;
+    if (timeFrom || timeTo) {
+      const hhmm = getEventTimeHHMM(ev);
+      if (!hhmm) return false;
+      if (timeFrom && hhmm < timeFrom) return false;
+      if (timeTo && hhmm > timeTo) return false;
+    }
+    if (groupFilter !== 'all') {
+      const g = resolveEventGroup(ev, custGroupMap, memberGroupMap);
+      if (groupFilter === 'none' && g !== '') return false;
+      if (groupFilter !== 'none' && g !== groupFilter) return false;
+    }
+    if (searchQ) {
+      const hay = `${ev.customerName || ''} ${ev.refNo || ''} ${ev.actorName || ''} ${ev.actorEmail || ''} ${ev.summary || ''} ${ev.amount ?? ''} ${evDay} ${actionLabelAr(ev.action)}`;
+      if (!actMatchSearch(hay, searchQ)) return false;
+    }
+    return true;
+  });
+
+  if (sortMode === 'oldest') {
+    filtered.sort((a, b) => (a._sortMs || 0) - (b._sortMs || 0));
+  } else if (sortMode === 'amount_desc') {
+    filtered.sort((a, b) => (Number(b.amount) || 0) - (Number(a.amount) || 0) || (b._sortMs || 0) - (a._sortMs || 0));
+  } else if (sortMode === 'amount_asc') {
+    filtered.sort((a, b) => (Number(a.amount) || 0) - (Number(b.amount) || 0) || (b._sortMs || 0) - (a._sortMs || 0));
+  } else {
+    filtered.sort((a, b) => (b._sortMs || 0) - (a._sortMs || 0));
+  }
+
+  const hasRange = Boolean(from || to);
+  const spanDays = from && to ? actDaysInclusive(from, to) : 0;
+  let periodLabel = 'جميع الفترات';
+  if (hasRange) {
+    if (from && to && from === to) periodLabel = from;
+    else if (from && to && actIsFullMonth(from, to)) periodLabel = `${actMonthAr(from.slice(0, 7))} (${from} ← ${to})`;
+    else if (from && to) periodLabel = `من ${from} إلى ${to}`;
+    else if (from) periodLabel = `من ${from} حتى الآن`;
+    else periodLabel = `حتى ${to}`;
+  }
+
+  return {
+    filtered,
+    from,
+    to,
+    swapped,
+    hasRange,
+    spanDays,
+    periodLabel,
+    typeFilter,
+    actorFilter,
+    groupFilter,
+    sortMode,
+    searchQ,
+    timeFrom,
+    timeTo,
+    custGroupMap,
+    memberGroupMap,
+  };
+}
+
+function formatEventTime(ev, timeOnly = false) {
   const iso = ev.clientAt || '';
   const serverDate = ev.createdAt?.toDate ? ev.createdAt.toDate() : null;
   const d = iso ? new Date(iso) : serverDate;
-  if (!d || Number.isNaN(d.getTime())) return ev.date || '—';
+  const day = getEventDay(ev) || ev.date || '';
+  if (!d || Number.isNaN(d.getTime())) return `<span class="num">${escHtml(day || '—')}</span>`;
   const timeStr = d.toLocaleTimeString('ar', { hour: '2-digit', minute: '2-digit' });
   // Note if recorded offline and synced later (> 3 minutes difference)
   let offlineTag = '';
@@ -3467,7 +4679,98 @@ function formatEventTime(ev) {
       offlineTag = ` <span class="muted" style="font-size:10.5px">(رُفع بعد ${diffMin} د)</span>`;
     }
   }
-  return `<span class="num">${escHtml(ev.date || '')} ${escHtml(timeStr)}</span>${offlineTag}`;
+  const label = timeOnly ? timeStr : `${day} ${timeStr}`.trim();
+  return `<span class="num">${escHtml(label)}</span>${offlineTag}`;
+}
+
+function printActivityLog() {
+  if (!canManageStation()) return;
+  const view = buildFilteredActivityView();
+  if (!window.AlmunirPDF?.buildTableReportHTML) {
+    toast('وحدة الطباعة غير متاحة حالياً');
+    return;
+  }
+  const payEvents = view.filtered.filter((e) => e.action === 'payment');
+  const readEvents = view.filtered.filter((e) => e.action === 'reading');
+  const delEvents = view.filtered.filter((e) => e.action === 'payment_delete' || e.action === 'bill_delete');
+  const paySum = payEvents.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+  const readSum = readEvents.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+
+  const html = window.AlmunirPDF.buildTableReportHTML({
+    title: 'السجل المباشر لعمليات المحصّلين',
+    subtitleLines: [
+      `الفترة: <b>${escHtml(view.periodLabel)}</b>${view.spanDays ? ` (${escHtml(actDaysAr(view.spanDays))})` : ''}`,
+      view.timeFrom || view.timeTo ? `الوقت: <b class="num">${escHtml(view.timeFrom || '00:00')} ← ${escHtml(view.timeTo || '23:59')}</b>` : '',
+      view.typeFilter !== 'all' ? `النوع: <b>${escHtml(actionLabelAr(view.typeFilter))}</b>` : '',
+      view.groupFilter !== 'all' ? `المجموعة: <b>${view.groupFilter === 'none' ? 'غير مصنّف' : 'مجموعة ' + escHtml(view.groupFilter)}</b>` : '',
+      view.actorFilter !== 'all' ? `المستخدم: <b>${escHtml(view.actorFilter)}</b>` : '',
+      view.searchQ ? `بحث: <b>${escHtml(view.searchQ)}</b>` : '',
+    ].filter(Boolean),
+    kpis: [
+      { label: 'إجمالي العمليات', value: String(view.filtered.length) },
+      { label: `التحصيل (${payEvents.length})`, value: moneyAr(paySum), tone: 'green' },
+      { label: `القراءات (${readEvents.length})`, value: moneyAr(readSum), tone: 'navy' },
+      { label: 'عمليات الحذف', value: String(delEvents.length), tone: delEvents.length ? 'red' : '' },
+    ],
+    columns: ['#', 'التاريخ والوقت', 'المستخدم', 'المجموعة', 'العملية', 'المشترك', 'المرجع', 'المبلغ', 'التفاصيل'],
+    rows: view.filtered.map((ev, i) => {
+      const g = resolveEventGroup(ev, view.custGroupMap, view.memberGroupMap);
+      const tone = ev.action === 'payment' ? 'green' : (ev.action === 'reading' ? 'navy' : 'red');
+      return [
+        String(i + 1),
+        `<span class="num">${escHtml(getEventDay(ev) || '—')} ${escHtml(getEventTimeHHMM(ev))}</span>`,
+        `<b>${escHtml(ev.actorName || ev.actorEmail || '—')}</b>`,
+        g ? `م${escHtml(g)}` : '—',
+        `<span class="${tone}">${escHtml(actionLabelAr(ev.action))}</span>`,
+        escHtml(ev.customerName || '—'),
+        `<span class="num">${escHtml(ev.refNo || '—')}</span>`,
+        `<span class="num ${tone}">${escHtml(moneyAr(ev.amount))}</span>`,
+        escHtml(ev.summary || '—'),
+      ];
+    }),
+    settings: window.D?.settings || {},
+  });
+  window.openPdfOutput?.('السجل المباشر للمحصّلين', html, `سجل-المحصلين-${actLocalDay()}.html`);
+}
+
+function exportActivityCsv() {
+  if (!canManageStation()) return;
+  const view = buildFilteredActivityView();
+  if (!view.filtered.length) {
+    toast('لا توجد عمليات لتصديرها ضمن التصفية الحالية');
+    return;
+  }
+  const csvCell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [
+    ['التاريخ', 'الوقت', 'المستخدم', 'الدور', 'المجموعة', 'العملية', 'المشترك', 'المرجع', 'المبلغ', 'التفاصيل'].map(csvCell).join(','),
+    ...view.filtered.map((ev) => {
+      const g = resolveEventGroup(ev, view.custGroupMap, view.memberGroupMap);
+      return [
+        getEventDay(ev) || '',
+        getEventTimeHHMM(ev) || '',
+        ev.actorName || ev.actorEmail || '',
+        roleShortAr(ev.actorRole),
+        g ? `مجموعة ${g}` : '',
+        actionLabelAr(ev.action),
+        ev.customerName || '',
+        ev.refNo || '',
+        Number(ev.amount) || 0,
+        ev.summary || '',
+      ].map(csvCell).join(',');
+    }),
+  ];
+  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `سجل-المحصلين-${view.from || 'all'}${view.to && view.to !== view.from ? '-to-' + view.to : ''}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, 500);
+  toast(`تم تصدير ${view.filtered.length} عملية (CSV)`);
 }
 
 function renderActivityUI() {
@@ -3478,9 +4781,8 @@ function renderActivityUI() {
   if (secEl && !isAdmin) secEl.style.display = 'none';
 
   const today = localDayStr();
-  const todayList = activityList.filter((ev) => ev.date === today);
+  const todayList = activityList.filter((ev) => getEventDay(ev) === today);
   const todayCollect = todayList.filter((ev) => ev.action === 'payment');
-  const todayReads = todayList.filter((ev) => ev.action === 'reading');
   const todayCollectSum = todayCollect.reduce((s, e) => s + (Number(e.amount) || 0), 0);
 
   // Subtle badge on Cash page for owner/admin
@@ -3493,10 +4795,6 @@ function renderActivityUI() {
   }
 
   if (!isAdmin) return;
-
-  const typeFilter = $('csActTypeFilter')?.value || 'all';
-  const dateFilter = $('csActDateFilter')?.value || 'today';
-  const actorFilter = $('csActActorFilter')?.value || 'all';
 
   // Populate actor filter options preserving selection
   const actorSel = $('csActActorFilter');
@@ -3515,58 +4813,121 @@ function renderActivityUI() {
         .join('');
   }
 
-  const filtered = activityList.filter((ev) => {
-    if (typeFilter !== 'all' && ev.action !== typeFilter) return false;
-    if (dateFilter === 'today' && ev.date !== today) return false;
-    if (actorFilter !== 'all' && ev.actorEmail !== actorFilter) return false;
-    return true;
-  });
+  const view = buildFilteredActivityView();
+  const filtered = view.filtered;
+
+  // Update active period indicator badge
+  const badgeEl = $('csActPeriodBadge');
+  if (badgeEl) {
+    const presetTitle = ACT_PRESET_TITLES[activityQuickMode] || (activityQuickMode === 'month_pick' && view.from ? actMonthAr(view.from.slice(0, 7)) : 'فترة مخصصة');
+    let txt = '';
+    if (!view.hasRange) {
+      txt = `<b>جميع الفترات</b> <span class="muted">· ${activityList.length} سجل محفوظ</span>`;
+    } else if (view.from && view.to && view.from === view.to) {
+      const wd = actWeekdayAr(view.from);
+      txt = `<b>${escHtml(presetTitle)}</b> · ${wd ? escHtml(wd) + ' ' : ''}<span class="num">${escHtml(view.from)}</span> <span class="muted">(يوم واحد)</span>`;
+    } else if (view.from && view.to) {
+      txt = `<b>${escHtml(presetTitle)}</b> · <span class="num">${escHtml(view.from)}</span> ← <span class="num">${escHtml(view.to)}</span> <span class="muted">(${escHtml(actDaysAr(view.spanDays))})</span>`;
+    } else {
+      txt = `<b>${escHtml(view.periodLabel)}</b>`;
+    }
+    const extras = [];
+    if (view.timeFrom || view.timeTo) extras.push(`الوقت ${view.timeFrom || '00:00'}–${view.timeTo || '23:59'}`);
+    if (view.swapped) extras.push('تم ترتيب التاريخين');
+    extras.push(`${filtered.length} من ${activityList.length}`);
+    badgeEl.innerHTML = `${txt} <span class="muted" style="font-size:11px">· ${escHtml(extras.join(' · '))}</span>`;
+  }
 
   const statsEl = $('csActivityStats');
   if (statsEl) {
-    const filtPaySum = filtered
-      .filter((e) => e.action === 'payment')
-      .reduce((s, e) => s + (Number(e.amount) || 0), 0);
-    const filtReadCount = filtered.filter((e) => e.action === 'reading').length;
+    const filtPays = filtered.filter((e) => e.action === 'payment');
+    const filtReads = filtered.filter((e) => e.action === 'reading');
+    const filtDels = filtered.filter((e) => e.action === 'payment_delete' || e.action === 'bill_delete');
+    const filtPaySum = filtPays.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+    const filtReadSum = filtReads.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+    const showTodayHint = !(view.from === today && view.to === today);
     statsEl.innerHTML = `
-      <div class="cs-meta-item"><small>تحصيل اليوم (${todayCollect.length} سند)</small><b class="green">${moneyAr(todayCollectSum)}</b></div>
-      <div class="cs-meta-item"><small>قراءات اليوم</small><b class="blue">${todayReads.length} قراءة</b></div>
-      <div class="cs-meta-item"><small>تحصيل ضمن التصفية</small><b class="green">${moneyAr(filtPaySum)}</b></div>
-      <div class="cs-meta-item"><small>إجمالي العمليات المعروضة</small><b>${filtered.length} (${filtReadCount} قراءة)</b></div>
+      <div class="cs-meta-item"><small>التحصيل (${filtPays.length} سند)</small><b class="green num">${escHtml(moneyAr(filtPaySum))}</b>${showTodayHint ? `<div class="muted" style="font-size:10.5px">اليوم: ${escHtml(moneyAr(todayCollectSum))}</div>` : ''}</div>
+      <div class="cs-meta-item"><small>القراءات (${filtReads.length} قراءة)</small><b class="blue num">${escHtml(moneyAr(filtReadSum))}</b></div>
+      <div class="cs-meta-item"><small>عمليات الحذف</small><b class="${filtDels.length ? 'red' : ''} num">${filtDels.length}</b></div>
+      <div class="cs-meta-item"><small>العمليات المعروضة</small><b class="num">${filtered.length}</b>${showTodayHint ? `<div class="muted" style="font-size:10.5px">اليوم: ${todayList.length} عملية</div>` : ''}</div>
     `;
   }
 
   const listEl = $('csActivityList');
   if (!listEl) return;
   if (!filtered.length) {
-    listEl.innerHTML = '<div class="empty">لا توجد عمليات مسجلة مطابقة للتصفية الحالية. أي قراءة أو تحصيل يجريه المحصّل سيظهر هنا فور اتصاله بالإنترنت.</div>';
+    const emptyHint = activityList.length
+      ? `لا توجد عمليات مطابقة للتصفية الحالية (إجمالي السجل المحفوظ: ${activityList.length} عملية). جرّب توسيع الفترة أو اضغط «إعادة ضبط».`
+      : 'لا توجد عمليات مسجلة بعد. أي قراءة أو تحصيل يجريه المحصّل سيظهر هنا فور اتصاله بالإنترنت.';
+    listEl.innerHTML = `<div class="empty"><p style="margin:0 0 8px">${escHtml(emptyHint)}</p>${activityList.length ? `<div class="actions" style="justify-content:center"><button type="button" class="small secondary" onclick="AlmunirCloudSync.setActivityQuickRange('all')">عرض كل السجلات (${activityList.length})</button><button type="button" class="small secondary" onclick="AlmunirCloudSync.resetActivityFilters()">إعادة ضبط</button></div>` : ''}</div>`;
     return;
   }
 
-  const rowsHtml = filtered
-    .map((ev) => {
-      const tone =
-        ev.action === 'payment'
-          ? 'green'
-          : ev.action === 'reading'
-          ? 'blue'
-          : 'red';
-      return `<tr>
-        <td>${formatEventTime(ev)}</td>
-        <td><b>${escHtml(ev.actorName || ev.actorEmail)}</b><div class="muted" style="font-size:10.5px">${escHtml(roleShortAr(ev.actorRole))}</div></td>
-        <td><b class="${tone}">${escHtml(actionLabelAr(ev.action))}</b></td>
-        <td>${escHtml(ev.customerName || '—')}</td>
-        <td class="num">${escHtml(ev.refNo || '—')}</td>
-        <td class="num"><b class="${tone}">${moneyAr(ev.amount)}</b></td>
-        <td>${escHtml(ev.summary || '—')}</td>
-      </tr>`;
-    })
-    .join('');
+  const groupByDayOn = Boolean($('csActGroupByDay')?.checked ?? true) &&
+    (view.sortMode === 'newest' || view.sortMode === 'oldest') &&
+    !(view.from && view.to && view.from === view.to);
+
+  const visible = filtered.slice(0, activityVisibleLimit);
+
+  // Precompute daily totals across ALL matching records so group headers reflect accurate full-day totals
+  const dayStats = new Map();
+  if (groupByDayOn) {
+    for (const ev of filtered) {
+      const dk = getEventDay(ev) || 'غير محدد';
+      let st = dayStats.get(dk);
+      if (!st) {
+        st = { count: 0, paySum: 0, payCount: 0, readCount: 0 };
+        dayStats.set(dk, st);
+      }
+      st.count++;
+      if (ev.action === 'payment') {
+        st.payCount++;
+        st.paySum += Number(ev.amount) || 0;
+      } else if (ev.action === 'reading') {
+        st.readCount++;
+      }
+    }
+  }
+
+  const rowParts = [];
+  let lastDay = null;
+  for (const ev of visible) {
+    const evDay = getEventDay(ev) || 'غير محدد';
+    if (groupByDayOn && evDay !== lastDay) {
+      lastDay = evDay;
+      const st = dayStats.get(evDay) || { count: 0, paySum: 0, payCount: 0, readCount: 0 };
+      const wd = actWeekdayAr(evDay);
+      const dayLabel = evDay === today ? 'اليوم' : (evDay === actLocalDay(-1) ? 'أمس' : wd);
+      rowParts.push(`<tr class="act-day-sep"><td colspan="7"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><span><b>${dayLabel ? escHtml(dayLabel) + ' · ' : ''}</b><span class="num" style="font-weight:700">${escHtml(evDay)}</span></span><span class="muted" style="font-size:11.5px">${st.count} عملية${st.payCount ? ` · تحصيل: <b class="green num">${escHtml(moneyAr(st.paySum))}</b> (${st.payCount})` : ''}${st.readCount ? ` · <b class="blue num">${st.readCount}</b> قراءة` : ''}</span></div></td></tr>`);
+    }
+    const tone =
+      ev.action === 'payment'
+        ? 'green'
+        : ev.action === 'reading'
+        ? 'blue'
+        : 'red';
+    const grp = resolveEventGroup(ev, view.custGroupMap, view.memberGroupMap);
+    rowParts.push(`<tr>
+      <td>${formatEventTime(ev, groupByDayOn)}</td>
+      <td><b>${escHtml(ev.actorName || ev.actorEmail)}</b><div class="muted" style="font-size:10.5px">${escHtml(roleShortAr(ev.actorRole))}${grp ? ` · م${escHtml(grp)}` : ''}</div></td>
+      <td><b class="${tone}">${escHtml(actionLabelAr(ev.action))}</b></td>
+      <td>${escHtml(ev.customerName || '—')}</td>
+      <td class="num">${escHtml(ev.refNo || '—')}</td>
+      <td class="num"><b class="${tone}">${escHtml(moneyAr(ev.amount))}</b></td>
+      <td>${escHtml(ev.summary || '—')}</td>
+    </tr>`);
+  }
+
+  const remaining = filtered.length - visible.length;
+  const moreHtml = remaining > 0
+    ? `<div class="actions" style="justify-content:center;margin-top:8px;align-items:center"><span class="muted" style="font-size:11.5px">معروض ${visible.length} من ${filtered.length} عملية</span><button type="button" class="small secondary" onclick="AlmunirCloudSync.showMoreActivityRows(false)">عرض ${Math.min(ACT_PAGE_STEP, remaining)} إضافية</button><button type="button" class="small secondary" onclick="AlmunirCloudSync.showMoreActivityRows(true)">عرض الكل (${filtered.length})</button></div>`
+    : '';
 
   listEl.innerHTML = `<div class="tablewrap"><table>
-    <thead><tr><th>الوقت</th><th>المستخدم</th><th>العملية</th><th>المشترك</th><th>المرجع</th><th>المبلغ</th><th>التفاصيل</th></tr></thead>
-    <tbody>${rowsHtml}</tbody>
-  </table></div>`;
+    <thead><tr><th>${groupByDayOn ? 'الساعة' : 'الوقت'}</th><th>المستخدم</th><th>العملية</th><th>المشترك</th><th>المرجع</th><th>المبلغ</th><th>التفاصيل</th></tr></thead>
+    <tbody>${rowParts.join('')}</tbody>
+  </table></div>${moreHtml}`;
 }
 
 // ── Main Sync Panel UI Renderer ──
@@ -3588,7 +4949,7 @@ function renderHeaderButton() {
       btn.textContent = 'تنبيه مزامنة';
       btn.dataset.state = 'error';
     } else {
-      btn.textContent = isCollector() ? 'متصل · محصّل' : 'متصل · مزامنة';
+      btn.textContent = 'متصل · مزامنة';
       btn.dataset.state = 'synced';
     }
   } else if (pinnedSession && pinnedSession.stationId) {
@@ -3598,7 +4959,7 @@ function renderHeaderButton() {
     btn.textContent = 'اختر محطة';
     btn.dataset.state = 'idle';
   } else {
-    btn.textContent = 'مزامنة الأجهزة';
+    btn.textContent = 'تسجيل الدخول';
     btn.dataset.state = 'idle';
   }
 }
@@ -3634,6 +4995,8 @@ function renderSyncUI() {
   const pendingWrap = $('csPendingDetectedWrap');
 
   if (signInBtn) signInBtn.disabled = isSigningIn;
+  const lgGoogleBtn = $('lgGoogleSignInBtn');
+  if (lgGoogleBtn) lgGoogleBtn.disabled = isSigningIn;
 
   if (stateEl) {
     const online = typeof navigator === 'undefined' || navigator.onLine !== false;
@@ -3738,7 +5101,15 @@ function renderSyncUI() {
     if (stationNameEl) stationNameEl.textContent = shownStationName;
     if (stationIdEl) stationIdEl.textContent = shownStationId;
     if (userEmailEl) userEmailEl.textContent = formatUserIdentity(shownEmail, shownDisplayName);
-    if (userRoleEl) userRoleEl.textContent = roleLabelAr(shownRole);
+    const colModeNow = isCollector();
+    if (userRoleEl) {
+      userRoleEl.textContent = colModeNow ? '' : roleLabelAr(shownRole);
+      userRoleEl.style.display = colModeNow ? 'none' : '';
+    }
+    const roleSepEl = $('csUserRoleSep');
+    if (roleSepEl) roleSepEl.style.display = colModeNow ? 'none' : '';
+    const roleMetaLbl = $('csUserRoleMetaLbl');
+    if (roleMetaLbl) roleMetaLbl.textContent = colModeNow ? 'حالة المزامنة' : 'الصلاحية';
     const fixedLinkIn = $('csFixedStationLinkInput');
     if (fixedLinkIn) fixedLinkIn.value = getFixedStationLink(shownStationId);
     if (lastSyncEl) {
@@ -3771,6 +5142,56 @@ function renderSyncUI() {
 
     if (leaveBtn) {
       leaveBtn.style.display = myRole && myRole !== 'owner' && !isCollector() ? '' : 'none';
+    }
+
+    const ownerPassBox = $('csOwnerPassBox');
+    if (ownerPassBox) {
+      const showOwnerPass = Boolean(currentUser && activeStationId && isBootstrappedAdmin(currentUser));
+      ownerPassBox.style.display = showOwnerPass ? 'block' : 'none';
+      if (showOwnerPass) {
+        const hasPass =
+          Array.isArray(currentUser.providerData) &&
+          currentUser.providerData.some((p) => p?.providerId === 'password');
+        const stLbl = $('csOwnerPassStatus');
+        if (stLbl) {
+          stLbl.textContent = hasPass ? 'مفعّلة ✓' : 'غير معيّنة';
+          stLbl.style.color = hasPass ? '#0f7653' : '#b45309';
+        }
+      }
+    }
+
+    const appUpdBox = $('csAppUpdateBox');
+    if (appUpdBox) {
+      const isOwnerNow = Boolean(
+        currentUser && activeStationId && (isBootstrappedAdmin(currentUser) || myRole === 'owner')
+      );
+      appUpdBox.style.display = isOwnerNow ? 'block' : 'none';
+      if (isOwnerNow && activeStationDoc) {
+        const pubBuild = Number(activeStationDoc.appLatestBuild) || 0;
+        const pubVer = String(activeStationDoc.appLatestVersion || '').trim();
+        const badgeEl = $('csAppUpdateStatus');
+        if (badgeEl) {
+          badgeEl.textContent =
+            pubBuild > 0 && pubVer
+              ? `منشور: v${pubVer} (${pubBuild})${activeStationDoc.appUpdateMandatory ? ' · إلزامي' : ''}`
+              : `الحالي: v${window.ALMUNIR_APP_VERSION || '2.10.0'}`;
+          badgeEl.style.color = pubBuild > 0 && pubVer ? '#0f7653' : '#486174';
+        }
+        const hydrateKey = `${activeStationId}:${pubBuild}:${pubVer}:${activeStationDoc.appUpdatePublishedAt || ''}`;
+        if (appUpdBox.dataset.hydratedSid !== hydrateKey) {
+          const activeEl = document.activeElement;
+          const editingInside = activeEl && appUpdBox.contains(activeEl);
+          if (!editingInside) {
+            const curBuild = Number(window.ALMUNIR_APP_BUILD) || 30;
+            if ($('csUpdVer')) $('csUpdVer').value = pubVer || window.ALMUNIR_APP_VERSION || '2.10.0';
+            if ($('csUpdBuild')) $('csUpdBuild').value = String(pubBuild > 0 ? pubBuild : curBuild + 1);
+            if ($('csUpdUrl')) $('csUpdUrl').value = String(activeStationDoc.appUpdateUrl || '');
+            if ($('csUpdNotes')) $('csUpdNotes').value = String(activeStationDoc.appUpdateNotes || '');
+            if ($('csUpdMandatory')) $('csUpdMandatory').checked = Boolean(activeStationDoc.appUpdateMandatory);
+            appUpdBox.dataset.hydratedSid = hydrateKey;
+          }
+        }
+      }
     }
 
     if (teamBox) {
@@ -3810,78 +5231,111 @@ function renderSyncUI() {
     }
 
     if (membersEl && !isCollector()) {
+      const cntBadge = $('csMembersCountBadge');
+      if (cntBadge) cntBadge.textContent = `${membersList.length} مستخدم`;
       if (!membersList.length) {
-        membersEl.innerHTML = '<p class="muted">جارٍ تحميل قائمة الحسابات…</p>';
+        membersEl.innerHTML = '<p class="muted">جارٍ تحميل مستخدمي التطبيق…</p>';
       } else {
         const allowManage = canManageStation();
         const allowRoleChange = canChangeRoles();
-        membersEl.innerHTML = membersList
-          .map((m) => {
-            const isMe = m.uid === currentUser?.uid;
-            const isOwner = m.role === 'owner';
-            const isStaff = isStaffEmail(m.email);
-            const mGrp = normalizeGroupCode(m.assignedGroup);
-            const mCodeRaw = normalizeCollectorCode(m.collectorCode);
-            const mCode =
-              typeof window !== 'undefined' && typeof window.deriveCollectorInitials === 'function'
-                ? window.deriveCollectorInitials(m.displayName || m.email, mCodeRaw, '')
-                : mCodeRaw;
-            const labelForConfirm = isStaff ? (m.displayName || 'حساب موظف') : m.email;
-            const canEditAssign = allowManage && (!isOwner || isMe || isBootstrappedAdmin());
-            const controls = [];
-            if (canEditAssign) {
-              controls.push(
-                `<input type="text" maxlength="2" value="${escHtml(mCode)}" placeholder="AH" data-cs-code-input="${escHtml(m.uid)}" aria-label="رمز المحصّل (حرفان إنجليزي)" title="حرفان إنجليزي بداية رقم سند التحصيل" oninput="this.value=this.value.replace(/[^a-zA-Z]/g,'').toUpperCase().slice(0,2)" style="width:58px;padding:4px 6px;font-size:11.5px;font-weight:700;direction:ltr;text-align:center;text-transform:uppercase">`
-              );
-              if (m.role === 'collector') {
+        const lastActByUid = new Map();
+        for (const ev of (activityList || [])) {
+          const uid = String(ev.actorUid || '');
+          if (!uid || lastActByUid.has(uid)) continue;
+          const rawTs = ev.createdAt?.toDate ? ev.createdAt.toDate() : (ev.occurredAt ? new Date(ev.occurredAt) : null);
+          if (rawTs && !Number.isNaN(rawTs.getTime())) {
+            lastActByUid.set(uid, rawTs.toLocaleString('ar', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }));
+          }
+        }
+        const fmtTs = (v) => {
+          try {
+            const d = v?.toDate ? v.toDate() : (v ? new Date(v) : null);
+            return d && !Number.isNaN(d.getTime()) ? d.toLocaleDateString('ar') : '';
+          } catch {
+            return '';
+          }
+        };
+        const filterQ = String($('csMembersSearch')?.value || '').trim().toLowerCase();
+        const visibleMembers = filterQ
+          ? membersList.filter((m) =>
+              `${m.displayName || ''} ${m.email || ''} ${m.collectorCode || ''} ${roleLabelAr(m.role)}`.toLowerCase().includes(filterQ)
+            )
+          : membersList;
+        if (!visibleMembers.length) {
+          membersEl.innerHTML = '<p class="muted" style="margin:6px 0">لا يوجد مستخدم مطابق للبحث.</p>';
+        } else {
+          membersEl.innerHTML = visibleMembers
+            .map((m) => {
+              const isMe = m.uid === currentUser?.uid;
+              const isOwner = m.role === 'owner';
+              const isStaff = isStaffEmail(m.email);
+              const mGrp = normalizeGroupCode(m.assignedGroup);
+              const mCodeRaw = normalizeCollectorCode(m.collectorCode);
+              const mCode =
+                typeof window !== 'undefined' && typeof window.deriveCollectorInitials === 'function'
+                  ? window.deriveCollectorInitials(m.displayName || m.email, mCodeRaw, '')
+                  : mCodeRaw;
+              const labelForConfirm = isStaff ? (m.displayName || 'حساب موظف') : m.email;
+              const canEditAssign = allowManage && (!isOwner || isMe || isBootstrappedAdmin());
+              const controls = [];
+              if (canEditAssign) {
                 controls.push(
-                  `<select class="small" style="width:auto;min-width:104px;padding:4px 6px;font-size:11.5px" data-cs-group-select="${escHtml(m.uid)}" aria-label="المجموعة المخصصة">
-                    <option value="" ${!mGrp ? 'selected' : ''}>كل المجموعات</option>
-                    <option value="1" ${mGrp === '1' ? 'selected' : ''}>مجموعة 1</option>
-                    <option value="2" ${mGrp === '2' ? 'selected' : ''}>مجموعة 2</option>
-                    <option value="3" ${mGrp === '3' ? 'selected' : ''}>مجموعة 3</option>
-                    <option value="4" ${mGrp === '4' ? 'selected' : ''}>مجموعة 4</option>
+                  `<input type="text" maxlength="2" value="${escHtml(mCode)}" placeholder="AH" data-cs-code-input="${escHtml(m.uid)}" aria-label="رمز المحصّل (حرفان إنجليزي)" title="حرفان إنجليزي بداية رقم سند التحصيل" oninput="this.value=this.value.replace(/[^a-zA-Z]/g,'').toUpperCase().slice(0,2)" style="width:54px;padding:4px 6px;font-size:11.5px;font-weight:700;direction:ltr;text-align:center;text-transform:uppercase">`
+                );
+                if (m.role === 'collector') {
+                  controls.push(
+                    `<select class="small" style="width:auto;min-width:96px;padding:4px 6px;font-size:11.5px" data-cs-group-select="${escHtml(m.uid)}" aria-label="المجموعة المخصصة">
+                      <option value="" ${!mGrp ? 'selected' : ''}>كل المجموعات</option>
+                      <option value="1" ${mGrp === '1' ? 'selected' : ''}>مجموعة 1</option>
+                      <option value="2" ${mGrp === '2' ? 'selected' : ''}>مجموعة 2</option>
+                      <option value="3" ${mGrp === '3' ? 'selected' : ''}>مجموعة 3</option>
+                      <option value="4" ${mGrp === '4' ? 'selected' : ''}>مجموعة 4</option>
+                    </select>`
+                  );
+                }
+                controls.push(
+                  `<button type="button" class="small secondary" data-cs-save-assign="${escHtml(m.uid)}" title="حفظ الرمز والمجموعة">حفظ</button>`
+                );
+              }
+              if (allowRoleChange && !isOwner && !isMe) {
+                controls.push(
+                  `<select class="small" style="width:auto;min-width:128px;padding:4px 6px;font-size:11.5px" data-cs-role-select="${escHtml(m.uid)}" aria-label="تغيير الصلاحية">
+                    <option value="collector" ${m.role === 'collector' ? 'selected' : ''}>متحصّل</option>
+                    <option value="editor" ${m.role === 'editor' ? 'selected' : ''}>محاسب / مشرف</option>
+                    <option value="admin" ${m.role === 'admin' ? 'selected' : ''}>مدير مشارك</option>
                   </select>`
                 );
               }
-              controls.push(
-                `<button type="button" class="small secondary" data-cs-save-assign="${escHtml(m.uid)}" title="حفظ الرمز والمجموعة">حفظ</button>`
-              );
-            }
-            if (allowRoleChange && !isOwner && !isMe) {
-              controls.push(
-                `<select class="small" style="width:auto;min-width:140px;padding:4px 6px;font-size:11.5px" data-cs-role-select="${escHtml(m.uid)}" aria-label="تغيير الصلاحية">
-                  <option value="collector" ${m.role === 'collector' ? 'selected' : ''}>متحصّل (محدود)</option>
-                  <option value="editor" ${m.role === 'editor' ? 'selected' : ''}>محاسب / مشرف</option>
-                  <option value="admin" ${m.role === 'admin' ? 'selected' : ''}>مدير مشارك</option>
-                </select>`
-              );
-            }
-            if (allowManage && !isOwner && !isMe) {
-              controls.push(
-                `<button type="button" class="small danger" data-cs-remove-uid="${escHtml(m.uid)}" data-cs-email="${escHtml(labelForConfirm)}">إزالة</button>`
-              );
-            }
-            const subIdentity = isStaff
-              ? `<span style="color:#0f7653;font-weight:600">دخول بكلمة سر</span>`
-              : `<span class="num">${escHtml(m.email)}</span>`;
-            const badges = [
-              mCode ? `<span class="code-chip num">${escHtml(mCode)}</span>` : '',
-              m.role === 'collector'
-                ? `<span class="grp-chip ${mGrp ? `g-${mGrp}` : ''}">${escHtml(groupLabelAr(mGrp))}</span>`
-                : '',
-            ]
-              .filter(Boolean)
-              .join(' ');
-            return `<div class="rowline" style="align-items:center;flex-wrap:wrap;gap:8px">
-              <div>
-                <b>${escHtml(m.displayName || m.email)}${isMe ? ' (أنت)' : ''}</b> ${badges}
-                <div class="muted">${subIdentity} · ${escHtml(roleLabelAr(m.role))}</div>
-              </div>
-              ${controls.length ? `<div class="actions" style="align-items:center;gap:5px">${controls.join('')}</div>` : ''}
-            </div>`;
-          })
-          .join('');
+              if (allowManage && !isOwner && !isMe) {
+                controls.push(
+                  `<button type="button" class="small danger" data-cs-remove-uid="${escHtml(m.uid)}" data-cs-email="${escHtml(labelForConfirm)}">إزالة</button>`
+                );
+              }
+              const subIdentity = isStaff
+                ? `<span style="color:#0f7653;font-weight:600">حساب بكلمة سر</span>`
+                : `<span class="num">${escHtml(m.email)}</span>`;
+              const lastAct = lastActByUid.get(String(m.uid));
+              const joined = fmtTs(m.createdAt);
+              const metaExtra = [
+                lastAct ? `آخر نشاط: ${lastAct}` : '',
+                joined ? `مضاف: ${joined}` : '',
+              ].filter(Boolean).join(' · ');
+              const badges = [
+                mCode ? `<span class="code-chip num">${escHtml(mCode)}</span>` : '',
+                m.role === 'collector'
+                  ? `<span class="grp-chip ${mGrp ? `g-${mGrp}` : ''}">${escHtml(groupLabelAr(mGrp))}</span>`
+                  : '',
+              ].filter(Boolean).join(' ');
+              return `<div class="rowline cs-member-row" style="align-items:center;flex-wrap:wrap;gap:8px;padding:8px 10px;border:1px solid #d7e2ec;border-radius:9px;margin-top:6px;background:#fff">
+                <div>
+                  <b>${escHtml(m.displayName || m.email)}${isMe ? ' (أنت)' : ''}</b> ${badges}
+                  <div class="muted" style="font-size:11px">${subIdentity} · ${escHtml(roleLabelAr(m.role))}${metaExtra ? ` · ${escHtml(metaExtra)}` : ''}</div>
+                </div>
+                ${controls.length ? `<div class="actions" style="align-items:center;gap:5px">${controls.join('')}</div>` : ''}
+              </div>`;
+            })
+            .join('');
+        }
       }
     }
   }
@@ -3974,13 +5428,52 @@ function bindEvents() {
     });
   }
 
-  ['csActTypeFilter', 'csActDateFilter', 'csActActorFilter'].forEach((id) => {
+  ['csActTypeFilter', 'csActActorFilter', 'csActGroupFilter', 'csActSort', 'csActGroupByDay', 'csActTimeFrom', 'csActTimeTo'].forEach((id) => {
     const el = $(id);
     if (el && !el.dataset.bound) {
       el.dataset.bound = '1';
-      el.addEventListener('change', renderActivityUI);
+      el.addEventListener('change', () => {
+        activityVisibleLimit = ACT_PAGE_STEP;
+        renderActivityUI();
+      });
     }
   });
+
+  ['csActFrom', 'csActTo'].forEach((id) => {
+    const el = $(id);
+    if (el && !el.dataset.bound) {
+      el.dataset.bound = '1';
+      el.addEventListener('change', onActivityCustomDate);
+      el.addEventListener('input', onActivityCustomDate);
+    }
+  });
+
+  const actMonthEl = $('csActMonth');
+  if (actMonthEl && !actMonthEl.dataset.bound) {
+    actMonthEl.dataset.bound = '1';
+    actMonthEl.addEventListener('change', () => onActivityMonthPick(actMonthEl.value));
+    actMonthEl.addEventListener('input', () => {
+      if (/^\d{4}-\d{2}$/.test(actMonthEl.value) || !actMonthEl.value) onActivityMonthPick(actMonthEl.value);
+    });
+  }
+
+  const actSearchEl = $('csActSearch');
+  if (actSearchEl && !actSearchEl.dataset.bound) {
+    actSearchEl.dataset.bound = '1';
+    const onActSearch = () => {
+      activityVisibleLimit = ACT_PAGE_STEP;
+      renderActivityUI();
+    };
+    actSearchEl.addEventListener('input', onActSearch);
+    actSearchEl.addEventListener('search', onActSearch);
+  }
+
+  const membersSearchEl = $('csMembersSearch');
+  if (membersSearchEl && !membersSearchEl.dataset.bound) {
+    membersSearchEl.dataset.bound = '1';
+    membersSearchEl.addEventListener('input', renderSyncUI);
+    membersSearchEl.addEventListener('search', renderSyncUI);
+  }
 }
 
 async function initCloudSync() {
@@ -4039,9 +5532,12 @@ async function initCloudSync() {
     loadedFirebaseConfig = firebaseConfig;
     firebaseApp = getApps().length ? getApp() : initializeApp(firebaseConfig);
     auth = getAuth(firebaseApp);
+    try { auth.languageCode = 'ar'; } catch {}
     await ensureAuthPersistence();
     db = createResilientFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
     googleProvider = new GoogleAuthProvider();
+    googleProvider.addScope('email');
+    googleProvider.addScope('profile');
 
     testConnection();
 
@@ -4086,13 +5582,20 @@ async function initCloudSync() {
     }
     const pendingSt = urlStation || readPendingStationParam() || PRIMARY_STATION_ID;
     if (urlStation && !auth.currentUser && !pinnedSession) {
-      setStatus(`جاهز للربط بالمحطة «${pendingSt}» — تسجيل الدخول اختياري ويمكنك إتمامه في أي وقت للمزامنة السحابية.`);
+      setLoginGateMessage(`سجّل الدخول بحسابك للاتصال بالمحطة «${pendingSt}».`, false, false);
     }
 
     try {
       await getRedirectResult(auth);
-    } catch {
-      // ignore
+    } catch (rErr) {
+      const rCode = rErr?.code || '';
+      if (rCode === 'auth/unauthorized-domain') {
+        reportGoogleAuthMsg('هذا النطاق غير مضاف في النطاقات المصرح بها لحساب Google في Firebase.', true, 'auth/unauthorized-domain');
+      } else if (rCode === 'auth/operation-not-allowed') {
+        reportGoogleAuthMsg('خيار الدخول بحساب Google غير مفعّل في لوحة تحكم Firebase.', true, 'auth/operation-not-allowed');
+      } else if (rCode && rCode !== 'auth/no-auth-event') {
+        reportGoogleAuthMsg(rErr?.message || 'تعذر إتمام تسجيل الدخول بحساب Google.', true);
+      }
     }
   } catch (err) {
     console.warn('Cloud sync init error:', err?.message || err);
@@ -4151,6 +5654,11 @@ if (typeof window !== 'undefined') {
   window.AlmunirCloudSync = {
     signIn,
     signInWithPassword,
+    sendOwnerPasswordReset,
+    setOwnerPassword,
+    publishAppUpdate,
+    clearAppUpdate,
+    checkAppUpdateNow,
     createStaffPasswordAccount,
     copyLastCreatedCreds,
     clearLastCreatedCreds: () => {
@@ -4158,6 +5666,7 @@ if (typeof window !== 'undefined') {
     },
     openLoginGate,
     dismissLoginGate,
+    isAccessGranted,
     openEmailProviderHelpModal,
     signInWithSavedAccount: () => signIn({ selectAccount: false }),
     signInSwitchAccount: () => signIn({ selectAccount: true }),
@@ -4183,7 +5692,24 @@ if (typeof window !== 'undefined') {
     getFixedStationLink,
     notifyLocalChange: schedulePush,
     openPanel,
+    onHeaderAction: () => {
+      const signedIn = Boolean(currentUser || (pinnedSession && pinnedSession.stationId));
+      if (!signedIn && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        openLoginGate();
+      } else {
+        openPanel('sync');
+      }
+    },
     openActivityLog: () => openPanel('activity'),
+    setActivityQuickRange,
+    shiftActivityPeriod,
+    onActivityMonthPick,
+    onActivityCustomDate,
+    resetActivityFilters,
+    showMoreActivityRows,
+    printActivityLog,
+    exportActivityCsv,
+    renderSyncUI,
     renderActivityUI,
     isConnected: () => Boolean(currentUser && activeStationId),
     hasPinnedSession: () => Boolean(pinnedSession && pinnedSession.stationId),

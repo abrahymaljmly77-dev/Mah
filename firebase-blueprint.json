@@ -119,6 +119,36 @@
         "delegateName": { "type": "string", "maxLength": 120 },
         "delegatePhone": { "type": "string", "maxLength": 60 },
         "note": { "type": "string", "maxLength": 400 },
+        "appLatestVersion": {
+          "type": "string",
+          "description": "Latest published application version label (e.g. 2.9.0)",
+          "maxLength": 32,
+          "pattern": "^[0-9a-zA-Z._\\-]*$"
+        },
+        "appLatestBuild": {
+          "type": "integer",
+          "description": "Monotonic integer build number published by station owner for remote app update checks"
+        },
+        "appUpdateUrl": {
+          "type": "string",
+          "description": "Validated HTTPS download link for updated APK or hosted app URL",
+          "maxLength": 500,
+          "pattern": "^($|https://[^\\s<>\"']+)$"
+        },
+        "appUpdateNotes": {
+          "type": "string",
+          "description": "Short Arabic/text release notes shown on other phones",
+          "maxLength": 400
+        },
+        "appUpdateMandatory": {
+          "type": "boolean",
+          "description": "If true, prompts non-owner phones with a blocking update screen until updated"
+        },
+        "appUpdatePublishedAt": {
+          "type": "string",
+          "description": "ISO timestamp string of when the owner published the update",
+          "maxLength": 40
+        },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "updatedBy": {

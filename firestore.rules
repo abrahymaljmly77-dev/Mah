@@ -94,7 +94,8 @@ service cloud.firestore {
     }
 
     function isStationFullMember(stationId) {
-      return isStationMember(stationId) && memberRole(stationId) in ['owner', 'admin', 'editor'];
+      return (isBootstrappedAdmin() && stationExists(stationId))
+        || (isStationMember(stationId) && memberRole(stationId) in ['owner', 'admin', 'editor']);
     }
 
     function isStationCollector(stationId) {
@@ -145,6 +146,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'stationId', 'name', 'ownerId', 'ownerEmail', 'rate', 'debtAlertThreshold',
           'phone', 'address', 'emergencyPhone', 'delegateName', 'delegatePhone', 'note',
+          'appLatestVersion', 'appLatestBuild', 'appUpdateUrl', 'appUpdateNotes',
+          'appUpdateMandatory', 'appUpdatePublishedAt',
           'createdAt', 'updatedAt', 'updatedBy'
         ])
         && isValidId(data.stationId)
@@ -160,6 +163,12 @@ service cloud.firestore {
         && isValidStr(data.delegateName, 120)
         && isValidStr(data.delegatePhone, 60)
         && isValidStr(data.note, 400)
+        && (!('appLatestVersion' in data) || (isValidStr(data.appLatestVersion, 32) && data.appLatestVersion.matches('^[0-9a-zA-Z._\\-]*$')))
+        && (!('appLatestBuild' in data) || (data.appLatestBuild is int && data.appLatestBuild >= 0 && data.appLatestBuild <= 1000000))
+        && (!('appUpdateUrl' in data) || (isValidStr(data.appUpdateUrl, 500) && (data.appUpdateUrl == '' || data.appUpdateUrl.matches('^https://[^\\s<>"\']+$'))))
+        && (!('appUpdateNotes' in data) || isValidStr(data.appUpdateNotes, 400))
+        && (!('appUpdateMandatory' in data) || data.appUpdateMandatory is bool)
+        && (!('appUpdatePublishedAt' in data) || isValidStr(data.appUpdatePublishedAt, 40))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && isValidId(data.updatedBy)
@@ -504,12 +513,22 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isStationAdmin(stationId) || isBootstrappedAdmin())
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'rate', 'debtAlertThreshold', 'phone', 'address',
-            'emergencyPhone', 'delegateName', 'delegatePhone', 'note',
-            'updatedAt', 'updatedBy'
-          ])
+          (
+            (isStationAdmin(stationId) || isBootstrappedAdmin())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'rate', 'debtAlertThreshold', 'phone', 'address',
+              'emergencyPhone', 'delegateName', 'delegatePhone', 'note',
+              'updatedAt', 'updatedBy'
+            ])
+          )
+          || (
+            (isStationOwner(stationId) || isBootstrappedAdmin())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'appLatestVersion', 'appLatestBuild', 'appUpdateUrl', 'appUpdateNotes',
+              'appUpdateMandatory', 'appUpdatePublishedAt',
+              'updatedAt', 'updatedBy'
+            ])
+          )
         );
 
       allow delete: if isValidId(stationId) && (isStationOwner(stationId) || isBootstrappedAdmin());
@@ -677,8 +696,8 @@ service cloud.firestore {
 
       // ── Synced Station Data Subcollections (Master Gate + Collector RBAC) ──
       match /customers/{customerId} {
-        allow get: if isValidId(stationId) && isValidId(customerId) && isStationMember(stationId);
-        allow list: if isValidId(stationId) && isStationMember(stationId) && resource.data.stationId == stationId;
+        allow get: if isValidId(stationId) && isValidId(customerId) && (isStationMember(stationId) || isStationFullMember(stationId));
+        allow list: if isValidId(stationId) && (isStationMember(stationId) || isStationFullMember(stationId)) && resource.data.stationId == stationId;
         allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(customerId)
@@ -715,14 +734,14 @@ service cloud.firestore {
       }
 
       match /bills/{billId} {
-        allow get: if isValidId(stationId) && isValidId(billId) && isStationMember(stationId);
-        allow list: if isValidId(stationId) && isStationMember(stationId) && resource.data.stationId == stationId;
+        allow get: if isValidId(stationId) && isValidId(billId) && (isStationMember(stationId) || isStationFullMember(stationId));
+        allow list: if isValidId(stationId) && (isStationMember(stationId) || isStationFullMember(stationId)) && resource.data.stationId == stationId;
         allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(billId)
           && isValidBill(incoming(), stationId, billId)
           && incoming().updatedAt == request.time
-          && isStationMember(stationId);
+          && (isStationMember(stationId) || isStationFullMember(stationId));
         allow update: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(billId)
@@ -754,7 +773,7 @@ service cloud.firestore {
           && isValidId(paymentId)
           && isValidPayment(incoming(), stationId, paymentId)
           && incoming().updatedAt == request.time
-          && isStationMember(stationId);
+          && (isStationMember(stationId) || isStationFullMember(stationId));
         allow update: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(paymentId)
@@ -847,9 +866,11 @@ service cloud.firestore {
         allow create: if isAuthenticUser()
           && isValidId(stationId)
           && isValidId(logId)
-          && isStationMember(stationId)
           && isValidActivityLog(incoming(), stationId, logId)
-          && incoming().actorRole == memberRole(stationId)
+          && (
+            (isStationMember(stationId) && incoming().actorRole == memberRole(stationId))
+            || (isBootstrappedAdmin() && stationExists(stationId) && incoming().actorRole == 'owner')
+          )
           && incoming().createdAt == request.time;
         allow update, delete: if false;
       }

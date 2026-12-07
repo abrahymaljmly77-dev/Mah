@@ -2,11 +2,12 @@
 (function (global) {
   'use strict';
 
-  let _subTab = 'summary'; // 'summary' | 'payments' | 'readings' | 'overdue'
-  let _quickRange = 'month'; // 'today' | 'month' | 'prev_month' | 'all' | 'custom'
+  let _subTab = 'summary'; // 'summary' | 'payments' | 'readings' | 'unread' | 'overdue'
+  let _quickRange = 'month'; // 'today' | 'yesterday' | 'week' | 'this_week' | 'last30' | 'month' | 'prev_month' | 'quarter' | 'year' | 'all' | 'month_pick' | 'custom'
   let _initialized = false;
   let _saveDiscountLock = false;
   let _stmtState = { customerId: '', from: '', to: '' };
+  const OR_STATE_KEY = 'almunir_or_period_v1';
 
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({
@@ -41,41 +42,214 @@
     return ['1', '2', '3', '4'].includes(s) ? s : '';
   };
 
+  const pad2 = (n) => String(n).padStart(2, '0');
+
+  const toAsciiDigits = (s) =>
+    String(s ?? '')
+      .replace(/[\u0660-\u0669]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+      .replace(/[\u06F0-\u06F9]/g, (c) => String(c.charCodeAt(0) - 0x06F0));
+
+  function normAr(s) {
+    return toAsciiDigits(s)
+      .toLowerCase()
+      .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+      .replace(/[أإآٱ]/g, 'ا')
+      .replace(/ة/g, 'ه')
+      .replace(/[ىئ]/g, 'ي')
+      .replace(/ؤ/g, 'و')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function matchSearch(haystack, query) {
+    if (!query) return true;
+    if (typeof global.matchesQuery === 'function') {
+      try {
+        return Boolean(global.matchesQuery(haystack, query));
+      } catch {
+        // fallback below
+      }
+    }
+    const h = normAr(haystack);
+    const parts = normAr(query).split(' ').filter(Boolean);
+    return parts.every((w) => h.includes(w));
+  }
+
+  function formatDateObj(d) {
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
+  function parseYmd(s) {
+    const m = String(s || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return null;
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  function addDays(ymd, delta) {
+    const d = parseYmd(ymd);
+    if (!d) return ymd;
+    d.setDate(d.getDate() + delta);
+    return formatDateObj(d);
+  }
+
+  function daysBetweenInclusive(from, to) {
+    const a = parseYmd(from);
+    const b = parseYmd(to);
+    if (!a || !b) return 0;
+    const msA = Date.UTC(a.getFullYear(), a.getMonth(), a.getDate());
+    const msB = Date.UTC(b.getFullYear(), b.getMonth(), b.getDate());
+    return Math.round(Math.abs(msB - msA) / 86400000) + 1;
+  }
+
+  function monthRangeOf(year, month1to12) {
+    const d = new Date(year, month1to12 - 1, 1);
+    const y = d.getFullYear();
+    const m = d.getMonth() + 1;
+    const last = new Date(y, m, 0).getDate();
+    return {
+      ym: `${y}-${pad2(m)}`,
+      from: `${y}-${pad2(m)}-01`,
+      to: `${y}-${pad2(m)}-${pad2(last)}`,
+    };
+  }
+
+  function isFullMonthRange(from, to) {
+    if (!from || !to) return false;
+    const a = parseYmd(from);
+    const b = parseYmd(to);
+    if (!a || !b) return false;
+    if (a.getFullYear() !== b.getFullYear() || a.getMonth() !== b.getMonth()) return false;
+    const last = new Date(a.getFullYear(), a.getMonth() + 1, 0).getDate();
+    return a.getDate() === 1 && b.getDate() === last;
+  }
+
+  function isFullYearRange(from, to) {
+    return /^\d{4}-01-01$/.test(from) && /^\d{4}-12-31$/.test(to) && from.slice(0, 4) === to.slice(0, 4);
+  }
+
+  function arabicDaysLabel(n) {
+    if (!n || n < 1) return '';
+    if (n === 1) return 'يوم واحد';
+    if (n === 2) return 'يومان';
+    if (n >= 3 && n <= 10) return `${n} أيام`;
+    return `${n} يوماً`;
+  }
+
+  function arabicWeekday(ymd) {
+    const d = parseYmd(ymd);
+    if (!d) return '';
+    const days = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+    return days[d.getDay()] || '';
+  }
+
+  function arabicMonthLabel(ym) {
+    const m = String(ym || '').match(/^(\d{4})-(\d{2})$/);
+    if (!m) return ym || '';
+    const months = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+    const idx = Number(m[2]) - 1;
+    return months[idx] ? `${months[idx]} ${m[1]}` : ym;
+  }
+
   function localDay(offsetDays = 0) {
     const d = new Date();
     if (offsetDays) d.setDate(d.getDate() + offsetDays);
-    const p = (n) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+    return formatDateObj(d);
+  }
+
+  function thisArabicWeekStart() {
+    // Arabic work-week starting Saturday (getDay() === 6)
+    const d = new Date();
+    const diff = (d.getDay() + 1) % 7; // Sat->0, Sun->1, ..., Fri->6
+    d.setDate(d.getDate() - diff);
+    return formatDateObj(d);
   }
 
   function prevMonthRange() {
     const d = new Date();
-    d.setDate(1);
-    d.setMonth(d.getMonth() - 1);
-    const y = d.getFullYear();
-    const m = d.getMonth() + 1;
-    const last = new Date(y, m, 0).getDate();
-    const p = (n) => String(n).padStart(2, '0');
-    return {
-      from: `${y}-${p(m)}-01`,
-      to: `${y}-${p(m)}-${p(last)}`,
-    };
+    return monthRangeOf(d.getFullYear(), d.getMonth());
+  }
+
+  function normDateStr(raw) {
+    const dt = toAsciiDigits(raw).trim();
+    if (!dt) return '';
+    const iso = dt.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+    if (iso) return `${iso[1]}-${pad2(iso[2])}-${pad2(iso[3])}`;
+    const slashYmd = dt.match(/^(\d{4})[\/.](\d{1,2})[\/.](\d{1,2})/);
+    if (slashYmd) return `${slashYmd[1]}-${pad2(slashYmd[2])}-${pad2(slashYmd[3])}`;
+    const dmy = dt.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})/);
+    if (dmy) return `${dmy[3]}-${pad2(dmy[2])}-${pad2(dmy[1])}`;
+    return dt;
   }
 
   function billDateOf(b) {
-    const dt = String(b?.date || '').trim();
-    if (/^\d{4}-\d{2}-\d{2}/.test(dt)) return dt.slice(0, 10);
-    const slashYmd = dt.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})/);
-    if (slashYmd) {
-      return `${slashYmd[1]}-${String(slashYmd[2]).padStart(2, '0')}-${String(slashYmd[3]).padStart(2, '0')}`;
-    }
-    const slashDmy = dt.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
-    if (slashDmy) {
-      return `${slashDmy[3]}-${String(slashDmy[2]).padStart(2, '0')}-${String(slashDmy[1]).padStart(2, '0')}`;
-    }
-    const cy = String(b?.cycle || '').trim();
+    const normalized = normDateStr(b?.date);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return normalized;
+    const cy = toAsciiDigits(b?.cycle).trim();
     if (/^\d{4}-\d{2}$/.test(cy)) return cy + '-01';
-    return dt;
+    return normalized;
+  }
+
+  function billCycleOf(b) {
+    const cy = toAsciiDigits(b?.cycle).trim();
+    if (/^\d{4}-\d{2}$/.test(cy)) return cy;
+    const dt = billDateOf(b);
+    return /^\d{4}-\d{2}/.test(dt) ? dt.slice(0, 7) : '';
+  }
+
+  function payDateOf(p) {
+    return normDateStr(p?.date);
+  }
+
+  const PRESET_TITLES = {
+    today: 'اليوم',
+    yesterday: 'أمس',
+    week: 'آخر 7 أيام',
+    this_week: 'هذا الأسبوع',
+    last30: 'آخر 30 يوماً',
+    month: 'هذا الشهر',
+    prev_month: 'الشهر الماضي',
+    quarter: 'آخر 3 أشهر',
+    year: 'هذه السنة',
+    all: 'جميع الفترات',
+  };
+
+  function savePeriodState() {
+    try {
+      const f = document.getElementById('orFrom')?.value || '';
+      const t = document.getElementById('orTo')?.value || '';
+      const dm = document.getElementById('orDateMode')?.value || 'date';
+      sessionStorage.setItem(OR_STATE_KEY, JSON.stringify({ mode: _quickRange, from: f, to: t, dateMode: dm }));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function readPeriodState() {
+    try {
+      const raw = sessionStorage.getItem(OR_STATE_KEY);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      return obj && typeof obj === 'object' ? obj : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function syncQuickBarUI(from, to) {
+    document.querySelectorAll('#orQuickBar button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.orq === _quickRange);
+    });
+    const mEl = document.getElementById('orMonth');
+    if (mEl) {
+      if (isFullMonthRange(from, to)) {
+        mEl.value = from.slice(0, 7);
+      } else if (_quickRange === 'month' && from && /^\d{4}-\d{2}-01$/.test(from)) {
+        mEl.value = from.slice(0, 7);
+      } else {
+        mEl.value = '';
+      }
+    }
   }
 
   function initialsOf(name, code) {
@@ -125,43 +299,166 @@
   function ensureDefaults() {
     if (_initialized) return;
     _initialized = true;
-    const today = localDay();
     const fEl = document.getElementById('orFrom');
     const tEl = document.getElementById('orTo');
+    const dmEl = document.getElementById('orDateMode');
+    const saved = readPeriodState();
+    if (saved && typeof saved.mode === 'string') {
+      _quickRange = saved.mode || 'month';
+      if (dmEl && (saved.dateMode === 'date' || saved.dateMode === 'cycle')) {
+        dmEl.value = saved.dateMode;
+      }
+      if (saved.mode === 'all') {
+        if (fEl) fEl.value = '';
+        if (tEl) tEl.value = '';
+      } else if (saved.from || saved.to) {
+        if (fEl) fEl.value = saved.from || '';
+        if (tEl) tEl.value = saved.to || '';
+      } else {
+        const today = localDay();
+        if (fEl) fEl.value = today.slice(0, 7) + '-01';
+        if (tEl) tEl.value = today;
+      }
+      syncQuickBarUI(fEl?.value || '', tEl?.value || '');
+      return;
+    }
+    const today = localDay();
     if (fEl && !fEl.value) fEl.value = today.slice(0, 7) + '-01';
     if (tEl && !tEl.value) tEl.value = today;
+    syncQuickBarUI(fEl?.value || '', tEl?.value || '');
+  }
+
+  function computeQuickDates(mode) {
+    const today = localDay();
+    const now = new Date();
+    if (mode === 'today') return { from: today, to: today };
+    if (mode === 'yesterday') {
+      const y = localDay(-1);
+      return { from: y, to: y };
+    }
+    if (mode === 'week') return { from: localDay(-6), to: today };
+    if (mode === 'this_week') return { from: thisArabicWeekStart(), to: today };
+    if (mode === 'last30') return { from: localDay(-29), to: today };
+    if (mode === 'month') return { from: today.slice(0, 7) + '-01', to: today };
+    if (mode === 'prev_month') return prevMonthRange();
+    if (mode === 'quarter') {
+      const r = monthRangeOf(now.getFullYear(), now.getMonth() - 1);
+      return { from: r.from, to: today };
+    }
+    if (mode === 'year') return { from: `${now.getFullYear()}-01-01`, to: today };
+    if (mode === 'all') return { from: '', to: '' };
+    return { from: today.slice(0, 7) + '-01', to: today };
   }
 
   function setQuickRange(mode) {
-    _quickRange = mode;
+    _initialized = true;
+    _quickRange = mode || 'month';
     const fEl = document.getElementById('orFrom');
     const tEl = document.getElementById('orTo');
-    const today = localDay();
-    if (mode === 'today') {
-      if (fEl) fEl.value = today;
-      if (tEl) tEl.value = today;
-    } else if (mode === 'yesterday') {
-      const y = localDay(-1);
-      if (fEl) fEl.value = y;
-      if (tEl) tEl.value = y;
-    } else if (mode === 'week') {
-      if (fEl) fEl.value = localDay(-6);
-      if (tEl) tEl.value = today;
-    } else if (mode === 'month') {
-      if (fEl) fEl.value = today.slice(0, 7) + '-01';
-      if (tEl) tEl.value = today;
-    } else if (mode === 'prev_month') {
-      const pm = prevMonthRange();
-      if (fEl) fEl.value = pm.from;
-      if (tEl) tEl.value = pm.to;
-    } else if (mode === 'all') {
-      if (fEl) fEl.value = '';
-      if (tEl) tEl.value = '';
-    }
-    document.querySelectorAll('#orQuickBar button').forEach((b) => {
-      b.classList.toggle('active', b.dataset.orq === mode);
-    });
+    const rng = computeQuickDates(_quickRange);
+    if (fEl) fEl.value = rng.from;
+    if (tEl) tEl.value = rng.to;
+    syncQuickBarUI(rng.from, rng.to);
+    savePeriodState();
     render();
+  }
+
+  function onMonthPick(ym) {
+    _initialized = true;
+    const fEl = document.getElementById('orFrom');
+    const tEl = document.getElementById('orTo');
+    const clean = toAsciiDigits(ym).trim();
+    if (!/^\d{4}-\d{2}$/.test(clean)) {
+      setQuickRange('all');
+      return;
+    }
+    const [y, m] = clean.split('-').map(Number);
+    const r = monthRangeOf(y, m);
+    const curYm = localDay().slice(0, 7);
+    const pmYm = prevMonthRange().ym;
+    _quickRange = clean === curYm ? 'month' : (clean === pmYm ? 'prev_month' : 'month_pick');
+    if (fEl) fEl.value = r.from;
+    if (tEl) tEl.value = r.to;
+    syncQuickBarUI(r.from, r.to);
+    savePeriodState();
+    render();
+  }
+
+  function shiftPeriod(dir) {
+    _initialized = true;
+    const step = dir >= 0 ? 1 : -1;
+    const fEl = document.getElementById('orFrom');
+    const tEl = document.getElementById('orTo');
+    let from = fEl?.value || '';
+    let to = tEl?.value || '';
+    const today = localDay();
+
+    if (!from && !to) {
+      const now = new Date();
+      const r = monthRangeOf(now.getFullYear(), now.getMonth() + 1 + (step < 0 ? -1 : 0));
+      from = r.from;
+      to = r.to;
+      _quickRange = step < 0 ? 'prev_month' : 'month';
+    } else if (from && !to) {
+      from = addDays(from, step * 30);
+      _quickRange = 'custom';
+    } else if (!from && to) {
+      to = addDays(to, step * 30);
+      _quickRange = 'custom';
+    } else {
+      if (from > to) {
+        const tmp = from;
+        from = to;
+        to = tmp;
+      }
+      const a = parseYmd(from);
+      if (isFullYearRange(from, to) || _quickRange === 'year') {
+        const ny = a.getFullYear() + step;
+        from = `${ny}-01-01`;
+        to = `${ny}-12-31`;
+        _quickRange = ny === new Date().getFullYear() ? 'year' : 'custom';
+      } else if (
+        isFullMonthRange(from, to) ||
+        ((_quickRange === 'month' || _quickRange === 'prev_month' || _quickRange === 'month_pick') && a && a.getDate() === 1)
+      ) {
+        const r = monthRangeOf(a.getFullYear(), a.getMonth() + 1 + step);
+        from = r.from;
+        to = r.to;
+        const curYm = today.slice(0, 7);
+        const pmYm = prevMonthRange().ym;
+        _quickRange = r.ym === curYm ? 'month' : (r.ym === pmYm ? 'prev_month' : 'month_pick');
+      } else if (from === to) {
+        const nd = addDays(from, step);
+        from = nd;
+        to = nd;
+        _quickRange = nd === today ? 'today' : (nd === localDay(-1) ? 'yesterday' : 'custom');
+      } else {
+        const span = daysBetweenInclusive(from, to);
+        from = addDays(from, step * span);
+        to = addDays(to, step * span);
+        _quickRange = 'custom';
+      }
+    }
+
+    if (fEl) fEl.value = from;
+    if (tEl) tEl.value = to;
+    syncQuickBarUI(from, to);
+    savePeriodState();
+    render();
+  }
+
+  function resetFilters() {
+    const colSel = document.getElementById('orCollector');
+    const grpSel = document.getElementById('orGroup');
+    const pkSel = document.getElementById('orPayKind');
+    const dmSel = document.getElementById('orDateMode');
+    const qEl = document.getElementById('orSearch');
+    if (colSel) colSel.value = 'all';
+    if (grpSel) grpSel.value = 'all';
+    if (pkSel) pkSel.value = 'all';
+    if (dmSel) dmSel.value = 'date';
+    if (qEl) qEl.value = '';
+    setQuickRange('month');
   }
 
   function setSubTab(tab) {
@@ -194,21 +491,43 @@
     const customers = D.customers || [];
     const cMap = new Map(customers.map((c) => [String(c.id), c]));
 
-    let from = document.getElementById('orFrom')?.value || '';
-    let to = document.getElementById('orTo')?.value || '';
+    let from = normDateStr(document.getElementById('orFrom')?.value || '');
+    let to = normDateStr(document.getElementById('orTo')?.value || '');
+    let swapped = false;
     if (from && to && from > to) {
       const tmp = from;
       from = to;
       to = tmp;
+      swapped = true;
     }
     const cf = document.getElementById('orCollector')?.value || 'all';
     const gf = document.getElementById('orGroup')?.value || 'all';
+    const payKind = document.getElementById('orPayKind')?.value || 'all'; // 'all' | 'cash' | 'discount'
+    const dateMode = document.getElementById('orDateMode')?.value || 'date'; // 'date' | 'cycle'
+    const searchQ = (document.getElementById('orSearch')?.value || '').trim();
+
+    const fromYm = from ? from.slice(0, 7) : '';
+    const toYm = to ? to.slice(0, 7) : '';
 
     const inRange = (dt) => {
-      const s = String(dt || '');
+      if (!from && !to) return true;
+      const s = normDateStr(dt);
+      if (!s) return false;
       if (from && s < from) return false;
       if (to && s > to) return false;
       return true;
+    };
+
+    const billInPeriod = (b) => {
+      if (!from && !to) return true;
+      if (dateMode === 'cycle') {
+        const cy = billCycleOf(b);
+        if (!cy) return false;
+        if (fromYm && cy < fromYm) return false;
+        if (toYm && cy > toYm) return false;
+        return true;
+      }
+      return inRange(billDateOf(b));
     };
 
     const groupPass = (g) => {
@@ -259,12 +578,19 @@
       }
     }
 
-    // Payments & discounts in date range + group
+    // Payments & discounts in date range + group + kind + optional search
     const paymentsInPeriod = (D.payments || []).filter((p) => {
-      if (!inRange(p.date)) return false;
+      if (!inRange(payDateOf(p))) return false;
+      if (payKind === 'cash' && isDiscount(p)) return false;
+      if (payKind === 'discount' && !isDiscount(p)) return false;
       const c = cMap.get(String(p.customerId));
       const a = resolveActor(p._updatedBy, p.collectorName, p.collectorCode, p.collectorGroup, c, mMap);
-      return groupPass(a.group);
+      if (!groupPass(a.group)) return false;
+      if (searchQ) {
+        const hay = `${p.customerName || ''} ${c?.meterNo || ''} ${c?.phone || ''} ${c?.accountNo || ''} ${c?.address || ''} ${p.receipt || ''} ${p.note || ''} ${p.amount ?? ''} ${a.name} ${a.code}`;
+        if (!matchSearch(hay, searchQ)) return false;
+      }
+      return true;
     });
 
     const filteredAllPayments = cf === 'all'
@@ -277,12 +603,17 @@
     const filteredCashPayments = filteredAllPayments.filter((p) => !isDiscount(p));
     const filteredDiscounts = filteredAllPayments.filter((p) => isDiscount(p));
 
-    // Readings (bills) in date range + group
+    // Readings (bills) in date range (or billing cycle) + group + optional search
     const billsInPeriod = (D.bills || []).filter((b) => {
-      if (!inRange(billDateOf(b))) return false;
+      if (!billInPeriod(b)) return false;
       const c = cMap.get(String(b.customerId));
       const a = resolveActor(b._updatedBy, '', '', '', c, mMap);
-      return groupPass(a.group);
+      if (!groupPass(a.group)) return false;
+      if (searchQ) {
+        const hay = `${b.customerName || ''} ${b.meterNo || c?.meterNo || ''} ${c?.phone || ''} ${c?.accountNo || ''} ${c?.address || ''} ${b.cycle || ''} ${b.amount ?? ''} ${b.units ?? ''} ${a.name} ${a.code}`;
+        if (!matchSearch(hay, searchQ)) return false;
+      }
+      return true;
     });
 
     const filteredReadings = cf === 'all'
@@ -300,6 +631,10 @@
       const g = normGroup(s.group);
       if (effectiveGroupForCust === 'none' && g !== '') return false;
       if (['1', '2', '3', '4'].includes(effectiveGroupForCust) && g !== effectiveGroupForCust) return false;
+      if (searchQ) {
+        const hay = `${s.name || ''} ${s.meterNo || ''} ${s.phone || ''} ${s.accountNo || ''} ${s.legacyCode || ''} ${s.address || ''} ${s.balance ?? ''}`;
+        if (!matchSearch(hay, searchQ)) return false;
+      }
       return true;
     });
 
@@ -310,13 +645,13 @@
     for (const b of D.bills || []) {
       const cid = String(b.customerId);
       if (!scopedCustIds.has(cid)) continue;
-      if (!inRange(billDateOf(b))) continue;
+      if (!billInPeriod(b)) continue;
       periodNetByCustC.set(cid, (periodNetByCustC.get(cid) || 0) + cents(b.amount));
     }
     for (const p of D.payments || []) {
       const cid = String(p.customerId);
       if (!scopedCustIds.has(cid)) continue;
-      if (!inRange(p.date)) continue;
+      if (!inRange(payDateOf(p))) continue;
       periodNetByCustC.set(cid, (periodNetByCustC.get(cid) || 0) - cents(p.amount));
     }
 
@@ -386,10 +721,9 @@
     const activeCycle = (to || from || localDay()).slice(0, 7);
     const readCustIdsForProgress = new Set();
     for (const b of D.bills || []) {
-      const bdt = billDateOf(b);
       if (hasRange) {
-        if (inRange(bdt)) readCustIdsForProgress.add(String(b.customerId));
-      } else if (String(b.cycle || '') === activeCycle || bdt.startsWith(activeCycle)) {
+        if (billInPeriod(b)) readCustIdsForProgress.add(String(b.customerId));
+      } else if (billCycleOf(b) === activeCycle || billDateOf(b).startsWith(activeCycle)) {
         readCustIdsForProgress.add(String(b.customerId));
       }
     }
@@ -413,9 +747,21 @@
       (a, b) => b.payTotalC - a.payTotalC || b.readBilledC - a.readBilledC || a.name.localeCompare(b.name, 'ar')
     );
 
-    const periodLabel = hasRange
-      ? (from === to ? from : `من ${from || 'البداية'} إلى ${to || 'الآن'}`)
-      : 'جميع الفترات';
+    const spanDays = from && to ? daysBetweenInclusive(from, to) : 0;
+    let periodLabel = 'جميع الفترات';
+    if (hasRange) {
+      if (from && to && from === to) {
+        periodLabel = from;
+      } else if (from && to && isFullMonthRange(from, to)) {
+        periodLabel = `${arabicMonthLabel(from.slice(0, 7))} (${from} ← ${to})`;
+      } else if (from && to) {
+        periodLabel = `من ${from} إلى ${to}`;
+      } else if (from) {
+        periodLabel = `من ${from} حتى الآن`;
+      } else {
+        periodLabel = `حتى ${to}`;
+      }
+    }
 
     const totalPayC = sumCents(filteredCashPayments, (p) => p.amount);
     const totalDiscC = sumCents(filteredDiscounts, (p) => p.amount);
@@ -432,10 +778,15 @@
       actorCatalog,
       from,
       to,
+      swapped,
+      spanDays,
       hasRange,
       activeCycle,
       cf,
       gf,
+      payKind,
+      dateMode,
+      searchQ,
       periodLabel,
       selectedActor,
       filteredAllPayments,
@@ -464,6 +815,30 @@
     if (global.isCollectorMode?.()) return;
 
     const ds = buildDataset();
+
+    // Update active period indicator badge
+    const badgeEl = document.getElementById('orPeriodBadge');
+    if (badgeEl) {
+      const presetTitle = PRESET_TITLES[_quickRange] || (_quickRange === 'month_pick' && ds.from ? arabicMonthLabel(ds.from.slice(0, 7)) : 'فترة مخصصة');
+      let mainTxt = '';
+      if (!ds.hasRange) {
+        mainTxt = '<b>جميع الفترات</b> <span class="muted">· كل السجلات</span>';
+      } else if (ds.from && ds.to && ds.from === ds.to) {
+        const wd = arabicWeekday(ds.from);
+        mainTxt = `<b>${esc(presetTitle)}</b> · ${wd ? esc(wd) + ' ' : ''}<span class="num">${esc(ds.from)}</span> <span class="muted">(يوم واحد)</span>`;
+      } else if (ds.from && ds.to) {
+        mainTxt = `<b>${esc(presetTitle)}</b> · <span class="num">${esc(ds.from)}</span> ← <span class="num">${esc(ds.to)}</span> <span class="muted">(${esc(arabicDaysLabel(ds.spanDays))})</span>`;
+      } else {
+        mainTxt = `<b>${esc(ds.periodLabel)}</b>`;
+      }
+      const extras = [];
+      if (ds.dateMode === 'cycle') extras.push('القراءات حسب دورة الفاتورة');
+      if (ds.payKind === 'cash') extras.push('تحصيل نقدي فقط');
+      if (ds.payKind === 'discount') extras.push('خصومات فقط');
+      if (ds.searchQ) extras.push(`بحث: «${ds.searchQ}»`);
+      if (ds.swapped) extras.push('تم ترتيب التاريخين تلقائياً');
+      badgeEl.innerHTML = mainTxt + (extras.length ? ` <span class="muted" style="font-size:11px">· ${esc(extras.join(' · '))}</span>` : '');
+    }
 
     // Sync collector select options
     const colSel = document.getElementById('orCollector');
@@ -716,7 +1091,6 @@
             <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(s.id)})">كشف حساب</button>
             <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openDiscountModal(${jsStr(s.id)},false)">خصم</button>
             <button type="button" class="small good" onclick="openPayment(${jsStr(s.id)})">تحصيل</button>
-            <button type="button" class="small secondary" onclick="AlmunirTools.sendQuickWaReminderDirect(${jsStr(s.id)})">واتساب</button>
           </div>`,
         ];
       });
@@ -775,9 +1149,13 @@
         </div>
         <div class="actions" style="margin-top:8px;justify-content:space-between;flex-wrap:wrap">
           <div class="actions">
-            <button type="button" class="small secondary" onclick="AlmunirOwnerReports._applyStmtRange('all')">كل الحركات</button>
-            <button type="button" class="small secondary" onclick="AlmunirOwnerReports._applyStmtRange('report')">نفس فترة التقرير</button>
-            <button type="button" class="small secondary" onclick="AlmunirOwnerReports._openDiscountFromStmt()">+ إضافة خصم</button>
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports._applyStmtRange('all')">الكل</button>
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports._applyStmtRange('month')">هذا الشهر</button>
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports._applyStmtRange('prev_month')">الشهر الماضي</button>
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports._applyStmtRange('quarter')">3 أشهر</button>
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports._applyStmtRange('year')">السنة</button>
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports._applyStmtRange('report')">فترة التقرير</button>
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports._openDiscountFromStmt()">+ خصم</button>
             <button type="button" class="small secondary" onclick="AlmunirOwnerReports._openPayFromStmt()">+ تحصيل</button>
           </div>
           <div class="actions">
@@ -821,12 +1199,13 @@
   function _applyStmtRange(mode) {
     const fEl = document.getElementById('orStmtFrom');
     const tEl = document.getElementById('orStmtTo');
-    if (mode === 'all') {
-      if (fEl) fEl.value = '';
-      if (tEl) tEl.value = '';
-    } else if (mode === 'report') {
+    if (mode === 'report') {
       if (fEl) fEl.value = document.getElementById('orFrom')?.value || '';
       if (tEl) tEl.value = document.getElementById('orTo')?.value || '';
+    } else {
+      const rng = computeQuickDates(mode || 'all');
+      if (fEl) fEl.value = rng.from;
+      if (tEl) tEl.value = rng.to;
     }
     _renderStmtBody();
   }
@@ -1044,7 +1423,7 @@
       .join('');
 
     const html = `
-      <label for="orDiscSearch">بحث سريع عن مشترك</label>
+      <label for="orDiscSearch">بحث عن مشترك</label>
       <input id="orDiscSearch" type="search" placeholder="الاسم أو رقم العداد أو الهاتف…" oninput="AlmunirOwnerReports._filterDiscCustomers()" autocomplete="off" style="margin-bottom:6px">
       <label for="orDiscCust">المشترك *</label>
       <select id="orDiscCust" onchange="AlmunirOwnerReports._updateDiscPreview()">${optsHtml}</select>
@@ -1213,9 +1592,12 @@
     const html = global.AlmunirPDF.buildTableReportHTML({
       title: 'تقرير المتحصلين المختصر',
       subtitleLines: [
-        `الفترة: <b>${esc(ds.periodLabel)}</b>`,
+        `الفترة: <b>${esc(ds.periodLabel)}</b>${ds.spanDays ? ` (${esc(arabicDaysLabel(ds.spanDays))})` : ''}`,
+        ds.dateMode === 'cycle' ? 'أساس القراءات: <b>دورة الفاتورة</b>' : '',
         ds.gf !== 'all' ? `المجموعة: <b>${ds.gf === 'none' ? 'بدون مجموعة' : 'مجموعة ' + esc(ds.gf)}</b>` : '',
         ds.cf !== 'all' && ds.selectedActor ? `المتحصل: <b>${esc(ds.selectedActor.name)} (${esc(ds.selectedActor.code)})</b>` : '',
+        ds.payKind === 'cash' ? 'نوع السند: <b>تحصيل نقدي فقط</b>' : (ds.payKind === 'discount' ? 'نوع السند: <b>خصومات فقط</b>' : ''),
+        ds.searchQ ? `تصفية بحث: <b>${esc(ds.searchQ)}</b>` : '',
         ds.totalDiscC > 0 ? `الخصومات خلال الفترة: <b>${esc(moneyFmt(fromCents(ds.totalDiscC)))}</b> (${ds.filteredDiscounts.length})` : '',
       ].filter(Boolean),
       kpis,
@@ -1245,9 +1627,11 @@
     const html = global.AlmunirPDF.buildTableReportHTML({
       title: 'تقرير القراءات',
       subtitleLines: [
-        `الفترة: <b>${esc(ds.periodLabel)}</b>`,
+        `الفترة: <b>${esc(ds.periodLabel)}</b>${ds.spanDays ? ` (${esc(arabicDaysLabel(ds.spanDays))})` : ''}`,
+        ds.dateMode === 'cycle' ? 'أساس القراءات: <b>دورة الفاتورة</b>' : '',
         ds.cf !== 'all' && ds.selectedActor ? `المتحصل / المسجّل: <b>${esc(ds.selectedActor.name)} (${esc(ds.selectedActor.code)})</b>` : '',
         ds.gf !== 'all' ? `المجموعة: <b>${ds.gf === 'none' ? 'بدون مجموعة' : 'مجموعة ' + esc(ds.gf)}</b>` : '',
+        ds.searchQ ? `تصفية بحث: <b>${esc(ds.searchQ)}</b>` : '',
         `المتبقي دون قراءة: <b>${ds.unreadCustomers.length}</b> (${ds.readPctInScope}% إنجاز)`,
       ].filter(Boolean),
       kpis: [
@@ -1392,6 +1776,13 @@
   global.AlmunirOwnerReports = {
     render,
     setQuickRange,
+    shiftPeriod,
+    onMonthPick,
+    resetFilters,
+    onDateModeChange: () => {
+      savePeriodState();
+      render();
+    },
     setSubTab,
     selectCollector,
     openForCollector,
@@ -1403,8 +1794,21 @@
     printThermal,
     exportExcel,
     onCustomDate: () => {
-      _quickRange = 'custom';
-      document.querySelectorAll('#orQuickBar button').forEach((b) => b.classList.remove('active'));
+      _initialized = true;
+      const f = document.getElementById('orFrom')?.value || '';
+      const t = document.getElementById('orTo')?.value || '';
+      const today = localDay();
+      if (!f && !t) _quickRange = 'all';
+      else if (f === today && t === today) _quickRange = 'today';
+      else if (f === localDay(-1) && t === localDay(-1)) _quickRange = 'yesterday';
+      else if (isFullMonthRange(f, t)) {
+        const ym = f.slice(0, 7);
+        _quickRange = ym === today.slice(0, 7) ? 'month' : (ym === prevMonthRange().ym ? 'prev_month' : 'month_pick');
+      } else {
+        _quickRange = 'custom';
+      }
+      syncQuickBarUI(f, t);
+      savePeriodState();
       render();
     },
     _filterStmtCustomers,

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'almunir-pwa-v22';
+const CACHE_NAME = 'almunir-pwa-v30';
 const CORE_ASSETS = [
   '/',
   '/index.html',
@@ -54,8 +54,11 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
 
-  // Let direct file downloads pass straight through to the network
-  if (url.origin === self.location.origin && url.pathname.startsWith('/downloads/')) {
+  // Let direct file downloads and version.json pass straight through to the network
+  if (
+    url.origin === self.location.origin &&
+    (url.pathname.startsWith('/downloads/') || url.pathname === '/version.json')
+  ) {
     return;
   }
 
