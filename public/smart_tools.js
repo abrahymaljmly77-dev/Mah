@@ -355,8 +355,11 @@
         <div class="formgrid" style="grid-template-columns:1fr;gap:6px">
           <div>
             <label for="prPhoneInput" style="margin-top:4px">رقم هاتف المشترك (واتساب / SMS)</label>
-            <input id="prPhoneInput" type="tel" inputmode="tel" dir="ltr" style="text-align:left" value="${esc(initPhone)}" placeholder="مثال: 771234567 أو +967771234567">
-            ${!initPhone ? '<div class="muted" style="font-size:11.5px;margin-top:3px">لا يوجد رقم مسجل لهذا المشترك — يمكنك إدخال الرقم هنا للإرسال مباشرة.</div>' : ''}
+            <div style="display:flex;gap:6px;align-items:center">
+              <input id="prPhoneInput" type="tel" inputmode="tel" dir="ltr" style="flex:1;text-align:left" value="${esc(initPhone)}" placeholder="مثال: 771234567 أو +967771234567">
+              ${cust ? `<button type="button" id="prSavePhoneBtn" class="small secondary" style="white-space:nowrap">حفظ الرقم</button>` : ''}
+            </div>
+            ${!initPhone ? '<div class="muted" style="font-size:11.5px;margin-top:3px">لا يوجد رقم مسجل لهذا المشترك — أدخل الرقم واضغط «حفظ الرقم» أو أرسل مباشرة.</div>' : ''}
           </div>
           <div>
             <label for="prMsgText">نص الرسالة (قابل للتعديل قبل الإرسال)</label>
@@ -365,9 +368,10 @@
         </div>
         <div class="actions" style="margin-top:10px">
           <a id="prWaLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-like good">إرسال عبر واتساب</a>
+          <button type="button" id="prShareCardBtn" class="secondary">إرسال بطاقة السند (صورة)</button>
           <button type="button" id="prSmsBtn">إرسال رسالة SMS</button>
           <button type="button" class="secondary" id="prCopyBtn">نسخ الرسالة</button>
-          <button type="button" class="secondary" id="prShareBtn" style="display:none">مشاركة</button>
+          <button type="button" class="secondary" id="prShareBtn" style="display:none">مشاركة نص</button>
         </div>
       </div>
 
@@ -404,6 +408,17 @@
     syncLinks();
     phoneEl?.addEventListener('input', syncLinks);
     msgEl?.addEventListener('input', syncLinks);
+
+    const savePhoneBtn = document.getElementById('prSavePhoneBtn');
+    savePhoneBtn?.addEventListener('click', () => {
+      if (!cust || typeof global.saveCustomerPhoneValue !== 'function') return;
+      const ok = global.saveCustomerPhoneValue(cust.id, phoneEl?.value || '');
+      if (ok && savePhoneBtn) {
+        const prevTxt = savePhoneBtn.textContent;
+        savePhoneBtn.textContent = 'تم الحفظ ✓';
+        setTimeout(() => { savePhoneBtn.textContent = prevTxt; }, 1600);
+      }
+    });
 
     waLink?.addEventListener('click', (e) => {
       syncLinks();
@@ -454,6 +469,25 @@
       } catch {
         msgEl?.select();
         global.showToast?.('حدّد النص واضغط نسخ');
+      }
+    });
+
+    const shareCardBtn = document.getElementById('prShareCardBtn');
+    shareCardBtn?.addEventListener('click', async () => {
+      try {
+        const canvas = global.AlmunirPDF?.renderReceiptCardCanvas?.(p, D.settings || {});
+        if (canvas && global.AlmunirPDF?.shareOrDownloadCanvas) {
+          await global.AlmunirPDF.shareOrDownloadCanvas(
+            canvas,
+            `سند-${p.receipt || p.id || ''}.png`,
+            `سند قبض ${p.receipt || ''}`,
+            ''
+          );
+        } else {
+          global.reprint?.(p.id);
+        }
+      } catch {
+        global.reprint?.(p.id);
       }
     });
 
@@ -1030,14 +1064,15 @@
 
     return `
       <div class="sc-drw-head">
-        <span>سندات التحصيل <span class="num">(${pays.length})</span></span>
-        ${col ? '<span class="muted" style="font-size:11px">سندات اليوم فقط</span>' : (s.phone ? `<span class="muted num" style="font-size:11.5px">${esc(s.phone)}</span>` : '')}
+        <span>سندات التحصيل <span class="num">(${pays.length})</span>${col ? ' <span class="muted" style="font-size:10.5px">· اليوم</span>' : ''}</span>
+        <span class="muted num" style="font-size:11.5px">${s.phone ? esc(s.phone) : 'بدون هاتف'}</span>
       </div>
       <div class="sc-rc-list">${paysHtml}</div>
       ${billLine}
       <div class="sc-drw-actions">
         <button type="button" class="small good" onclick="openPayment(${jsStr(s.id)})">+ سند قبض</button>
         <button type="button" class="small" onclick="openMeter(${jsStr(s.id)})">إدخال قراءة</button>
+        <button type="button" class="small secondary" onclick="openEditCustomerPhone(${jsStr(s.id)})">${s.phone ? 'تعديل الهاتف' : '+ رقم هاتف'}</button>
         ${!col ? `<button type="button" class="small secondary" onclick="setStatement(${jsStr(s.id)})">كشف PDF</button>` : ''}
         ${!col && mode === 'customers' ? `${grpSelect}<button type="button" class="small secondary" onclick="openCustomer(${jsStr(s.id)})">تعديل</button><button type="button" class="small danger" onclick="removeCustomer(${jsStr(s.id)})">حذف</button>` : ''}
       </div>
@@ -1073,7 +1108,7 @@
 
     const callHtml = hasPhone
       ? `<a href="tel:${esc(cleanPhone)}" class="sc-call-btn" aria-label="اتصال بـ ${esc(s.name || 'المشترك')}" title="اتصال: ${esc(s.phone || '')}">${PHONE_SVG}</a>`
-      : `<button type="button" class="sc-call-btn is-empty" aria-label="لا يوجد رقم هاتف" title="لا يوجد رقم هاتف مسجل" onclick="showToast('لا يوجد رقم هاتف مسجل لهذا المشترك')">${PHONE_SVG}</button>`;
+      : `<button type="button" class="sc-call-btn is-empty" aria-label="إضافة رقم هاتف لـ ${esc(s.name || 'المشترك')}" title="إضافة رقم هاتف" onclick="openEditCustomerPhone(${jsStr(s.id)})">${PHONE_SVG}</button>`;
 
     const metaBadge = g ? `<span class="sc-grp-muted">مجموعة ${esc(g)}</span>` : '';
     const remClass = stats.remaining > 0 ? 'sc-rem-val' : (stats.remaining < 0 ? 'green' : '');
@@ -1226,6 +1261,7 @@
           <div class="btn-row-act sc-list-row-acts">
             <button type="button" class="small good" onclick="openPayment(${jsStr(s.id)})">تحصيل</button>
             <button type="button" class="small" onclick="openMeter(${jsStr(s.id)})">قراءة</button>
+            <button type="button" class="small secondary" onclick="openEditCustomerPhone(${jsStr(s.id)})">${s.phone ? 'تعديل الهاتف' : '+ هاتف'}</button>
             <button type="button" class="small secondary" aria-expanded="${isOpen ? 'true' : 'false'}" onclick="AlmunirTools.toggleCardReceipts(${jsStr(drawerId)},${jsStr(drawerKey)},${jsStr(s.id)},this,'search')">${esc(vouchersLabel)}</button>
             ${!idx.col ? `<button type="button" class="small secondary" onclick="setStatement(${jsStr(s.id)})">كشف</button>` : ''}
             ${callHtml}
@@ -1433,7 +1469,6 @@
     const activePage = document.querySelector('section.page.active');
     const pageId = activePage ? activePage.id : '';
     const map = {
-      cardSearch: 'cardSearchInput',
       customers: 'customerSearch',
       meter: 'meterSearch',
       cash: 'paymentSearch',
@@ -1449,8 +1484,9 @@
     const hasQuery = typeof initialQuery === 'string' && initialQuery.trim().length > 0;
     let target = !hasQuery ? findActiveSearchInput() : null;
     if (!target) {
-      global.show?.('cardSearch');
-      target = document.getElementById('cardSearchInput');
+      const col = typeof global.isCollectorMode === 'function' && global.isCollectorMode();
+      global.show?.(col ? 'meter' : 'customers');
+      target = document.getElementById(col ? 'meterSearch' : 'customerSearch');
     }
     if (target) {
       if (typeof initialQuery === 'string') {
@@ -1464,11 +1500,14 @@
 
   function openInCards(initialQuery) {
     closeSearch();
-    global.show?.('cardSearch');
-    const inp = document.getElementById('cardSearchInput');
+    const col = typeof global.isCollectorMode === 'function' && global.isCollectorMode();
+    global.show?.(col ? 'meter' : 'customers');
+    const inp = document.getElementById(col ? 'meterSearch' : 'customerSearch');
     if (inp) {
-      if (typeof initialQuery === 'string') inp.value = initialQuery;
-      renderCardSearchPage();
+      if (typeof initialQuery === 'string') {
+        inp.value = initialQuery;
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      }
       inp.focus();
     }
   }

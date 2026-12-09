@@ -1,4 +1,4 @@
-import { initializeApp, getApps, getApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
+import { initializeApp, getApps, getApp } from './vendor/firebase/firebase-app.js';
 import {
   getAuth,
   signInWithPopup,
@@ -7,7 +7,7 @@ import {
   GoogleAuthProvider,
   onAuthStateChanged,
   signOut,
-} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
+} from './vendor/firebase/firebase-auth.js';
 
 const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
@@ -262,7 +262,7 @@ async function listDriveBackups() {
 async function uploadBackupToDrive(type) {
   if (isBusy) return;
   if (!cachedAccessToken) {
-    setStatusMsg('يرجى تسجيل الدخول بحساب Google أولاً.', true);
+    setStatusMsg('يرجى تفعيل الربط أولاً.', true);
     return;
   }
   const bridge = window.almunirBackup;
@@ -335,7 +335,7 @@ async function uploadBackupToDrive(type) {
 async function promptRestoreFromDrive(fileId, fileName) {
   if (isBusy) return;
   if (!cachedAccessToken) {
-    setStatusMsg('يرجى تسجيل الدخول بحساب Google أولاً.', true);
+    setStatusMsg('يرجى تفعيل الربط أولاً.', true);
     return;
   }
 
@@ -416,7 +416,7 @@ async function promptRestoreFromDrive(fileId, fileName) {
 function promptDeleteFromDrive(fileId, fileName) {
   if (isBusy) return;
   if (!cachedAccessToken) {
-    setStatusMsg('يرجى تسجيل الدخول بحساب Google أولاً.', true);
+    setStatusMsg('يرجى تفعيل الربط أولاً.', true);
     return;
   }
 
@@ -469,7 +469,7 @@ async function handleGoogleRedirectSignIn() {
     return;
   }
   syncProviderHints();
-  setStatusMsg('جارٍ التحويل إلى صفحة تسجيل الدخول بحساب Google…');
+  setStatusMsg('جارٍ التحويل إلى صفحة الربط…');
   try {
     await signInWithRedirect(auth, provider);
   } catch (err) {
@@ -499,7 +499,7 @@ async function handleGoogleSignIn() {
   isSigningIn = true;
   clearAuthFallback();
   syncProviderHints();
-  setStatusMsg('جارٍ فتح نافذة تسجيل الدخول بحساب Google…');
+  setStatusMsg('جارٍ فتح نافذة الربط…');
 
   let safetyTimer = null;
   let focusTimer = null;
@@ -562,7 +562,7 @@ async function handleGoogleSignIn() {
     if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
       setStatusMsg('تم إغلاق نافذة تسجيل الدخول قبل إتمام الربط. يمكنك المحاولة مرة أخرى.');
       showAuthFallback(
-        'إذا أُغلقت نافذة Google تلقائياً بسبب إعدادات المتصفح أو المعاينة المدمجة، جرّب الخيار البديل:',
+        'إذا أُغلقت النافذة تلقائياً بسبب إعدادات المتصفح أو المعاينة المدمجة، جرّب الخيار البديل:',
         true
       );
     } else if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') {
@@ -575,8 +575,8 @@ async function handleGoogleSignIn() {
       setStatusMsg('هذا النطاق غير مصرح به لتسجيل الدخول.', true);
       showAuthFallback('افتح التطبيق عبر الرابط الرسمي المصرح به ثم أعد المحاولة.', false);
     } else {
-      console.warn('Google Sign-In failed:', code || err?.message || err);
-      setStatusMsg(err?.message || 'تعذر تسجيل الدخول عبر Google', true);
+      console.warn('Drive sign-in failed:', code || err?.message || err);
+      setStatusMsg(err?.message || 'تعذر إتمام الربط السحابي', true);
       showAuthFallback('حدث تعذر مؤقت أثناء تسجيل الدخول عبر النافذة المنبثقة.', true);
     }
     renderDriveUI();
@@ -656,7 +656,7 @@ function bindStaticListeners() {
 async function initGoogleDriveBackup() {
   bindStaticListeners();
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    setStatusMsg('وضع عدم الاتصال: التطبيق يعمل بالكامل محلياً، وستتاح مزامنة Google Drive عند توفر الإنترنت.');
+    setStatusMsg('', false);
     renderDriveUI();
     return;
   }
@@ -669,17 +669,27 @@ async function initGoogleDriveBackup() {
     ) {
       firebaseConfig = window.__ALMUNIR_FIREBASE_CONFIG__;
     } else {
-      const res = await fetch('/api/firebase-config');
-      if (res.status === 503) {
-        const offlineData = await res.json().catch(() => ({}));
-        if (offlineData?.offline) {
-          setStatusMsg('وضع عدم الاتصال: التطبيق يعمل بالكامل محلياً، وستتاح مزامنة Google Drive عند توفر الإنترنت.');
+      try {
+        const cachedRaw = localStorage.getItem('almunir_cached_firebase_config_v1');
+        if (cachedRaw) {
+          const parsed = JSON.parse(cachedRaw);
+          if (parsed?.apiKey && parsed?.projectId) firebaseConfig = parsed;
+        }
+      } catch {}
+      if (!firebaseConfig) {
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const tmr = ctrl ? setTimeout(() => ctrl.abort(), 2500) : null;
+        const res = await fetch('/api/firebase-config', ctrl ? { signal: ctrl.signal } : undefined).finally(() => {
+          if (tmr) clearTimeout(tmr);
+        });
+        if (res.status === 503) {
+          setStatusMsg('', false);
           renderDriveUI();
           return;
         }
+        if (!res.ok) throw new Error('offline');
+        firebaseConfig = await res.json();
       }
-      if (!res.ok) throw new Error('تعذر تحميل إعدادات الاتصال');
-      firebaseConfig = await res.json();
     }
 
     const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
@@ -722,12 +732,8 @@ async function initGoogleDriveBackup() {
 
     renderDriveUI();
   } catch (err) {
-    console.warn('Failed to initialize Google Drive integration:', err?.message || err);
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      setStatusMsg('وضع عدم الاتصال: التطبيق يعمل محلياً دون إنترنت.');
-    } else {
-      setStatusMsg('تعذر تهيئة ربط Google Drive حالياً. اضغط زر تسجيل الدخول لإعادة المحاولة.', true);
-    }
+    setStatusMsg('', false);
+    renderDriveUI();
   }
 }
 

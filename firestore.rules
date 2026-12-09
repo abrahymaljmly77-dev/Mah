@@ -721,12 +721,12 @@ service cloud.firestore {
               ])
             )
             ||
-            // Collectors can ONLY update meter readings and balance for their assigned group (or all if unassigned)
+            // Collectors can ONLY update meter readings, balance, and phone for their assigned group (or all if unassigned)
             (
               isStationCollector(stationId)
               && (memberAssignedGroup(stationId) == '' || existing().get('group', '') == memberAssignedGroup(stationId))
               && incoming().diff(existing()).affectedKeys().hasOnly([
-                'previousRead', 'currentRead', 'meter', 'balance', 'updatedAt', 'updatedBy'
+                'previousRead', 'currentRead', 'meter', 'balance', 'phone', 'updatedAt', 'updatedBy'
               ])
             )
           );

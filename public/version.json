@@ -1,6 +1,7 @@
 {
-  "version": "2.10.0",
-  "build": 30,
-  "releasedAt": "2026-12-07",
-  "notes": "تطوير مرونة الفترات والتصفية والبحث والتجميع اليومي في تقارير المتحصلين والسجل المباشر"
+  "version": "2.15.6",
+  "build": 42,
+  "releasedAt": "2026-12-09",
+  "updateUrl": "https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main",
+  "notes": "تحديث النظام والكاش تلقائياً مع العمل السلس بدون إنترنت"
 }

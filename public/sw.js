@@ -1,4 +1,4 @@
-const CACHE_NAME = 'almunir-pwa-v30';
+const CACHE_NAME = 'almunir-pwa-v42';
 const CORE_ASSETS = [
   '/',
   '/index.html',
@@ -14,6 +14,9 @@ const CORE_ASSETS = [
   '/import_accounts.js',
   '/cloud_sync.js',
   '/drive_backup.js',
+  '/vendor/firebase/firebase-app.js',
+  '/vendor/firebase/firebase-auth.js',
+  '/vendor/firebase/firebase-firestore.js',
   '/icon.svg',
   '/pwa-192x192.png',
   '/pwa-512x512.png',
@@ -22,17 +25,44 @@ const CORE_ASSETS = [
   '/assets/aistudio/______________________________________71027b7b.csv',
 ];
 
+function isOfflineNow() {
+  return typeof self.navigator !== 'undefined' && self.navigator.onLine === false;
+}
+
+function fetchWithTimeout(req, ms) {
+  if (isOfflineNow()) return Promise.reject(new Error('offline'));
+  if (typeof AbortController !== 'function') return fetch(req);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  return fetch(req, { signal: ctrl.signal }).finally(() => clearTimeout(timer));
+}
+
+function isCacheable(res, allowCors) {
+  if (!res || res.status !== 200) return false;
+  if (res.type === 'basic') return true;
+  return Boolean(allowCors && (res.type === 'cors' || res.type === 'default'));
+}
+
+async function putInCache(key, res) {
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    await cache.put(key, res);
+  } catch {}
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) =>
-        Promise.allSettled(
+      .then(async (cache) => {
+        await Promise.allSettled(
           CORE_ASSETS.map((url) =>
-            cache.add(new Request(url, { cache: 'reload' })).catch(() => cache.add(url))
+            fetchWithTimeout(new Request(url, { cache: 'reload' }), 8000)
+              .then((res) => (isCacheable(res, false) ? cache.put(url, res) : null))
+              .catch(() => cache.add(url).catch(() => {}))
           )
-        )
-      )
+        );
+      })
       .then(() => self.skipWaiting())
   );
 });
@@ -62,15 +92,15 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Never cache dynamic API routes; return structured offline JSON if disconnected
+  // Dynamic API routes: instant offline response when disconnected, short timeout otherwise
   if (url.origin === self.location.origin && url.pathname.startsWith('/api/')) {
     event.respondWith(
-      fetch(req).catch(
+      fetchWithTimeout(req, 2500).catch(
         () =>
           new Response(
             JSON.stringify({
               offline: true,
-              error: 'أنت تعمل الآن دون اتصال بالإنترنت',
+              error: 'الوضع المحلي',
             }),
             {
               status: 503,
@@ -82,41 +112,113 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin app shell & assets: Network-first with offline cache fallback
-  if (url.origin === self.location.origin) {
+  // Same-origin navigations: Instant Cache-First + silent background refresh when online
+  if (
+    url.origin === self.location.origin &&
+    (req.mode === 'navigate' || req.destination === 'document')
+  ) {
     event.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res && res.status === 200 && res.type === 'basic') {
-            const clone = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+      (async () => {
+        const cached =
+          (await caches.match(req, { ignoreSearch: true, ignoreVary: true })) ||
+          (await caches.match('/index.html', { ignoreVary: true })) ||
+          (await caches.match('/', { ignoreVary: true }));
+
+        if (cached) {
+          if (!isOfflineNow()) {
+            event.waitUntil(
+              fetchWithTimeout(new Request('/index.html', { cache: 'no-cache' }), 4500)
+                .then((res) => {
+                  if (isCacheable(res, false)) {
+                    putInCache('/index.html', res.clone());
+                    putInCache('/', res.clone());
+                  }
+                })
+                .catch(() => {})
+            );
+          }
+          return cached;
+        }
+
+        try {
+          const res = await fetchWithTimeout(req, 6000);
+          if (isCacheable(res, false)) {
+            putInCache('/index.html', res.clone());
+            putInCache('/', res.clone());
           }
           return res;
-        })
-        .catch(async () => {
-          const cached = await caches.match(req, { ignoreSearch: req.mode === 'navigate' });
-          if (cached) return cached;
-          if (req.mode === 'navigate') {
-            return (await caches.match('/index.html')) || (await caches.match('/'));
-          }
-          throw new Error('Offline and not cached');
-        })
+        } catch {
+          return new Response(
+            '<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>المنير</title><body style="font-family:sans-serif;text-align:center;padding:40px;background:#0f2c44;color:#fff"><h2>المنير</h2><p>افتح التطبيق مرة واحدة مع توفر الإنترنت لحفظه على الجهاز والعمل به دائماً بدون نت.</p><button onclick="location.reload()" style="padding:10px 20px;border-radius:8px;border:0;background:#0f7653;color:#fff;font-weight:700">إعادة المحاولة</button></body></html>',
+            { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+          );
+        }
+      })()
     );
     return;
   }
 
-  // Cache Firebase SDK static module files from gstatic so module load survives offline
-  if (url.origin === 'https://www.gstatic.com' && url.pathname.startsWith('/firebasejs/')) {
+  // Same-origin static assets (including vendored Firebase SDK): Instant Cache-First
+  if (url.origin === self.location.origin) {
     event.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res && res.status === 200) {
-            const clone = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+      (async () => {
+        const cached =
+          (await caches.match(req, { ignoreVary: true })) ||
+          (await caches.match(req, { ignoreSearch: true, ignoreVary: true })) ||
+          (await caches.match(url.pathname, { ignoreVary: true }));
+
+        if (cached) {
+          if (!isOfflineNow()) {
+            event.waitUntil(
+              fetchWithTimeout(req, 4500)
+                .then((res) => {
+                  if (isCacheable(res, false)) {
+                    putInCache(url.pathname, res.clone());
+                  }
+                })
+                .catch(() => {})
+            );
+          }
+          return cached;
+        }
+
+        try {
+          const res = await fetchWithTimeout(req, 5000);
+          if (isCacheable(res, false)) {
+            putInCache(url.pathname, res.clone());
           }
           return res;
-        })
-        .catch(() => caches.match(req))
+        } catch {
+          return new Response('', { status: 504 });
+        }
+      })()
+    );
+    return;
+  }
+
+  // Google Fonts: Cache-First with immediate silent fallback when offline
+  if (url.origin === 'https://fonts.googleapis.com' || url.origin === 'https://fonts.gstatic.com') {
+    event.respondWith(
+      (async () => {
+        const cached = await caches.match(req, { ignoreVary: true });
+        if (cached) return cached;
+        if (isOfflineNow()) {
+          return url.origin === 'https://fonts.googleapis.com'
+            ? new Response('', { status: 200, headers: { 'Content-Type': 'text/css' } })
+            : new Response('', { status: 204 });
+        }
+        try {
+          const res = await fetchWithTimeout(req, 1800);
+          if (isCacheable(res, true)) {
+            putInCache(req, res.clone());
+          }
+          return res;
+        } catch {
+          return url.origin === 'https://fonts.googleapis.com'
+            ? new Response('', { status: 200, headers: { 'Content-Type': 'text/css' } })
+            : new Response('', { status: 204 });
+        }
+      })()
     );
   }
 });

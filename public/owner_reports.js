@@ -2,11 +2,16 @@
 (function (global) {
   'use strict';
 
-  let _subTab = 'summary'; // 'summary' | 'payments' | 'readings' | 'unread' | 'overdue'
+  let _subTab = 'summary'; // 'summary' | 'readings_summary' | 'payments' | 'readings' | 'unread' | 'overdue'
   let _quickRange = 'month'; // 'today' | 'yesterday' | 'week' | 'this_week' | 'last30' | 'month' | 'prev_month' | 'quarter' | 'year' | 'all' | 'month_pick' | 'custom'
   let _initialized = false;
   let _saveDiscountLock = false;
   let _stmtState = { customerId: '', from: '', to: '' };
+  let _sortCol = 'total'; // 'total' | 'count' | 'name'
+  let _sortDir = 'desc'; // 'desc' | 'asc'
+  let _showZero = false;
+  let _drillCollector = ''; // '' or actor key when tapped inside summary / readings_summary
+  let _menuBound = false;
   const OR_STATE_KEY = 'almunir_or_period_v1';
 
   const esc = (s) =>
@@ -453,33 +458,139 @@
     const pkSel = document.getElementById('orPayKind');
     const dmSel = document.getElementById('orDateMode');
     const qEl = document.getElementById('orSearch');
+    const zEl = document.getElementById('orShowZero');
     if (colSel) colSel.value = 'all';
     if (grpSel) grpSel.value = 'all';
     if (pkSel) pkSel.value = 'all';
     if (dmSel) dmSel.value = 'date';
     if (qEl) qEl.value = '';
+    if (zEl) zEl.checked = false;
+    _showZero = false;
+    _drillCollector = '';
+    _sortCol = 'total';
+    _sortDir = 'desc';
+    closeReportMenu();
     setQuickRange('month');
   }
 
   function setSubTab(tab) {
     _subTab = tab || 'summary';
-    document.querySelectorAll('#orSubTabs button').forEach((b) => {
-      b.classList.toggle('active', b.dataset.ortab === _subTab);
+    if (_subTab === 'summary' || _subTab === 'readings_summary') {
+      _drillCollector = '';
+    }
+    closeReportMenu();
+    document.querySelectorAll('#orSubTabs button, #cashMergedTabs button[data-ortab]').forEach((b) => {
+      const t = b.dataset.ortab;
+      const isMatch =
+        t === _subTab ||
+        (t === 'summary' && _subTab === 'payments') ||
+        (t === 'readings_summary' && _subTab === 'readings');
+      b.classList.toggle('active', isMatch);
     });
     render();
+  }
+
+  function toggleSort(col) {
+    if (_sortCol === col) {
+      _sortDir = _sortDir === 'desc' ? 'asc' : 'desc';
+    } else {
+      _sortCol = col;
+      _sortDir = col === 'name' ? 'asc' : 'desc';
+    }
+    render();
+  }
+
+  function toggleShowZero(val) {
+    _showZero = typeof val === 'boolean' ? val : !_showZero;
+    const el = document.getElementById('orShowZero');
+    if (el) el.checked = _showZero;
+    render();
+  }
+
+  function drillIntoCollector(key) {
+    _drillCollector = key || '';
+    const sel = document.getElementById('orCollector');
+    if (sel) sel.value = _drillCollector || 'all';
+    closeReportMenu();
+    render();
+  }
+
+  function handleBackBtn() {
+    closeReportMenu();
+    if (_drillCollector) {
+      _drillCollector = '';
+      const sel = document.getElementById('orCollector');
+      if (sel) sel.value = 'all';
+      render();
+      return;
+    }
+    if (_subTab === 'payments') {
+      setSubTab('summary');
+      return;
+    }
+    if (_subTab === 'readings') {
+      setSubTab('readings_summary');
+      return;
+    }
+    if (typeof global.setCashMergedTab === 'function') {
+      global.setCashMergedTab('vouchers');
+      return;
+    }
+    if (typeof global.show === 'function') {
+      global.show('cash');
+    }
+  }
+
+  function toggleAdvFilters(force) {
+    const panel = document.getElementById('orAdvPanel');
+    const btn = document.getElementById('orAdvToggleBtn');
+    if (!panel) return;
+    const open = typeof force === 'boolean' ? force : panel.style.display === 'none' || !panel.style.display;
+    panel.style.display = open ? 'flex' : 'none';
+    if (btn) btn.classList.toggle('is-open', open);
+    closeReportMenu();
+  }
+
+  function closeReportMenu() {
+    const menu = document.getElementById('orReportMenu');
+    if (menu) menu.classList.remove('open');
+  }
+
+  function toggleReportMenu(ev) {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    const menu = document.getElementById('orReportMenu');
+    if (!menu) return;
+    menu.classList.toggle('open');
+  }
+
+  function bindMenuDismiss() {
+    if (_menuBound || typeof document === 'undefined' || !document.addEventListener) return;
+    _menuBound = true;
+    document.addEventListener('click', (e) => {
+      const wrap = document.getElementById('orReportWrap');
+      if (wrap && !wrap.contains(e.target)) closeReportMenu();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeReportMenu();
+    });
   }
 
   function selectCollector(key) {
     const sel = document.getElementById('orCollector');
     if (sel) sel.value = key || 'all';
+    _drillCollector = key && key !== 'all' ? key : '';
     render();
   }
 
   function openForCollector(key) {
     ensureDefaults();
-    global.show?.('ownerReports');
+    global.show?.('cash');
+    if (typeof global.setCashMergedTab === 'function') {
+      global.setCashMergedTab('summary');
+    }
     const sel = document.getElementById('orCollector');
     if (sel) sel.value = key || 'all';
+    _drillCollector = key && key !== 'all' ? key : '';
     render();
   }
 
@@ -809,14 +920,130 @@
     };
   }
 
+  function setFooterBar(rightHtml, leftHtml) {
+    const footEl = document.getElementById('orFooterBar');
+    if (!footEl) return;
+    footEl.innerHTML = `<div class="or-foot-lbl">${rightHtml}</div><div class="or-foot-val num">${leftHtml}</div>`;
+  }
+
+  function sortIndicator(col) {
+    if (_sortCol !== col) return '';
+    return _sortDir === 'desc' ? ' <span class="or-sort-ico">▾</span>' : ' <span class="or-sort-ico">▴</span>';
+  }
+
+  function renderPaymentsDetail(ds, bodyEl, showBackHeader) {
+    const backBar = showBackHeader
+      ? `<div class="or-drill-bar">
+          <button type="button" class="small secondary" onclick="AlmunirOwnerReports.handleBackBtn()">‹ رجوع للمحصلين</button>
+          <span class="or-drill-title">${ds.cf !== 'all' && ds.selectedActor ? esc(ds.selectedActor.name) : 'جميع السندات'} <span class="muted num">(${ds.filteredAllPayments.length})</span></span>
+          <span class="actions" style="gap:5px">
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.printThermal()">حراري</button>
+          </span>
+        </div>`
+      : '';
+    const isDiscOnly = ds.payKind === 'discount';
+    const footSumC = isDiscOnly ? ds.totalDiscC : ds.totalPayC;
+    const footCount = isDiscOnly ? ds.filteredDiscounts.length : ds.filteredCashPayments.length;
+    const qTag = ds.searchQ ? ` <span class="or-foot-sub">· بحث «${esc(ds.searchQ)}»</span>` : '';
+    const footTitle = ds.cf !== 'all' && ds.selectedActor
+      ? `إجمالي ${esc(ds.selectedActor.name)}`
+      : (isDiscOnly ? 'إجمالي الخصومات' : 'إجمالي التحصيل');
+    setFooterBar(
+      `${footTitle} <span class="or-foot-sub num">(${footCount} سند${!isDiscOnly && ds.totalDiscC > 0 ? ` · خصم ${esc(numFmt(fromCents(ds.totalDiscC)))}` : ''})</span>${qTag}`,
+      `${esc(numFmt(fromCents(footSumC)))} <span class="or-foot-cur">ريال</span>`
+    );
+
+    if (!ds.filteredAllPayments.length) {
+      bodyEl.innerHTML = `${backBar}<div class="empty" style="margin:18px 12px">لا توجد سندات تحصيل أو خصومات في الفترة المحددة.</div>`;
+      return;
+    }
+    const rows = ds.filteredAllPayments.map((p) => {
+      const c = ds.cMap.get(String(p.customerId));
+      const a = resolveActor(p._updatedBy, p.collectorName, p.collectorCode, p.collectorGroup, c, ds.mMap);
+      const disc = isDiscount(p);
+      return [
+        `<span class="num" style="font-weight:700">${esc(p.receipt || '—')}</span>`,
+        `<span class="num">${esc(payDateOf(p) || p.date || '—')}</span>`,
+        `<b>${esc(p.customerName || '—')}</b>${a.group ? ` <span class="muted">· م${esc(a.group)}</span>` : ''}`,
+        `${esc(a.name)}`,
+        disc
+          ? `<span class="or-disc-lbl">خصم</span>${p.note ? `<div class="muted or-sub">${esc(p.note)}</div>` : ''}`
+          : 'نقداً',
+        `<b class="${disc ? 'or-disc-lbl' : 'green'} num">${esc(numFmt(p.amount))}</b>`,
+        p.balanceAfter !== undefined
+          ? `<span class="num ${Number(p.balanceAfter) > 0 ? 'red' : 'green'}">${esc(numFmt(p.balanceAfter))}</span>`
+          : '—',
+        `<div class="btn-row-act">
+          <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(p.customerId)})">كشف</button>
+          ${disc ? '' : `<button type="button" class="small good" onclick="AlmunirTools.openPostReceiptModal(${jsStr(p.id)},false)">رسالة</button>`}
+          <button type="button" class="small secondary" onclick="reprint(${jsStr(p.id)})">PDF</button>
+          <button type="button" class="small danger" onclick="deletePayment(${jsStr(p.id)})">حذف</button>
+        </div>`,
+      ];
+    });
+    bodyEl.innerHTML = `${backBar}${tableHtml(
+      ['السند', 'التاريخ', 'المشترك', 'المحصل', 'النوع', 'المبلغ', 'المتبقي', 'إجراءات'],
+      rows
+    )}`;
+  }
+
+  function renderReadingsDetail(ds, bodyEl, showBackHeader) {
+    const backBar = showBackHeader
+      ? `<div class="or-drill-bar">
+          <button type="button" class="small secondary" onclick="AlmunirOwnerReports.handleBackBtn()">‹ رجوع للمحصلين</button>
+          <span class="or-drill-title">${ds.cf !== 'all' && ds.selectedActor ? esc(ds.selectedActor.name) : 'جميع القراءات'} <span class="muted num">(${ds.filteredReadings.length})</span></span>
+          <span class="actions" style="gap:5px">
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.printReadingsPDF()">طباعة PDF</button>
+          </span>
+        </div>`
+      : '';
+    const qTagR = ds.searchQ ? ` <span class="or-foot-sub">· بحث «${esc(ds.searchQ)}»</span>` : '';
+    const footTitle = ds.cf !== 'all' && ds.selectedActor
+      ? `قراءات ${esc(ds.selectedActor.name)}`
+      : 'إجمالي القراءات';
+    setFooterBar(
+      `${footTitle} <span class="or-foot-sub num">(${ds.filteredReadings.length} قراءة · ${esc(numFmt(ds.totalUnits))} kWh)</span>${qTagR}`,
+      `${esc(numFmt(fromCents(ds.totalBilledC)))} <span class="or-foot-cur">ريال</span>`
+    );
+
+    if (!ds.filteredReadings.length) {
+      bodyEl.innerHTML = `${backBar}<div class="empty" style="margin:18px 12px">لا توجد قراءات مسجلة في الفترة المحددة.</div>`;
+      return;
+    }
+    const rows = ds.filteredReadings.map((b) => {
+      const c = ds.cMap.get(String(b.customerId));
+      const a = resolveActor(b._updatedBy, '', '', '', c, ds.mMap);
+      return [
+        `<span class="num">${esc(billDateOf(b) || '—')}</span>`,
+        `<b>${esc(b.customerName || '—')}</b>${a.group ? ` <span class="muted">· م${esc(a.group)}</span>` : ''}`,
+        `<span class="num">${esc(b.meterNo || c?.meterNo || '—')}</span>`,
+        `<span class="num">${numFmt(b.previous)} ← ${numFmt(b.current)}</span>`,
+        `<b class="blue num">${numFmt(b.units)} kWh</b>`,
+        `<b class="navy num">${esc(numFmt(b.amount))}</b>`,
+        `${esc(a.name)}`,
+        `<div class="btn-row-act">
+          <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(b.customerId)})">كشف</button>
+          <button type="button" class="small secondary" onclick="printThermalInvoice(${jsStr(b.id)})">حراري</button>
+          <button type="button" class="small secondary" onclick="printInvoice(${jsStr(b.id)})">PDF</button>
+          <button type="button" class="small good" onclick="sendInvoiceWhatsApp(${jsStr(b.id)})">واتساب</button>
+        </div>`,
+      ];
+    });
+    bodyEl.innerHTML = `${backBar}${tableHtml(
+      ['التاريخ', 'المشترك', 'العداد', 'السابق ← الحالي', 'الاستهلاك', 'القيمة', 'المحصل', 'إجراءات'],
+      rows
+    )}`;
+  }
+
   function render() {
     const sec = document.getElementById('ownerReports');
     if (!sec) return;
     if (global.isCollectorMode?.()) return;
+    bindMenuDismiss();
 
     const ds = buildDataset();
 
-    // Update active period indicator badge
+    // Update active period indicator badge (shown inside advanced panel + tiny strip when non-default)
     const badgeEl = document.getElementById('orPeriodBadge');
     if (badgeEl) {
       const presetTitle = PRESET_TITLES[_quickRange] || (_quickRange === 'month_pick' && ds.from ? arabicMonthLabel(ds.from.slice(0, 7)) : 'فترة مخصصة');
@@ -835,9 +1062,17 @@
       if (ds.dateMode === 'cycle') extras.push('القراءات حسب دورة الفاتورة');
       if (ds.payKind === 'cash') extras.push('تحصيل نقدي فقط');
       if (ds.payKind === 'discount') extras.push('خصومات فقط');
+      if (ds.gf !== 'all') extras.push(ds.gf === 'none' ? 'غير مصنّف' : `مجموعة ${ds.gf}`);
       if (ds.searchQ) extras.push(`بحث: «${ds.searchQ}»`);
       if (ds.swapped) extras.push('تم ترتيب التاريخين تلقائياً');
       badgeEl.innerHTML = mainTxt + (extras.length ? ` <span class="muted" style="font-size:11px">· ${esc(extras.join(' · '))}</span>` : '');
+    }
+
+    // Highlight active-filter indicator dot on eye/filter button
+    const advBtn = document.getElementById('orAdvToggleBtn');
+    if (advBtn) {
+      const hasAdv = ds.gf !== 'all' || ds.payKind !== 'all' || ds.dateMode === 'cycle' || Boolean(ds.searchQ) || _showZero;
+      advBtn.classList.toggle('has-filter', hasAdv);
     }
 
     // Sync collector select options
@@ -858,191 +1093,236 @@
             return `<option value="${esc(o.key)}" ${o.key === prev ? 'selected' : ''}>${esc(lbl)}</option>`;
           })
           .join('');
-      if (prev !== 'all' && !ds.actorCatalog.has(prev)) colSel.value = 'all';
+      if (prev !== 'all' && !ds.actorCatalog.has(prev)) {
+        colSel.value = 'all';
+        _drillCollector = '';
+      }
     }
 
-    // 3 core KPI cards matching user brief verbatim
+    // Keep optional legacy #orKpis hidden/synced if present in tests
     const kpiEl = document.getElementById('orKpis');
     if (kpiEl) {
-      const periodDebtAmt = fromCents(ds.periodDebtC);
-      const periodDebtCls = ds.periodDebtC > 0 ? 'red' : 'green';
-      const periodDebtSign = ds.periodDebtC > 0 ? '+' : '';
-      kpiEl.innerHTML = `
-        <div class="kpi-card tone-green clickable" onclick="AlmunirOwnerReports.setSubTab('payments')">
-          <small>إجمالي التحصيل · <span class="num">${esc(ds.periodLabel)}</span></small>
-          <strong class="num">${esc(moneyFmt(fromCents(ds.totalPayC)))}</strong>
-          <div class="kpi-note">${ds.filteredCashPayments.length} سند نقدي${ds.totalDiscC > 0 ? ` · خصومات: <span class="num">${esc(moneyFmt(fromCents(ds.totalDiscC)))}</span> (${ds.filteredDiscounts.length})` : ''}</div>
-        </div>
-        <div class="kpi-card tone-blue clickable" onclick="AlmunirOwnerReports.setSubTab('readings')">
-          <small>إجمالي القراءات · <span class="num">${esc(ds.periodLabel)}</span></small>
-          <strong class="num">${esc(moneyFmt(fromCents(ds.totalBilledC)))}</strong>
-          <div class="kpi-note">${ds.filteredReadings.length} قراءة · <span class="num">${esc(numFmt(ds.totalUnits))}</span> kWh · متبقي <span class="num">${ds.unreadCustomers.length}</span> (${ds.readPctInScope}%)</div>
-          <div class="prog-bar" style="margin-top:4px"><div class="prog-fill" style="width:${ds.readPctInScope}%;background:#156589"></div></div>
-        </div>
-        <div class="kpi-card tone-red clickable" onclick="AlmunirOwnerReports.setSubTab('overdue')">
-          <small>المديونية (إجمالي قائم)</small>
-          <strong class="num">${esc(moneyFmt(fromCents(ds.totalOverdueC)))}</strong>
-          <div class="kpi-note">${ds.overdueCustomers.length} مديون${ds.hasRange ? ` · صافي الفترة: <b class="${periodDebtCls} num">${periodDebtSign}${esc(moneyFmt(periodDebtAmt))}</b>` : ''}</div>
-        </div>
-      `;
+      kpiEl.innerHTML = '';
+      kpiEl.style.display = 'none';
     }
 
-    // Update sub-tab counts (clean unboxed count)
+    // Update top mode tabs cleanly (no clutter)
     const countMap = {
-      summary: ds.summaryRows.length,
-      payments: ds.filteredAllPayments.length,
-      readings: ds.filteredReadings.length,
+      summary: ds.payKind === 'discount' ? ds.filteredDiscounts.length : ds.filteredCashPayments.length,
+      readings_summary: ds.filteredReadings.length,
       unread: ds.unreadCustomers.length,
       overdue: ds.overdueCustomers.length,
     };
-    document.querySelectorAll('#orSubTabs button').forEach((b) => {
+    const cashMergedActive = global._cashMergedTab || 'vouchers';
+    document.querySelectorAll('#orSubTabs button, #cashMergedTabs button[data-ortab]').forEach((b) => {
       const t = b.dataset.ortab;
       const base = b.dataset.label || b.textContent;
       if (!b.dataset.label) b.dataset.label = base;
-      b.innerHTML = `${esc(base)} <span class="num" style="opacity:.7">(${countMap[t] ?? 0})</span>`;
-      b.classList.toggle('active', t === _subTab);
-    });
-
-    // Quiet focus bar when a single collector is selected
-    const focusBar = document.getElementById('orFocusBar');
-    if (focusBar) {
-      if (ds.cf !== 'all' && ds.selectedActor) {
-        focusBar.style.display = 'flex';
-        focusBar.innerHTML = `
-          <span>المتحصل: <b>${esc(ds.selectedActor.name)}</b>${ds.selectedActor.code && ds.selectedActor.code !== '—' ? ` · <span class="num">${esc(ds.selectedActor.code)}</span>` : ''}${ds.selectedActor.assignedGroup ? ` · مجموعة ${esc(ds.selectedActor.assignedGroup)}` : ''}</span>
-          <button type="button" class="small secondary" onclick="AlmunirOwnerReports.selectCollector('all')">إظهار الكل</button>
-        `;
+      const isMatch =
+        t === _subTab ||
+        (t === 'summary' && _subTab === 'payments') ||
+        (t === 'readings_summary' && _subTab === 'readings');
+      b.innerHTML = `${esc(base)} <span class="num" style="opacity:.72;font-size:11px">(${countMap[t] ?? 0})</span>`;
+      if (b.closest('#cashMergedTabs')) {
+        b.classList.toggle('active', cashMergedActive !== 'vouchers' && isMatch);
       } else {
-        focusBar.style.display = 'none';
+        b.classList.toggle('active', isMatch);
       }
+    });
+    const qQuick = document.getElementById('orQuickSearch');
+    const qAdv = document.getElementById('orSearch');
+    if (qQuick && qAdv && qQuick.value !== qAdv.value && document.activeElement !== qQuick) {
+      qQuick.value = qAdv.value;
     }
+    const qClr = document.getElementById('orQuickSearchClear');
+    if (qClr) qClr.style.display = ds.searchQ ? 'inline-flex' : 'none';
+
+    // Update quiet back button title
+    const backBtn = document.getElementById('orBackBtn');
+    if (backBtn) {
+      const isDrilled = Boolean(_drillCollector || _subTab === 'payments' || _subTab === 'readings');
+      backBtn.title = isDrilled ? 'العودة لقائمة المحصلين' : 'رجوع';
+      backBtn.classList.toggle('is-drill', isDrilled);
+    }
+
+    const focusBar = document.getElementById('orFocusBar');
+    if (focusBar) focusBar.style.display = 'none';
 
     const bodyEl = document.getElementById('orBody');
     if (!bodyEl) return;
 
+    // 1. تقرير التحصيل (نفس تصميم الصورة: اسم المحصل | العدد | المجموع + شريط الإجمالي الكحلي)
     if (_subTab === 'summary') {
-      if (!ds.summaryRows.length) {
-        bodyEl.innerHTML = '<div class="empty">لا توجد عمليات للمتحصلين في الفترة المحددة.</div>';
+      if (_drillCollector && ds.cf === _drillCollector) {
+        renderPaymentsDetail(ds, bodyEl, true);
         return;
       }
-      const rows = ds.summaryRows.map((r) => {
-        const active = ds.cf === r.key;
-        const pDebtCls = r.periodDebtC > 0 ? 'red' : 'green';
-        return [
-          `<b>${esc(r.name)}</b>${r.code && r.code !== '—' ? ` <span class="muted num">· ${esc(r.code)}</span>` : ''}`,
-          r.assignedGroup ? `مجموعة ${esc(r.assignedGroup)}` : '<span class="muted">الكل</span>',
-          `<b class="green num">${esc(moneyFmt(fromCents(r.payTotalC)))}</b><div class="muted or-sub">${r.payCount} سند${r.discTotalC > 0 ? ` · خصم ${esc(numFmt(fromCents(r.discTotalC)))}` : ''}</div>`,
-          `<b class="blue num">${esc(moneyFmt(fromCents(r.readBilledC)))}</b><div class="muted or-sub">${r.readCount} قراءة · <span class="num">${esc(numFmt(r.readUnits))}</span> kWh · متبقي <span class="num">${r.groupUnreadCount}</span> (${r.readPct}%)</div>`,
-          `<b class="${r.groupDebtC > 0 ? 'red' : 'green'} num">${esc(moneyFmt(fromCents(r.groupDebtC)))}</b><div class="muted or-sub">${r.groupDebtCount} من ${r.groupCustCount}</div>`,
-          `<span class="${pDebtCls} num">${r.periodDebtC > 0 ? '+' : ''}${esc(moneyFmt(fromCents(r.periodDebtC)))}</span>`,
-          `<button type="button" class="small ${active ? 'good' : 'secondary'}" onclick="AlmunirOwnerReports.selectCollector(${jsStr(active ? 'all' : r.key)})">${active ? 'الكل' : 'تحديد'}</button>`,
-        ];
+      const isDiscOnly = ds.payKind === 'discount';
+      const baseRows = ds.cf !== 'all'
+        ? ds.summaryRows.filter((r) => r.key === ds.cf)
+        : ds.summaryRows;
+      const mapped = baseRows.map((r) => ({
+        row: r,
+        count: isDiscOnly ? r.discCount : r.payCount,
+        totalC: isDiscOnly ? r.discTotalC : r.payTotalC,
+        extraDiscC: !isDiscOnly ? r.discTotalC : 0,
+        extraDiscCount: !isDiscOnly ? r.discCount : 0,
+      }));
+      const zeroHidden = mapped.filter((x) => x.count === 0 && x.totalC === 0 && x.extraDiscCount === 0).length;
+      const shown = mapped.filter((x) => {
+        const hasOps = x.count > 0 || x.totalC > 0 || x.extraDiscCount > 0;
+        if (hasOps) return true;
+        if (!_showZero) return false;
+        if (!ds.searchQ) return true;
+        return matchSearch(`${x.row.name || ''} ${x.row.code || ''}`, ds.searchQ);
       });
 
-      const sumReadCount = ds.summaryRows.reduce((s, r) => s + r.readCount, 0);
-      const sumReadUnits = ds.summaryRows.reduce((s, r) => s + r.readUnits, 0);
-      const sumPayCount = ds.summaryRows.reduce((s, r) => s + r.payCount, 0);
-      const foot = ds.summaryRows.length > 1
-        ? [
-            '<b>الإجمالي</b>',
-            '—',
-            `<b class="green num">${esc(moneyFmt(fromCents(sumCents(ds.summaryRows, (r) => fromCents(r.payTotalC)))))}</b><div class="muted or-sub">${sumPayCount} سند</div>`,
-            `<b class="blue num">${esc(moneyFmt(fromCents(sumCents(ds.summaryRows, (r) => fromCents(r.readBilledC)))))}</b><div class="muted or-sub">${sumReadCount} قراءة · <span class="num">${esc(numFmt(sumReadUnits))}</span> kWh</div>`,
-            `<b class="red num">${esc(moneyFmt(fromCents(ds.totalOverdueC)))}</b>`,
-            `<b class="${ds.periodDebtC > 0 ? 'red' : 'green'} num">${ds.periodDebtC > 0 ? '+' : ''}${esc(moneyFmt(fromCents(ds.periodDebtC)))}</b>`,
-            '',
-          ]
-        : null;
+      shown.sort((a, b) => {
+        const mul = _sortDir === 'desc' ? -1 : 1;
+        if (_sortCol === 'name') return a.row.name.localeCompare(b.row.name, 'ar') * mul;
+        if (_sortCol === 'count') return ((a.count - b.count) || (a.totalC - b.totalC)) * mul;
+        return ((a.totalC - b.totalC) || (a.count - b.count)) * mul;
+      });
 
-      bodyEl.innerHTML = tableHtml(
-        ['المتحصل', 'المجموعة', 'إجمالي التحصيل', 'إجمالي القراءات', 'المديونية (إجمالي)', 'مديونية الفترة', 'عرض'],
-        rows,
-        foot
+      const grandCount = shown.reduce((s, x) => s + x.count, 0);
+      const grandTotalC = shown.reduce((s, x) => s + x.totalC, 0);
+      const grandDiscC = shown.reduce((s, x) => s + x.extraDiscC, 0);
+      const qTagS = ds.searchQ ? ` <span class="or-foot-sub">· بحث «${esc(ds.searchQ)}»</span>` : '';
+
+      setFooterBar(
+        `${isDiscOnly ? 'إجمالي الخصومات' : 'إجمالي التحصيل'} <span class="or-foot-sub num">(${numFmt(shown.length)} محصّل · ${numFmt(grandCount)} سند)</span>${grandDiscC > 0 ? ` <span class="or-foot-sub num">· خصم ${esc(numFmt(fromCents(grandDiscC)))}</span>` : ''}${qTagS}`,
+        `${esc(numFmt(fromCents(grandTotalC)))} <span class="or-foot-cur">ريال</span>`
       );
+
+      if (!shown.length) {
+        bodyEl.innerHTML = `<div class="empty" style="margin:26px 14px">
+          <p style="margin:0 0 10px">لا توجد عمليات ${isDiscOnly ? 'خصم' : 'تحصيل'} في هذه الفترة.</p>
+          <div class="actions" style="justify-content:center">
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.setQuickRange('all')">عرض كل الفترات</button>
+            ${zeroHidden ? `<button type="button" class="small secondary" onclick="AlmunirOwnerReports.toggleShowZero(true)">إظهار كل المحصلين (${zeroHidden})</button>` : ''}
+          </div>
+        </div>`;
+        return;
+      }
+
+      const rowsHtml = shown
+        .map((x) => {
+          const r = x.row;
+          return `<tr class="or-clean-row" onclick="AlmunirOwnerReports.drillIntoCollector(${jsStr(r.key)})">
+            <td class="or-col-name"><button type="button" class="or-name-link">${esc(r.name)}</button>${x.extraDiscC > 0 ? `<div class="or-row-micro">خصم: <span class="num">${esc(numFmt(fromCents(x.extraDiscC)))}</span> (${x.extraDiscCount})</div>` : ''}</td>
+            <td class="or-col-cnt num">${numFmt(x.count)}</td>
+            <td class="or-col-sum num">${esc(numFmt(fromCents(x.totalC)))}</td>
+          </tr>`;
+        })
+        .join('');
+
+      bodyEl.innerHTML = `<table class="or-clean-table" aria-label="تقرير المحصلين">
+        <thead>
+          <tr>
+            <th class="or-col-name" onclick="AlmunirOwnerReports.toggleSort('name')">اسم المحصل${sortIndicator('name')}</th>
+            <th class="or-col-cnt" onclick="AlmunirOwnerReports.toggleSort('count')">العدد${sortIndicator('count')}</th>
+            <th class="or-col-sum" onclick="AlmunirOwnerReports.toggleSort('total')">المجموع${sortIndicator('total')}</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>`;
+      return;
+    }
+
+    // 2. تقرير القراءات (نفس تصميم الصورة بالضبط: اسم المحصل | العدد | المجموع + شريط الإجمالي الكحلي)
+    if (_subTab === 'readings_summary') {
+      if (_drillCollector && ds.cf === _drillCollector) {
+        renderReadingsDetail(ds, bodyEl, true);
+        return;
+      }
+      const baseRows = ds.cf !== 'all'
+        ? ds.summaryRows.filter((r) => r.key === ds.cf)
+        : ds.summaryRows;
+      const mapped = baseRows.map((r) => ({
+        row: r,
+        count: r.readCount,
+        units: r.readUnits,
+        totalC: r.readBilledC,
+      }));
+      const zeroHidden = mapped.filter((x) => x.count === 0 && x.totalC === 0).length;
+      const shown = mapped.filter((x) => {
+        if (x.count > 0 || x.totalC > 0) return true;
+        if (!_showZero) return false;
+        if (!ds.searchQ) return true;
+        return matchSearch(`${x.row.name || ''} ${x.row.code || ''}`, ds.searchQ);
+      });
+
+      shown.sort((a, b) => {
+        const mul = _sortDir === 'desc' ? -1 : 1;
+        if (_sortCol === 'name') return a.row.name.localeCompare(b.row.name, 'ar') * mul;
+        if (_sortCol === 'count') return ((a.count - b.count) || (a.totalC - b.totalC)) * mul;
+        return ((a.totalC - b.totalC) || (a.count - b.count)) * mul;
+      });
+
+      const grandCount = shown.reduce((s, x) => s + x.count, 0);
+      const grandUnits = shown.reduce((s, x) => s + x.units, 0);
+      const grandTotalC = shown.reduce((s, x) => s + x.totalC, 0);
+      const qTagRd = ds.searchQ ? ` <span class="or-foot-sub">· بحث «${esc(ds.searchQ)}»</span>` : '';
+
+      setFooterBar(
+        `إجمالي القراءات <span class="or-foot-sub num">(${numFmt(shown.length)} محصّل · ${numFmt(grandCount)} قراءة · ${esc(numFmt(grandUnits))} kWh)</span>${qTagRd}`,
+        `${esc(numFmt(fromCents(grandTotalC)))} <span class="or-foot-cur">ريال</span>`
+      );
+
+      if (!shown.length) {
+        bodyEl.innerHTML = `<div class="empty" style="margin:26px 14px">
+          <p style="margin:0 0 10px">لا توجد قراءات مسجلة في هذه الفترة.</p>
+          <div class="actions" style="justify-content:center">
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.setQuickRange('all')">عرض كل الفترات</button>
+            ${zeroHidden ? `<button type="button" class="small secondary" onclick="AlmunirOwnerReports.toggleShowZero(true)">إظهار كل المحصلين (${zeroHidden})</button>` : ''}
+          </div>
+        </div>`;
+        return;
+      }
+
+      const rowsHtml = shown
+        .map((x) => {
+          const r = x.row;
+          return `<tr class="or-clean-row" onclick="AlmunirOwnerReports.drillIntoCollector(${jsStr(r.key)})">
+            <td class="or-col-name"><button type="button" class="or-name-link">${esc(r.name)}</button></td>
+            <td class="or-col-cnt num">${numFmt(x.count)}<div class="or-row-micro">${esc(numFmt(x.units))} kWh</div></td>
+            <td class="or-col-sum num">${esc(numFmt(fromCents(x.totalC)))}</td>
+          </tr>`;
+        })
+        .join('');
+
+      bodyEl.innerHTML = `<table class="or-clean-table" aria-label="تقرير القراءات حسب المحصل">
+        <thead>
+          <tr>
+            <th class="or-col-name" onclick="AlmunirOwnerReports.toggleSort('name')">اسم المحصل${sortIndicator('name')}</th>
+            <th class="or-col-cnt" onclick="AlmunirOwnerReports.toggleSort('count')">العدد${sortIndicator('count')}</th>
+            <th class="or-col-sum" onclick="AlmunirOwnerReports.toggleSort('total')">المجموع${sortIndicator('total')}</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>`;
       return;
     }
 
     if (_subTab === 'payments') {
-      if (!ds.filteredAllPayments.length) {
-        bodyEl.innerHTML = '<div class="empty">لا توجد سندات تحصيل أو خصومات في الفترة المحددة.</div>';
-        return;
-      }
-      const rows = ds.filteredAllPayments.map((p) => {
-        const c = ds.cMap.get(String(p.customerId));
-        const a = resolveActor(p._updatedBy, p.collectorName, p.collectorCode, p.collectorGroup, c, ds.mMap);
-        const disc = isDiscount(p);
-        return [
-          `<span class="num" style="font-weight:700">${esc(p.receipt || '—')}</span>`,
-          `<span class="num">${esc(p.date || '—')}</span>`,
-          `<b>${esc(p.customerName || '—')}</b>${a.group ? ` <span class="muted">· م${esc(a.group)}</span>` : ''}`,
-          `${esc(a.name)}${a.code && a.code !== '—' ? ` <span class="muted num">· ${esc(a.code)}</span>` : ''}`,
-          disc
-            ? `<span class="or-disc-lbl">خصم</span>${p.note ? `<div class="muted or-sub">${esc(p.note)}</div>` : ''}`
-            : 'نقداً',
-          `<b class="${disc ? 'or-disc-lbl' : 'green'} num">${esc(moneyFmt(p.amount))}</b>`,
-          p.balanceAfter !== undefined
-            ? `<span class="num ${Number(p.balanceAfter) > 0 ? 'red' : 'green'}">${esc(moneyFmt(p.balanceAfter))}</span>`
-            : '—',
-          `<div class="btn-row-act">
-            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(p.customerId)})">كشف حساب</button>
-            ${disc ? '' : `<button type="button" class="small good" onclick="AlmunirTools.openPostReceiptModal(${jsStr(p.id)},false)">رسالة</button>`}
-            <button type="button" class="small secondary" onclick="reprint(${jsStr(p.id)})">PDF</button>
-            <button type="button" class="small danger" onclick="deletePayment(${jsStr(p.id)})">حذف</button>
-          </div>`,
-        ];
-      });
-      bodyEl.innerHTML = tableHtml(
-        ['السند', 'التاريخ', 'المشترك', 'المتحصل', 'النوع', 'المبلغ', 'المتبقي', 'إجراءات'],
-        rows
-      );
+      renderPaymentsDetail(ds, bodyEl, true);
       return;
     }
 
     if (_subTab === 'readings') {
-      if (!ds.filteredReadings.length) {
-        bodyEl.innerHTML = '<div class="empty">لا توجد قراءات مسجلة في الفترة المحددة.</div>';
-        return;
-      }
-      const rows = ds.filteredReadings.map((b) => {
-        const c = ds.cMap.get(String(b.customerId));
-        const a = resolveActor(b._updatedBy, '', '', '', c, ds.mMap);
-        return [
-          `<span class="num">${esc(billDateOf(b) || '—')}</span>`,
-          `<b>${esc(b.customerName || '—')}</b>${a.group ? ` <span class="muted">· م${esc(a.group)}</span>` : ''}`,
-          `<span class="num">${esc(b.meterNo || c?.meterNo || '—')}</span>`,
-          `<span class="num">${numFmt(b.previous)} ← ${numFmt(b.current)}</span>`,
-          `<b class="blue num">${numFmt(b.units)} kWh</b>`,
-          `<b class="navy num">${esc(moneyFmt(b.amount))}</b>`,
-          `${esc(a.name)}${a.code && a.code !== '—' ? ` <span class="muted num">· ${esc(a.code)}</span>` : ''}`,
-          `<div class="btn-row-act">
-            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(b.customerId)})">كشف حساب</button>
-            <button type="button" class="small secondary" onclick="printThermalInvoice(${jsStr(b.id)})">حراري</button>
-            <button type="button" class="small secondary" onclick="printInvoice(${jsStr(b.id)})">PDF</button>
-            <button type="button" class="small good" onclick="sendInvoiceWhatsApp(${jsStr(b.id)})">واتساب</button>
-          </div>`,
-        ];
-      });
-      const rFoot = [
-        '<b>الإجمالي</b>',
-        `<span class="num">${ds.filteredReadings.length} قراءة</span>`,
-        '',
-        '',
-        `<b class="blue num">${esc(numFmt(ds.totalUnits))} kWh</b>`,
-        `<b class="navy num">${esc(moneyFmt(fromCents(ds.totalBilledC)))}</b>`,
-        '',
-        '',
-      ];
-      bodyEl.innerHTML = tableHtml(
-        ['التاريخ', 'المشترك', 'العداد', 'السابق ← الحالي', 'الاستهلاك', 'القيمة', 'المسجّل', 'إجراءات'],
-        rows,
-        rFoot
-      );
+      renderReadingsDetail(ds, bodyEl, true);
       return;
     }
 
     if (_subTab === 'unread') {
+      const unreadDebtC = ds.unreadCustomers.reduce((sum, s) => sum + Math.max(0, cents(s.balance)), 0);
+      const qTagU = ds.searchQ ? ` <span class="or-foot-sub">· بحث «${esc(ds.searchQ)}»</span>` : '';
+      setFooterBar(
+        `لم تُقرأ <span class="or-foot-sub num">(${numFmt(ds.unreadCustomers.length)} عداد · إنجاز ${ds.readPctInScope}% · قُرئت ${ds.readDoneInScope})</span>${qTagU}`,
+        `${esc(numFmt(fromCents(unreadDebtC)))} <span class="or-foot-cur">ريال مديونية</span>`
+      );
       if (!ds.unreadCustomers.length) {
-        bodyEl.innerHTML = `<div class="empty"><p class="green" style="font-weight:700">تمت قراءة جميع العدادات ضمن ${esc(ds.hasRange ? ds.periodLabel : 'دورة ' + ds.activeCycle)}.</p></div>`;
+        bodyEl.innerHTML = `<div class="empty" style="margin:24px 12px"><p class="green" style="font-weight:700;margin:0">تمت قراءة جميع العدادات ضمن ${esc(ds.hasRange ? ds.periodLabel : 'دورة ' + ds.activeCycle)}.</p></div>`;
         return;
       }
       const rows = ds.unreadCustomers.map((s) => {
@@ -1056,10 +1336,10 @@
           esc(s.address || '—'),
           `<span class="num">${esc(s.phone || '—')}</span>`,
           `<span class="num">${numFmt(curr)}</span>`,
-          `<span class="num ${bal > 0 ? 'red' : 'green'}">${esc(moneyFmt(bal))}</span>`,
+          `<span class="num ${bal > 0 ? 'red' : 'green'}">${esc(numFmt(bal))}</span>`,
           `<div class="btn-row-act">
-            <button type="button" class="small good" onclick="openMeter(${jsStr(s.id)})">إدخال قراءة</button>
-            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(s.id)})">كشف حساب</button>
+            <button type="button" class="small good" onclick="openMeter(${jsStr(s.id)})">قراءة</button>
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(s.id)})">كشف</button>
           </div>`,
         ];
       });
@@ -1071,8 +1351,14 @@
     }
 
     if (_subTab === 'overdue') {
+      const pDebtSign = ds.periodDebtC > 0 ? '+' : '';
+      const qTagO = ds.searchQ ? ` <span class="or-foot-sub">· بحث «${esc(ds.searchQ)}»</span>` : '';
+      setFooterBar(
+        `إجمالي المديونية <span class="or-foot-sub num">(${numFmt(ds.overdueCustomers.length)} مشترك${ds.hasRange ? ` · صافي الفترة: ${pDebtSign}${esc(numFmt(fromCents(ds.periodDebtC)))}` : ''})</span>${qTagO}`,
+        `${esc(numFmt(fromCents(ds.totalOverdueC)))} <span class="or-foot-cur">ريال</span>`
+      );
       if (!ds.overdueCustomers.length) {
-        bodyEl.innerHTML = '<div class="empty">لا توجد مديونيات مستحقة ضمن التصفية الحالية.</div>';
+        bodyEl.innerHTML = '<div class="empty" style="margin:24px 12px">لا توجد مديونيات مستحقة ضمن التصفية الحالية.</div>';
         return;
       }
       const rows = ds.overdueCustomers.map((s) => {
@@ -1083,12 +1369,12 @@
           g ? `م${esc(g)}` : '—',
           `<span class="num">${esc(s.meterNo || '—')}</span>`,
           `<span class="num">${esc(s.phone || '—')}</span>`,
-          `<b class="red num">${esc(moneyFmt(s.balance))}</b>`,
+          `<b class="red num">${esc(numFmt(s.balance))}</b>`,
           ds.hasRange
-            ? `<span class="num ${pNetC > 0 ? 'red' : (pNetC < 0 ? 'green' : 'muted')}">${pNetC > 0 ? '+' : ''}${esc(moneyFmt(fromCents(pNetC)))}</span>`
+            ? `<span class="num ${pNetC > 0 ? 'red' : (pNetC < 0 ? 'green' : 'muted')}">${pNetC > 0 ? '+' : ''}${esc(numFmt(fromCents(pNetC)))}</span>`
             : '<span class="muted">—</span>',
           `<div class="btn-row-act">
-            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(s.id)})">كشف حساب</button>
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(s.id)})">كشف</button>
             <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openDiscountModal(${jsStr(s.id)},false)">خصم</button>
             <button type="button" class="small good" onclick="openPayment(${jsStr(s.id)})">تحصيل</button>
           </div>`,
@@ -1569,7 +1855,92 @@
   }
 
   // ── الطباعة والتصدير المختصر ────────────────────────────────────
+  function printCollectionCompactPDF() {
+    closeReportMenu();
+    const ds = buildDataset();
+    const isDiscOnly = ds.payKind === 'discount';
+    const base = ds.cf !== 'all' ? ds.summaryRows.filter((r) => r.key === ds.cf) : ds.summaryRows;
+    const rows = base
+      .map((r) => ({
+        name: r.name,
+        count: isDiscOnly ? r.discCount : r.payCount,
+        totalC: isDiscOnly ? r.discTotalC : r.payTotalC,
+      }))
+      .filter((x) => _showZero || x.count > 0 || x.totalC > 0)
+      .sort((a, b) => b.totalC - a.totalC || b.count - a.count);
+
+    const grandCount = rows.reduce((s, x) => s + x.count, 0);
+    const grandTotalC = rows.reduce((s, x) => s + x.totalC, 0);
+
+    const html = global.AlmunirPDF.buildTableReportHTML({
+      title: isDiscOnly ? 'تقرير الخصومات حسب المحصل' : 'تقرير تحصيل المحصلين',
+      subtitleLines: [
+        `الفترة: <b>${esc(ds.periodLabel)}</b>${ds.spanDays ? ` (${esc(arabicDaysLabel(ds.spanDays))})` : ''}`,
+        ds.gf !== 'all' ? `المجموعة: <b>${ds.gf === 'none' ? 'بدون مجموعة' : 'مجموعة ' + esc(ds.gf)}</b>` : '',
+        ds.searchQ ? `تصفية بحث: <b>${esc(ds.searchQ)}</b>` : '',
+      ].filter(Boolean),
+      kpis: [
+        { label: isDiscOnly ? 'إجمالي الخصومات' : 'إجمالي التحصيل', value: moneyFmt(fromCents(grandTotalC)), tone: 'green' },
+        { label: 'إجمالي العدد', value: numFmt(grandCount), tone: 'navy' },
+      ],
+      columns: ['اسم المحصل', 'العدد', 'المجموع'],
+      rows: rows.map((x) => [
+        `<b style="color:#1b5e96">${esc(x.name)}</b>`,
+        `<span class="num">${numFmt(x.count)}</span>`,
+        `<b class="num">${esc(numFmt(fromCents(x.totalC)))}</b>`,
+      ]),
+      footerCells: `<td><b>${isDiscOnly ? 'إجمالي الخصومات' : 'إجمالي التحصيل'}</b></td><td class="num-cell"><b>${numFmt(grandCount)}</b></td><td class="num-cell"><b>${esc(moneyFmt(fromCents(grandTotalC)))}</b></td>`,
+      settings: global.D?.settings || {},
+    });
+    global.openPdfOutput?.('تقرير التحصيل', html, `تقرير-التحصيل-${localDay()}.html`);
+  }
+
+  function printReadingsCompactPDF() {
+    closeReportMenu();
+    const ds = buildDataset();
+    const base = ds.cf !== 'all' ? ds.summaryRows.filter((r) => r.key === ds.cf) : ds.summaryRows;
+    const rows = base
+      .map((r) => ({
+        name: r.name,
+        count: r.readCount,
+        units: r.readUnits,
+        totalC: r.readBilledC,
+      }))
+      .filter((x) => _showZero || x.count > 0 || x.totalC > 0)
+      .sort((a, b) => b.totalC - a.totalC || b.count - a.count);
+
+    const grandCount = rows.reduce((s, x) => s + x.count, 0);
+    const grandUnits = rows.reduce((s, x) => s + x.units, 0);
+    const grandTotalC = rows.reduce((s, x) => s + x.totalC, 0);
+
+    const html = global.AlmunirPDF.buildTableReportHTML({
+      title: 'تقرير القراءات حسب المحصل',
+      subtitleLines: [
+        `الفترة: <b>${esc(ds.periodLabel)}</b>${ds.spanDays ? ` (${esc(arabicDaysLabel(ds.spanDays))})` : ''}`,
+        ds.dateMode === 'cycle' ? 'أساس القراءات: <b>دورة الفاتورة</b>' : '',
+        ds.gf !== 'all' ? `المجموعة: <b>${ds.gf === 'none' ? 'بدون مجموعة' : 'مجموعة ' + esc(ds.gf)}</b>` : '',
+        ds.searchQ ? `تصفية بحث: <b>${esc(ds.searchQ)}</b>` : '',
+      ].filter(Boolean),
+      kpis: [
+        { label: 'إجمالي القراءات', value: moneyFmt(fromCents(grandTotalC)), tone: 'navy' },
+        { label: 'العدد', value: numFmt(grandCount) },
+        { label: 'الاستهلاك', value: `${numFmt(grandUnits)} kWh` },
+      ],
+      columns: ['اسم المحصل', 'العدد', 'الاستهلاك (kWh)', 'المجموع'],
+      rows: rows.map((x) => [
+        `<b style="color:#1b5e96">${esc(x.name)}</b>`,
+        `<span class="num">${numFmt(x.count)}</span>`,
+        `<span class="num">${esc(numFmt(x.units))}</span>`,
+        `<b class="num">${esc(numFmt(fromCents(x.totalC)))}</b>`,
+      ]),
+      footerCells: `<td><b>إجمالي القراءات</b></td><td class="num-cell"><b>${numFmt(grandCount)}</b></td><td class="num-cell"><b>${esc(numFmt(grandUnits))} kWh</b></td><td class="num-cell"><b>${esc(moneyFmt(fromCents(grandTotalC)))}</b></td>`,
+      settings: global.D?.settings || {},
+    });
+    global.openPdfOutput?.('تقرير القراءات', html, `تقرير-القراءات-مختصر-${localDay()}.html`);
+  }
+
   function printSummaryPDF() {
+    closeReportMenu();
     const ds = buildDataset();
     const rows = ds.summaryRows;
     const totalPays = rows.reduce((s, r) => s + r.payCount, 0);
@@ -1784,11 +2155,20 @@
       render();
     },
     setSubTab,
+    toggleSort,
+    toggleShowZero,
+    drillIntoCollector,
+    handleBackBtn,
+    toggleAdvFilters,
+    toggleReportMenu,
+    closeReportMenu,
     selectCollector,
     openForCollector,
     openStatementPicker,
     openDiscountModal,
     saveDiscount,
+    printCollectionCompactPDF,
+    printReadingsCompactPDF,
     printSummaryPDF,
     printReadingsPDF,
     printThermal,

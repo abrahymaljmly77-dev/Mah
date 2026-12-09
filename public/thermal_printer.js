@@ -366,23 +366,28 @@
         ctx.fillText(item.value, padX, item.y + item.sz, contentW * 0.62);
       } else if (item.type === 'boxTotal') {
         ctx.save();
-        ctx.fillStyle = '#000000';
-        ctx.fillRect(padX, item.y, contentW, item.boxH);
         ctx.fillStyle = '#ffffff';
+        ctx.fillRect(padX, item.y, contentW, item.boxH);
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 3;
+        ctx.strokeRect(padX + 1.5, item.y + 1.5, contentW - 3, item.boxH - 3);
+        ctx.lineWidth = 1;
+        ctx.strokeRect(padX + 6, item.y + 6, contentW - 12, item.boxH - 12);
+        ctx.fillStyle = '#000000';
         ctx.direction = 'rtl';
         ctx.textAlign = 'center';
-        let cy = item.y + 10 + item.lblSz;
+        let cy = item.y + 12 + item.lblSz;
         ctx.font = `700 ${item.lblSz}px ${fontFamily}`;
-        ctx.fillText(item.label, widthDots / 2, cy, contentW - 14);
-        cy += item.valSz * 1.25;
-        ctx.font = `700 ${item.valSz}px ${fontFamily}`;
-        ctx.fillText(item.value, widthDots / 2, cy, contentW - 14);
+        ctx.fillText(item.label, widthDots / 2, cy, contentW - 20);
+        cy += item.valSz * 1.24;
+        ctx.font = `800 ${item.valSz}px ${fontFamily}`;
+        ctx.fillText(item.value, widthDots / 2, cy, contentW - 20);
         if (item.subLines.length) {
-          ctx.font = `500 ${item.subSz}px ${fontFamily}`;
-          cy += 6;
+          ctx.font = `600 ${item.subSz}px ${fontFamily}`;
+          cy += 5;
           for (const sl of item.subLines) {
-            cy += item.subSz * 1.28;
-            ctx.fillText(sl, widthDots / 2, cy, contentW - 16);
+            cy += item.subSz * 1.26;
+            ctx.fillText(sl, widthDots / 2, cy, contentW - 22);
           }
         }
         ctx.restore();
@@ -484,22 +489,22 @@
       .map((blk) => {
         if (blk.type === 'space') return `<div style="height:${blk.h || 6}px"></div>`;
         if (blk.type === 'rule') {
-          return `<hr style="border:0;border-top:${blk.thick ? '2px' : '1px'} ${blk.dashed ? 'dashed' : 'solid'} #000;margin:6px 0">`;
+          return `<hr style="border:0;border-top:${blk.thick ? '2px' : '1px'} ${blk.dashed ? 'dashed' : 'solid'} #000;margin:5px 0">`;
         }
         if (blk.type === 'center') {
           const fs = Math.max(10, Math.round((blk.size || 19) * 0.62));
-          return `<div style="text-align:center;font-size:${fs}px;font-weight:${blk.bold ? 700 : 500};line-height:1.45">${esc(blk.text)}</div>`;
+          return `<div style="text-align:center;font-size:${fs}px;font-weight:${blk.bold ? 800 : 600};line-height:1.42;color:#000">${esc(blk.text)}</div>`;
         }
         if (blk.type === 'kv') {
           const fs = Math.max(10, Math.round((blk.size || 18) * 0.62));
-          return `<div style="display:flex;justify-content:space-between;gap:8px;font-size:${fs}px;line-height:1.5;font-weight:${blk.bold ? 700 : 500}"><span>${esc(blk.label)}</span><b style="${blk.ltrVal ? 'direction:ltr;unicode-bidi:embed;' : ''}text-align:left">${esc(blk.value)}</b></div>`;
+          return `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:${fs}px;line-height:1.48;font-weight:${blk.bold ? 700 : 500};color:#000;padding:1px 0"><span>${esc(blk.label)}</span><b style="${blk.ltrVal ? 'direction:ltr;unicode-bidi:embed;' : ''}text-align:left;font-weight:800;color:#000">${esc(blk.value)}</b></div>`;
         }
         if (blk.type === 'boxTotal') {
-          return `<div style="background:#000;color:#fff;text-align:center;padding:8px 6px;border-radius:4px;margin:7px 0;-webkit-print-color-adjust:exact;print-color-adjust:exact"><div style="font-size:11px;font-weight:700">${esc(blk.label)}</div><div style="font-size:18px;font-weight:800;margin:2px 0">${esc(blk.value)}</div>${blk.sub ? `<div style="font-size:9.5px;opacity:.92">${esc(blk.sub)}</div>` : ''}</div>`;
+          return `<div class="total-box"><div class="tb-lbl">${esc(blk.label)}</div><div class="tb-val">${esc(blk.value)}</div>${blk.sub ? `<div class="tb-sub">${esc(blk.sub)}</div>` : ''}</div>`;
         }
         if (blk.type === 'row3') {
           const fs = Math.max(9.5, Math.round((blk.size || 16) * 0.6));
-          return `<div style="display:flex;justify-content:space-between;gap:4px;font-size:${fs}px;font-weight:${blk.bold ? 700 : 500};line-height:1.45"><span style="flex:1;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(blk.right)}</span><span style="min-width:44px;text-align:center">${esc(blk.mid)}</span><span style="min-width:66px;text-align:left;direction:ltr">${esc(blk.left)}</span></div>`;
+          return `<div style="display:flex;justify-content:space-between;gap:4px;font-size:${fs}px;font-weight:${blk.bold ? 800 : 500};line-height:1.45;color:#000"><span style="flex:1;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(blk.right)}</span><span style="min-width:44px;text-align:center">${esc(blk.mid)}</span><span style="min-width:66px;text-align:left;direction:ltr">${esc(blk.left)}</span></div>`;
         }
         return '';
       })
@@ -513,17 +518,22 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)}</title>
 <style>
-  *{box-sizing:border-box}
-  html,body{margin:0;padding:0;background:#eef2f6;font-family:'IBM Plex Sans Arabic',Tahoma,Arial,sans-serif;direction:rtl;color:#000}
-  .slip{width:${wMm}mm;margin:12px auto;background:#fff;padding:4mm 3mm;border:1px solid #cbd5e1;box-shadow:0 4px 16px rgba(0,0,0,.08)}
-  .bar{background:#0f2c44;color:#fff;padding:8px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px}
-  .bar button{background:#0f7653;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-weight:700;cursor:pointer}
-  @page{size:${paperMm}mm auto;margin:2mm}
-  @media print{.bar{display:none!important}html,body{background:#fff}.slip{margin:0;border:0;box-shadow:none;width:100%;padding:0}}
+  *,*::before,*::after{box-sizing:border-box;color:#000!important;background-image:none!important;border-color:#000!important;box-shadow:none!important;text-shadow:none!important}
+  html,body{margin:0;padding:0;background:#fff!important;color:#000!important;font-family:'IBM Plex Sans Arabic',Tahoma,Arial,sans-serif;direction:rtl;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  .slip{width:${wMm}mm;margin:6px auto;background:#fff!important;color:#000!important;padding:3.5mm 2.8mm;border:1px solid #000}
+  .total-box{background:#fff!important;color:#000!important;text-align:center;padding:7px 6px;margin:7px 0;border:2.5px solid #000!important;outline:1px solid #000!important;outline-offset:-4px}
+  .total-box .tb-lbl{font-size:11px;font-weight:800;line-height:1.35}
+  .total-box .tb-val{font-size:18px;font-weight:900;margin:2px 0;line-height:1.25;font-variant-numeric:tabular-nums}
+  .total-box .tb-sub{font-size:9.5px;font-weight:600;line-height:1.35}
+  @page{size:${paperMm}mm auto;margin:1.5mm}
+  @media print{
+    html,body{background:#fff!important;margin:0;padding:0}
+    .slip{margin:0 auto;border:0!important;width:100%;max-width:${wMm}mm;padding:1.5mm 1mm}
+    button,script,.no-print{display:none!important;visibility:hidden!important}
+  }
 </style>
 </head>
 <body>
-  <div class="bar"><span>${esc(title)} (${paperMm}mm)</span><button onclick="window.print()">طباعة حرارية</button></div>
   <div class="slip">${body}</div>
 </body>
 </html>`;
@@ -550,21 +560,42 @@
         return true;
       }
 
-      // Fallback: clean thermal slip preview with one-tap Bluetooth connect or browser print (RawBT)
-      const html = blocksToThermalHtml(title, blocks, cfg.paperWidth);
+      // Fallback: pure black-and-white thermal slip preview (controls stay outside the slip document!)
+      let previewMm = cfg.paperWidth === 80 ? 80 : 58;
+      let currentHtml = blocksToThermalHtml(title, blocks, previewMm);
       if (typeof global.openModal === 'function') {
         global.openModal(
-          `طباعة حرارية — ${title}`,
-          `<div class="notice" style="margin-bottom:8px">الطابعة الحرارية غير مربوطة حالياً عبر البلوتوث. يمكنك ربطها الآن للطباعة المباشرة أو الطباعة عبر خدمة المتصفح / Android (مثل RawBT).</div>
-           <div class="actions" style="margin-bottom:10px">
-             ${isSupported() ? '<button type="button" class="good" id="tpQuickConnectPrintBtn">ربط بلوتوث وطباعة الآن</button>' : ''}
-             <button type="button" id="tpFallbackBrowserPrintBtn">طباعة عبر المتصفح (${cfg.paperWidth}mm)</button>
-             <button type="button" class="secondary" onclick="closeModal()">إغلاق</button>
+          `طباعة حرارية (أبيض وأسود) — ${title}`,
+          `<div class="actions no-print" style="margin-bottom:8px;justify-content:space-between;flex-wrap:wrap">
+             <div class="actions">
+               ${isSupported() ? '<button type="button" class="good small" id="tpQuickConnectPrintBtn">بلوتوث وطباعة</button>' : ''}
+               <button type="button" class="small" id="tpFallbackBrowserPrintBtn">طباعة (${previewMm}mm)</button>
+               <button type="button" class="secondary small" id="tpShareImgBtn">صورة PNG</button>
+             </div>
+             <div class="actions">
+               <button type="button" class="small ${previewMm === 58 ? '' : 'secondary'}" id="tpSize58Btn">58mm</button>
+               <button type="button" class="small ${previewMm === 80 ? '' : 'secondary'}" id="tpSize80Btn">80mm</button>
+               <button type="button" class="secondary small" onclick="closeModal()">إغلاق</button>
+             </div>
            </div>
-           <iframe id="tpPreviewFrame" title="${esc(title)}" style="width:100%;height:56vh;border:1px solid #cbd6e2;border-radius:8px;background:#eef2f6"></iframe>`
+           <iframe id="tpPreviewFrame" title="${esc(title)}" style="width:100%;height:58vh;border:1.5px solid #000;border-radius:6px;background:#fff"></iframe>`
         );
         const frame = document.getElementById('tpPreviewFrame');
-        if (frame) frame.srcdoc = html;
+        if (frame) frame.srcdoc = currentHtml;
+        const brBtn = document.getElementById('tpFallbackBrowserPrintBtn');
+        const setMm = (mm) => {
+          previewMm = mm === 80 ? 80 : 58;
+          saveCfg({ paperWidth: previewMm });
+          currentHtml = blocksToThermalHtml(title, blocks, previewMm);
+          if (frame) frame.srcdoc = currentHtml;
+          if (brBtn) brBtn.textContent = `طباعة (${previewMm}mm)`;
+          const b58 = document.getElementById('tpSize58Btn');
+          const b80 = document.getElementById('tpSize80Btn');
+          if (b58) b58.classList.toggle('secondary', previewMm !== 58);
+          if (b80) b80.classList.toggle('secondary', previewMm !== 80);
+        };
+        document.getElementById('tpSize58Btn')?.addEventListener('click', () => setMm(58));
+        document.getElementById('tpSize80Btn')?.addEventListener('click', () => setMm(80));
         const connBtn = document.getElementById('tpQuickConnectPrintBtn');
         if (connBtn) {
           connBtn.onclick = async () => {
@@ -576,14 +607,26 @@
             }
           };
         }
-        const brBtn = document.getElementById('tpFallbackBrowserPrintBtn');
         if (brBtn) {
           brBtn.onclick = () => {
             try {
+              if (global.AndroidApp && typeof global.AndroidApp.printDocument === 'function') {
+                global.AndroidApp.printDocument(currentHtml, title);
+                return;
+              }
               frame?.contentWindow?.focus();
               frame?.contentWindow?.print();
             } catch {
               global.print();
+            }
+          };
+        }
+        const imgBtn = document.getElementById('tpShareImgBtn');
+        if (imgBtn) {
+          imgBtn.onclick = async () => {
+            const c = renderBlocksToCanvas(blocks, previewMm === 80 ? 576 : 384);
+            if (global.AlmunirPDF?.shareOrDownloadCanvas) {
+              await global.AlmunirPDF.shareOrDownloadCanvas(c, `${title}-حراري.png`, title);
             }
           };
         }
@@ -653,6 +696,7 @@
   }
 
   function buildReceiptBlocks(p, settings, collectorName = '') {
+    const isDisc = String(p?.method || '').trim() === 'خصم';
     const before = Number(p.balanceBefore);
     const after = Number(p.balanceAfter);
     const hasBalances = Number.isFinite(before) && Number.isFinite(after);
@@ -669,28 +713,33 @@
     if (settings?.phone) blocks.push({ type: 'center', text: `هاتف: ${settings.phone}`, size: 17 });
     blocks.push(
       { type: 'rule', thick: true },
-      { type: 'center', text: 'سند قبض مالي', size: 22, bold: true },
+      { type: 'center', text: isDisc ? 'إشعار خصم مالي' : 'سند قبض مالي', size: 22, bold: true },
       { type: 'rule', dashed: true },
-      { type: 'kv', label: 'رقم السند', value: p.receipt || String(p.id || ''), ltrVal: true },
+      { type: 'kv', label: isDisc ? 'رقم الإشعار' : 'رقم السند', value: p.receipt || String(p.id || ''), ltrVal: true },
       { type: 'kv', label: 'التاريخ', value: p.date || nowStamp().slice(0, 10), ltrVal: true },
-      { type: 'kv', label: 'طريقة الدفع', value: 'نقداً' }
+      { type: 'kv', label: isDisc ? 'النوع' : 'طريقة الدفع', value: isDisc ? 'خصم إداري' : 'نقداً' }
     );
-    if (cCode) blocks.push({ type: 'kv', label: 'رمز المحصّل', value: cCode, bold: true, ltrVal: true });
+    if (cCode) blocks.push({ type: 'kv', label: isDisc ? 'رمز المسؤول' : 'رمز المحصّل', value: cCode, bold: true, ltrVal: true });
     if (cGroup) blocks.push({ type: 'kv', label: 'المجموعة', value: `مجموعة ${cGroup}` });
     blocks.push(
       { type: 'rule', dashed: true },
-      { type: 'kv', label: 'استلمنا من', value: p.customerName || '—', bold: true },
+      { type: 'kv', label: isDisc ? 'المستفيد' : 'استلمنا من', value: p.customerName || '—', bold: true }
+    );
+    if (isDisc && p.note) {
+      blocks.push({ type: 'kv', label: 'سبب الخصم', value: p.note });
+    }
+    blocks.push(
       { type: 'space', h: 4 },
-      { type: 'boxTotal', label: 'المبلغ المستلم', value: moneyFmt(p.amount), sub: words }
+      { type: 'boxTotal', label: isDisc ? 'قيمة الخصم' : 'المبلغ المستلم', value: moneyFmt(p.amount), sub: words }
     );
     if (hasBalances) {
       blocks.push(
-        { type: 'kv', label: 'الرصيد قبل السداد', value: moneyFmt(before) },
+        { type: 'kv', label: isDisc ? 'الرصيد قبل الخصم' : 'الرصيد قبل السداد', value: moneyFmt(before) },
         { type: 'kv', label: 'الرصيد المتبقي', value: moneyFmt(after), bold: true }
       );
     }
     if (cName) {
-      blocks.push({ type: 'kv', label: 'المحصّل', value: cCode ? `${cName} (${cCode})` : cName });
+      blocks.push({ type: 'kv', label: isDisc ? 'اعتمد بواسطة' : 'المحصّل', value: cCode ? `${cName} (${cCode})` : cName });
     }
     blocks.push(
       { type: 'space', h: 4 },
@@ -844,5 +893,6 @@
     _buildInvoiceBlocks: buildInvoiceBlocks,
     _buildReceiptBlocks: buildReceiptBlocks,
     _buildDailyCollectionBlocks: buildDailyCollectionBlocks,
+    _blocksToThermalHtml: blocksToThermalHtml,
   };
 })(window);

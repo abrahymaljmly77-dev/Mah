@@ -609,23 +609,28 @@ app.use(
       if (filePath.endsWith('sw.js')) {
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      } else if (filePath.endsWith('version.json')) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
       } else if (filePath.endsWith('.webmanifest')) {
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
       } else if (filePath.includes(`${path.sep}downloads${path.sep}`)) {
         const safeName = path.basename(filePath).replace(/[^a-zA-Z0-9._-]/g, '_');
-        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-      } else if (filePath.endsWith('xlsx.full.min.js')) {
+      } else if (filePath.endsWith('xlsx.full.min.js') || filePath.includes(`${path.sep}vendor${path.sep}`)) {
         res.setHeader('Cache-Control', 'public, max-age=2592000');
       } else if (filePath.endsWith('.html') || filePath.endsWith('.js')) {
-        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       }
     },
   })
 );
 
 app.get('*', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
   res.sendFile(path.join(publicDir, 'index.html'));
 });
 

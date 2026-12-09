@@ -188,26 +188,52 @@
     .sec-title{margin:16px 0 6px;font-size:13px;font-weight:800;color:var(--p-navy)}
     .copy-cut{border-top:1px dashed #9fb0bf;margin:18px 0;text-align:center;position:relative;height:1px}
     .copy-cut span{position:relative;top:-9px;background:#fff;padding:0 10px;font-size:10px;color:var(--p-muted)}
-    /* Format modes for invoices */
+    /* Format modes for invoices & receipts */
     body.mode-a5 .sheet{max-width:560px;padding:16px 18px}
     body.mode-a5 .brand h1{font-size:16px}
     body.mode-a5 .total-band .val{font-size:17px}
-    body.mode-thermal .sheet{max-width:310px;padding:12px 11px;border-radius:4px;font-size:11px}
-    body.mode-thermal .doc-head{flex-direction:column;gap:8px;padding-bottom:8px;margin-bottom:8px}
-    body.mode-thermal .doc-tag{width:100%;text-align:right;padding:6px 8px}
-    body.mode-thermal .brand-logo{display:none}
-    body.mode-thermal .info-split{grid-template-columns:1fr;gap:8px;margin-bottom:8px}
-    body.mode-thermal .kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-bottom:8px}
-    body.mode-thermal .total-band{flex-direction:column;align-items:flex-start;gap:4px;padding:9px 11px}
-    body.mode-thermal .total-band .val{font-size:16px}
-    body.mode-thermal .sigs{grid-template-columns:1fr;gap:14px;margin-top:14px}
-    body.mode-thermal .doc-foot{flex-direction:column;align-items:flex-start;gap:2px}
-    @page{size:A4 portrait;margin:8mm}
+    /* Pure Black & White Monochrome Thermal Mode (zero colors, crisp thermal borders) */
+    body.mode-thermal{background:#fff!important;color:#000!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+    body.mode-thermal *,body.mode-thermal *::before,body.mode-thermal *::after{color:#000!important;background:#fff!important;background-image:none!important;border-color:#000!important;box-shadow:none!important;text-shadow:none!important}
+    body.mode-thermal .sheet{max-width:302px;margin:10px auto;padding:10px 9px;border:1.5px solid #000!important;outline:none!important;border-radius:0!important;font-size:11px;line-height:1.45}
+    body.mode-thermal .doc-top-bar{height:3px;background:#000!important;border-radius:0;margin-bottom:8px}
+    body.mode-thermal .doc-head{flex-direction:column;align-items:center;text-align:center;gap:6px;padding:0 0 7px!important;margin-bottom:7px;border:0!important;border-bottom:2px solid #000!important;border-radius:0!important}
+    body.mode-thermal .brand{justify-content:center;text-align:center;gap:0}
+    body.mode-thermal .brand h1{font-size:16px;font-weight:800;line-height:1.25}
+    body.mode-thermal .brand-meta{font-size:10px;line-height:1.4}
+    body.mode-thermal .brand-logo,body.mode-thermal svg{display:none!important}
+    body.mode-thermal .doc-tag{width:100%;min-width:0;text-align:right;padding:5px 7px;border:1px dashed #000!important;border-radius:0!important}
+    body.mode-thermal .doc-tag .kind{font-size:12.5px;text-align:center;border-bottom:1px solid #000!important;padding-bottom:3px;margin-bottom:4px}
+    body.mode-thermal .doc-tag .sub{font-size:10px;line-height:1.5}
+    body.mode-thermal .info-split{grid-template-columns:1fr;gap:4px;margin-bottom:6px}
+    body.mode-thermal .info-box{border:0!important;border-bottom:1px dashed #000!important;border-radius:0!important;padding:4px 0!important;margin-bottom:4px!important}
+    body.mode-thermal .info-box h4{font-size:11px;font-weight:800;border-bottom:1px solid #000!important;padding-bottom:2px;margin:0 0 4px}
+    body.mode-thermal .kv{font-size:10.5px;padding:2.5px 0;border-bottom:1px dotted #000!important;gap:6px}
+    body.mode-thermal .kv b{font-size:11px!important;font-weight:800}
+    body.mode-thermal .kpi-grid,body.mode-thermal .kpi-grid.cols-3,body.mode-thermal .kpi-grid.cols-2{grid-template-columns:1fr;gap:4px;margin:6px 0!important}
+    body.mode-thermal .kpi{border:1px solid #000!important;border-radius:0!important;padding:4px 7px;display:flex;justify-content:space-between;align-items:center;gap:6px}
+    body.mode-thermal .kpi small{margin:0;font-size:10px;font-weight:700}
+    body.mode-thermal .kpi strong{font-size:12px;font-weight:800}
+    body.mode-thermal table.ledger{border:1.5px solid #000!important;font-size:10px;margin-top:4px}
+    body.mode-thermal table.ledger th{border:1px solid #000!important;border-bottom:2px solid #000!important;padding:4px 3px;font-size:10px;font-weight:800}
+    body.mode-thermal table.ledger td{border:1px solid #000!important;padding:4px 3px}
+    body.mode-thermal .total-band{flex-direction:column;align-items:center;text-align:center;gap:3px;padding:8px 8px;margin-top:7px!important;border:2.5px solid #000!important;outline:1px solid #000!important;outline-offset:-4px;border-radius:0!important}
+    body.mode-thermal .total-band .lbl{font-size:11px;font-weight:800}
+    body.mode-thermal .total-band .val{font-size:17px;font-weight:900}
+    body.mode-thermal .total-band .words{font-size:9.5px;opacity:1!important;font-weight:600}
+    body.mode-thermal .note-box{border:1px dashed #000!important;border-radius:0!important;padding:5px 7px;font-size:10px;margin-top:7px}
+    body.mode-thermal .sigs,body.mode-thermal .sigs.two{grid-template-columns:1fr;gap:14px;margin-top:14px!important;padding-top:4px}
+    body.mode-thermal .sig{border-top:1px dashed #000!important;padding-top:4px;font-size:10px}
+    body.mode-thermal .doc-foot{flex-direction:column;align-items:center;text-align:center;gap:2px;margin-top:9px;padding-top:5px;border-top:1px solid #000!important;font-size:9.5px}
+    body.mode-thermal .copy-cut{border-top:1px dashed #000!important;margin:12px 0}
+    body.clean-card{background:#fff}
+    @page{size:A4 portrait;margin:6mm}
     @media print{
-      html,body{background:#fff}
-      .toolbar{display:none!important}
-      .sheet{max-width:none;margin:0;border:2px solid #0f2c44;outline:1px solid #b8892d;outline-offset:-5px;border-radius:6px;box-shadow:none;padding:12mm 11mm}
-      body.mode-thermal .sheet{max-width:74mm;margin:0 auto;border:1.5px solid #0f2c44;outline:none;padding:3mm}
+      html,body{background:#fff!important;margin:0;padding:0}
+      .toolbar,.no-print,button,script{display:none!important;visibility:hidden!important;height:0!important;overflow:hidden!important}
+      .sheet{max-width:none;margin:0;border:2px solid #0f2c44;outline:1px solid #b8892d;outline-offset:-5px;border-radius:6px;box-shadow:none;padding:10mm 10mm}
+      body.mode-a5 .sheet{max-width:142mm;margin:0 auto;padding:7mm 8mm}
+      body.mode-thermal .sheet{max-width:74mm;margin:0 auto;border:0!important;outline:none!important;padding:2mm 1.5mm!important}
       tr{page-break-inside:avoid;break-inside:avoid}
       thead{display:table-header-group}
     }
@@ -253,27 +279,41 @@
     `;
   }
 
-  function wrapDocument({ title, bodyHtml, extraToolbar = '', extraScript = '', initialBodyClass = '' }) {
+  function wrapDocument({ title, bodyHtml, extraToolbar = '', extraScript = '', initialBodyClass = '', cleanCard = true }) {
+    const cls = [initialBodyClass, cleanCard ? 'clean-card' : ''].filter(Boolean).join(' ');
+    const toolbarHtml = cleanCard
+      ? ''
+      : `\n  <div class="toolbar no-print">
+    <div class="toolbar-title">${esc(title)}</div>
+    <div class="toolbar-group">
+      ${extraToolbar}
+      <button type="button" class="tbtn primary" onclick="window.print()">طباعة / حفظ PDF</button>
+    </div>
+  </div>`;
+    const scriptHtml = cleanCard || !extraScript ? '' : `\n  <script>${extraScript}<\/script>`;
+    const thermalPageCss = String(initialBodyClass || '').includes('mode-thermal')
+      ? '\n@page{size:80mm auto;margin:2mm}'
+      : (String(initialBodyClass || '').includes('mode-a5') ? '\n@page{size:A5 portrait;margin:5mm}' : '');
     return `<!doctype html>
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)}</title>
-<style>${BASE_PRINT_CSS}</style>
+<style>${BASE_PRINT_CSS}${thermalPageCss}</style>
 </head>
-<body class="${esc(initialBodyClass)}">
-  <div class="toolbar">
-    <div class="toolbar-title">${esc(title)}</div>
-    <div class="toolbar-group">
-      ${extraToolbar}
-      <button type="button" class="tbtn primary" onclick="(window.AndroidApp&&AndroidApp.printDocument?AndroidApp.printDocument(document.documentElement.outerHTML,document.title):window.print())">طباعة / حفظ PDF</button>
-    </div>
-  </div>
-  ${bodyHtml}
-  ${extraScript ? `<script>${extraScript}<\/script>` : ''}
+<body class="${esc(cls)}">${toolbarHtml}
+  ${bodyHtml}${scriptHtml}
 </body>
 </html>`;
+  }
+
+  function stripToolbarHTML(html) {
+    let s = String(html || '');
+    s = s.replace(/<div\s+class="toolbar[^"]*"[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/gi, '');
+    s = s.replace(/<div\s+class="bar[^"]*"[^>]*>[\s\S]*?<\/div>/gi, '');
+    s = s.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+    return s;
   }
 
   function invoiceSheetFragment(b, c, settings, printedAt) {
@@ -367,64 +407,32 @@
     `;
   }
 
-  function buildInvoiceHTML(b, c, settings) {
+  function buildInvoiceHTML(b, c, settings, opts = {}) {
     const printedAt = nowStamp();
     const cycleAr = cycleLabelAr(b.cycle);
     const title = `فاتورة كهرباء ${cycleAr} — ${c?.name || b.customerName || ''}`;
-    const extraToolbar = `
-      <button type="button" class="tbtn active" id="btnModeA4" onclick="setInvMode('')">A4 رسمي</button>
-      <button type="button" class="tbtn" id="btnModeA5" onclick="setInvMode('mode-a5')">A5 مدمج</button>
-      <button type="button" class="tbtn" id="btnModeTh" onclick="setInvMode('mode-thermal')">حراري 80mm</button>
-    `;
-    const extraScript = `
-      function setInvMode(cls){
-        document.body.className=cls;
-        ['btnModeA4','btnModeA5','btnModeTh'].forEach(function(id){
-          var el=document.getElementById(id);
-          if(el)el.classList.remove('active');
-        });
-        var active=cls==='mode-a5'?'btnModeA5':(cls==='mode-thermal'?'btnModeTh':'btnModeA4');
-        var aEl=document.getElementById(active);
-        if(aEl)aEl.classList.add('active');
-      }
-    `;
+    const mode = opts?.mode === 'mode-a5' || opts?.mode === 'mode-thermal' ? opts.mode : '';
     return wrapDocument({
       title,
       bodyHtml: invoiceSheetFragment(b, c, settings, printedAt),
-      extraToolbar,
-      extraScript,
+      initialBodyClass: mode,
+      cleanCard: true,
     });
   }
 
-  function buildBatchInvoicesHTML(bills, customers, settings, cycle) {
+  function buildBatchInvoicesHTML(bills, customers, settings, cycle, opts = {}) {
     const printedAt = nowStamp();
     const map = new Map((customers || []).map((x) => [String(x.id), x]));
     const bodyHtml = (bills || [])
       .map((b) => invoiceSheetFragment(b, map.get(String(b.customerId)) || { name: b.customerName, balance: 0 }, settings, printedAt))
       .join('');
     const cycleAr = cycleLabelAr(cycle);
-    const extraToolbar = `
-      <button type="button" class="tbtn active" id="btnModeA4" onclick="setInvMode('')">A4 (فاتورة/صفحة)</button>
-      <button type="button" class="tbtn" id="btnModeA5" onclick="setInvMode('mode-a5')">A5 مدمج</button>
-      <button type="button" class="tbtn" id="btnModeTh" onclick="setInvMode('mode-thermal')">حراري 80mm</button>
-    `;
-    const extraScript = `
-      function setInvMode(cls){
-        document.body.className=cls;
-        ['btnModeA4','btnModeA5','btnModeTh'].forEach(function(id){
-          var el=document.getElementById(id);
-          if(el)el.classList.remove('active');
-        });
-        var active=cls==='mode-a5'?'btnModeA5':(cls==='mode-thermal'?'btnModeTh':'btnModeA4');
-        var aEl=document.getElementById(active);
-        if(aEl)aEl.classList.add('active');
-      }
-    `;
+    const mode = opts?.mode === 'mode-a5' || opts?.mode === 'mode-thermal' ? opts.mode : '';
     return wrapDocument({
       title: `فواتير دورة ${cycleAr} (${bills.length} فاتورة)`,
       bodyHtml,
-      extraToolbar,
-      extraScript,
+      initialBodyClass: mode,
+      cleanCard: true,
     });
   }
 
@@ -486,27 +494,19 @@
     `;
   }
 
-  function buildReceiptHTML(p, settings) {
+  function buildReceiptHTML(p, settings, opts = {}) {
     const printedAt = nowStamp();
-    const single = `<main class="sheet" id="singleCopy">${receiptCardFragment(p, settings, 'نسخة رسمية', printedAt)}</main>`;
-    const dual = `<main class="sheet" id="dualCopy" style="display:none">${receiptCardFragment(p, settings, 'نسخة المشترك', printedAt)}<div class="copy-cut"><span>قص من هنا</span></div>${receiptCardFragment(p, settings, 'نسخة المحطة (الأرشيف)', printedAt)}</main>`;
-    const extraToolbar = `
-      <button type="button" class="tbtn active" id="btnRcSingle" onclick="setRcCopy(false)">نسخة واحدة</button>
-      <button type="button" class="tbtn" id="btnRcDual" onclick="setRcCopy(true)">نسختان (A4)</button>
-    `;
-    const extraScript = `
-      function setRcCopy(dual){
-        document.getElementById('singleCopy').style.display=dual?'none':'block';
-        document.getElementById('dualCopy').style.display=dual?'block':'none';
-        document.getElementById('btnRcSingle').classList.toggle('active',!dual);
-        document.getElementById('btnRcDual').classList.toggle('active',dual);
-      }
-    `;
+    const isDisc = String(p?.method || '').trim() === 'خصم';
+    const isDual = Boolean(opts?.dual) && opts?.mode !== 'mode-thermal';
+    const mode = opts?.mode === 'mode-thermal' ? 'mode-thermal' : '';
+    const bodyHtml = isDual
+      ? `<main class="sheet">${receiptCardFragment(p, settings, 'نسخة المشترك', printedAt)}<div class="copy-cut"><span>قص من هنا</span></div>${receiptCardFragment(p, settings, 'نسخة المحطة (الأرشيف)', printedAt)}</main>`
+      : `<main class="sheet">${receiptCardFragment(p, settings, 'نسخة رسمية', printedAt)}</main>`;
     return wrapDocument({
-      title: `سند قبض ${p.receipt || p.id || ''}`,
-      bodyHtml: single + dual,
-      extraToolbar,
-      extraScript,
+      title: `${isDisc ? 'إشعار خصم' : 'سند قبض'} ${p.receipt || p.id || ''}`,
+      bodyHtml,
+      initialBodyClass: mode,
+      cleanCard: true,
     });
   }
 
@@ -671,57 +671,74 @@
     const debitC = (rows || []).filter((x) => x.type === 'debit').reduce((s, x) => s + cents(x.amount), 0);
     const netC = finalBalance !== null ? cents(finalBalance) : creditC - debitC;
 
-    const headCols = showAccountCol
-      ? '<th style="width:11%">التاريخ</th><th style="width:18%">الحساب</th><th style="width:11%">مدين (عليه)</th><th style="width:11%">دائن (له)</th><th style="width:13%">الرصيد الجاري</th><th style="width:36%">البيان</th>'
-      : '<th style="width:13%">التاريخ</th><th style="width:14%">مدين (عليه)</th><th style="width:14%">دائن (له)</th><th style="width:15%">الرصيد الجاري</th><th style="width:44%">البيان</th>';
+    const creditRows = (rows || []).filter((x) => x.type === 'credit');
+    const debitRows = (rows || []).filter((x) => x.type === 'debit');
+    const maxLen = Math.max(creditRows.length, debitRows.length, 1);
 
-    const bodyRows = (rows || []).map((x) => {
-      const rb = runningMap ? fromCents(runningMap.get(String(x.id)) || 0) : Number(x._run || 0);
-      const isCr = x.type === 'credit';
+    const renderSideTable = (list, isCr) => {
+      const sideTitle = isCr ? 'الدائن «له»' : 'المدين «عليه»';
+      const tone = isCr ? 'green' : 'red';
+      const bg = isCr ? '#eef6f2' : '#fef2f2';
+      const bd = isCr ? '#0f7653' : '#b42318';
+      const totC = isCr ? creditC : debitC;
+      const body = list.length
+        ? list.map((x) => `
+            <tr>
+              <td class="num-cell" style="white-space:nowrap">${esc(x.date || '—')}</td>
+              ${showAccountCol ? `<td><b>${esc(x.accountName || '—')}</b>${x.note ? `<div class="muted" style="font-size:10px">${esc(x.note)}</div>` : ''}</td>` : `<td>${esc(x.note || '—')}</td>`}
+              <td class="num-cell ${tone}" style="font-weight:700;white-space:nowrap">${moneyFmt(x.amount)}</td>
+            </tr>`).join('')
+        : `<tr><td colspan="3" style="text-align:center;padding:14px" class="muted">لا توجد حركات ${isCr ? 'دائنة' : 'مدينة'}</td></tr>`;
       return `
-        <tr>
-          <td class="num-cell">${esc(x.date || '—')}</td>
-          ${showAccountCol ? `<td><b>${esc(x.accountName || '—')}</b></td>` : ''}
-          <td class="num-cell ${!isCr ? 'red' : 'muted'}">${!isCr ? moneyFmt(x.amount) : '—'}</td>
-          <td class="num-cell ${isCr ? 'green' : 'muted'}">${isCr ? moneyFmt(x.amount) : '—'}</td>
-          <td class="num-cell ${rb >= 0 ? 'green' : 'red'}">${moneyFmt(Math.abs(rb))} ${rb >= 0 ? 'له' : 'عليه'}</td>
-          <td>${esc(x.note || '—')}</td>
-        </tr>
+        <div style="border:1.5px solid ${bd};border-radius:8px;overflow:hidden;background:#fff;display:flex;flex-direction:column">
+          <div style="background:${bg};color:${bd};padding:7px 10px;border-bottom:1.5px solid ${bd};display:flex;align-items:center;justify-content:space-between;font-weight:800;font-size:12.5px">
+            <span>${sideTitle}</span>
+            <span class="num-cell" style="font-size:11px">(${list.length} حركة)</span>
+          </div>
+          <table class="ledger" style="margin:0;border:0;width:100%;font-size:11px">
+            <thead>
+              <tr>
+                <th style="width:24%">التاريخ</th>
+                <th>${showAccountCol ? 'الحساب / البيان' : 'البيان'}</th>
+                <th style="width:26%">المبلغ</th>
+              </tr>
+            </thead>
+            <tbody>${body}</tbody>
+            <tfoot>
+              <tr style="background:${bg}">
+                <td colspan="2" style="color:${bd};font-weight:800">إجمالي ${sideTitle}</td>
+                <td class="num-cell ${tone}" style="font-weight:800">${moneyFmt(fromCents(totC))}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
       `;
-    }).join('');
+    };
 
     const html = `
       <main class="sheet">
         ${pdfHeader(settings, title, [
           ...subtitleLines,
-          `عدد الحركات: <b>${rows.length}</b>`,
+          `عدد الحركات: <b>${rows.length}</b> (${creditRows.length} دائن · ${debitRows.length} مدين)`,
           `تاريخ الإصدار: <b>${esc(printedAt.slice(0, 10))}</b>`,
         ])}
 
         <div class="kpi-grid">
+          <div class="kpi green"><small>إجمالي الدائن «له» (يمين)</small><strong>${moneyFmt(fromCents(creditC))}</strong></div>
+          <div class="kpi red"><small>إجمالي المدين «عليه» (شمال)</small><strong>${moneyFmt(fromCents(debitC))}</strong></div>
           <div class="kpi"><small>عدد الحركات</small><strong>${rows.length}</strong></div>
-          <div class="kpi green"><small>إجمالي الدائن «له»</small><strong>${moneyFmt(fromCents(creditC))}</strong></div>
-          <div class="kpi red"><small>إجمالي المدين «عليه»</small><strong>${moneyFmt(fromCents(debitC))}</strong></div>
           <div class="kpi navy"><small>الصافي «له − عليه»</small><strong>${moneyFmt(Math.abs(fromCents(netC)))} ${netC >= 0 ? 'له' : 'عليه'}</strong></div>
         </div>
 
-        <table class="ledger">
-          <thead><tr>${headCols}</tr></thead>
-          <tbody>
-            ${bodyRows || `<tr><td colspan="${showAccountCol ? 6 : 5}" style="text-align:center;padding:18px" class="muted">لا توجد حركات مطابقة</td></tr>`}
-          </tbody>
-          <tfoot>
-            <tr>
-              <td colspan="${showAccountCol ? 2 : 1}">الإجمالي</td>
-              <td class="num-cell">${moneyFmt(fromCents(debitC))}</td>
-              <td class="num-cell">${moneyFmt(fromCents(creditC))}</td>
-              <td class="num-cell">${moneyFmt(Math.abs(fromCents(creditC - debitC)))} ${creditC - debitC >= 0 ? 'له' : 'عليه'}</td>
-              <td class="muted">${esc(tafqeetMoney(Math.abs(fromCents(netC))))}</td>
-            </tr>
-          </tfoot>
-        </table>
+        <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;align-items:start" data-split-rows="${maxLen}">
+          ${renderSideTable(creditRows, true)}
+          ${renderSideTable(debitRows, false)}
+        </div>
 
-        <div class="meta-line" style="margin-top:8px">ملاحظة محاسبية: الرصيد الجاري في كل سطر يشمل جميع الحركات التاريخية السابقة للحساب حتى تاريخ الحركة.</div>
+        <div style="margin-top:10px;padding:9px 12px;background:#0f2c44;color:#fff;border-radius:8px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px">
+          <span><b>الرصيد الصافي (الدائن − المدين):</b> ${esc(tafqeetMoney(Math.abs(fromCents(netC))))}</span>
+          <b class="num-cell" style="font-size:14px">${moneyFmt(Math.abs(fromCents(netC)))} ${netC >= 0 ? 'له (دائن)' : 'عليه (مدين)'}</b>
+        </div>
 
         <div class="sigs two">
           <div class="sig">توقيع المحاسب</div>
@@ -770,12 +787,369 @@
     return wrapDocument({ title, bodyHtml: html });
   }
 
+  // ── Clean High-Resolution Voucher Card Canvas Renderer (PNG card, zero command text) ──
+  function wrapCanvasAr(ctx, text, maxWidth) {
+    const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+    if (!words.length) return [''];
+    const lines = [];
+    let cur = words[0];
+    for (let i = 1; i < words.length; i++) {
+      const cand = `${cur} ${words[i]}`;
+      if (ctx.measureText(cand).width <= maxWidth) cur = cand;
+      else {
+        lines.push(cur);
+        cur = words[i];
+      }
+    }
+    lines.push(cur);
+    return lines;
+  }
+
+  function renderCleanVoucherCardCanvas({ kindTitle, refLine, accent, rows, totalLabel, totalValue, totalWords, balances, note, settings, printedAt, monochrome = false }) {
+    const W = 760;
+    const pad = 34;
+    const innerW = W - pad * 2;
+    const font = "'IBM Plex Sans Arabic','Cairo','Noto Sans Arabic',Tahoma,Arial,sans-serif";
+    const cInk = monochrome ? '#000000' : '#14222f';
+    const cHead = monochrome ? '#000000' : (accent || '#0f2c44');
+    const cMuted = monochrome ? '#000000' : '#536577';
+    const cLine = monochrome ? '#000000' : '#cfd9e3';
+    const cGold = monochrome ? '#000000' : '#b8892d';
+    const cSoft = monochrome ? '#ffffff' : '#f4f7fa';
+
+    const probe = document.createElement('canvas');
+    probe.width = W;
+    probe.height = 100;
+    const pctx = probe.getContext('2d');
+    pctx.direction = 'rtl';
+
+    const stName = stationDisplay(settings);
+    const contact = [
+      settings?.address ? `العنوان: ${settings.address}` : '',
+      settings?.phone ? `هاتف: ${settings.phone}` : '',
+    ].filter(Boolean).join(' · ');
+
+    pctx.font = `600 18px ${font}`;
+    const wordLines = totalWords ? wrapCanvasAr(pctx, totalWords, innerW - 44) : [];
+    const noteLines = note ? wrapCanvasAr(pctx, note, innerW - 36) : [];
+
+    // Estimate exact height
+    let H = pad + 18 + 38 + (contact ? 26 : 0) + 18 + 56 + 18;
+    H += rows.length * 44 + 16;
+    H += 22 + 28 + 48 + (wordLines.length * 25) + 22 + 16;
+    if (balances && balances.length) H += 86 + 14;
+    if (noteLines.length) H += 22 + noteLines.length * 24 + 14;
+    H += 56 + pad;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = Math.ceil(H);
+    const ctx = canvas.getContext('2d');
+
+    // Pure white card background
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, W, canvas.height);
+
+    // Outer & inner official card border
+    ctx.strokeStyle = cHead;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(14, 14, W - 28, canvas.height - 28);
+    ctx.strokeStyle = cGold;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(21, 21, W - 42, canvas.height - 42);
+
+    let y = pad + 8;
+    // Top bar
+    ctx.fillStyle = cHead;
+    ctx.fillRect(pad, y, innerW, monochrome ? 4 : 7);
+    y += 18;
+
+    // Station title
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = cHead;
+    ctx.font = `800 30px ${font}`;
+    ctx.fillText(stName, W / 2, y + 26, innerW);
+    y += 36;
+
+    if (contact) {
+      ctx.fillStyle = cMuted;
+      ctx.font = `500 17px ${font}`;
+      ctx.fillText(contact, W / 2, y + 18, innerW);
+      y += 26;
+    }
+
+    y += 10;
+    // Kind & ref band
+    ctx.fillStyle = cSoft;
+    ctx.fillRect(pad, y, innerW, 54);
+    ctx.strokeStyle = cHead;
+    ctx.lineWidth = 1.8;
+    ctx.strokeRect(pad, y, innerW, 54);
+    ctx.fillStyle = cHead;
+    ctx.font = `800 24px ${font}`;
+    ctx.textAlign = 'right';
+    ctx.fillText(kindTitle, W - pad - 18, y + 35, innerW * 0.54);
+    ctx.fillStyle = cInk;
+    ctx.font = `700 18px ${font}`;
+    ctx.textAlign = 'left';
+    ctx.fillText(refLine, pad + 18, y + 34, innerW * 0.44);
+    y += 72;
+
+    // Key-value rows
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!monochrome && i % 2 === 1) {
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillRect(pad, y, innerW, 44);
+      }
+      ctx.strokeStyle = cLine;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad, y + 44);
+      ctx.lineTo(W - pad, y + 44);
+      ctx.stroke();
+
+      ctx.direction = 'rtl';
+      ctx.textAlign = 'right';
+      ctx.fillStyle = cMuted;
+      ctx.font = `600 19px ${font}`;
+      ctx.fillText(String(r.label || ''), W - pad - 14, y + 29, innerW * 0.46);
+
+      ctx.direction = r.ltr ? 'ltr' : 'rtl';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = monochrome ? '#000000' : (r.color || cInk);
+      ctx.font = `${r.bold ? '800' : '700'} ${r.large ? 22 : 19}px ${font}`;
+      ctx.fillText(String(r.value ?? '—'), pad + 14, y + 29, innerW * 0.52);
+      y += 44;
+    }
+
+    y += 18;
+    // Total band
+    const totalH = 22 + 28 + 48 + wordLines.length * 25 + 16;
+    if (monochrome) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(pad, y, innerW, totalH);
+      ctx.strokeStyle = '#000000';
+      ctx.lineWidth = 3.5;
+      ctx.strokeRect(pad, y, innerW, totalH);
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(pad + 6, y + 6, innerW - 12, totalH - 12);
+      ctx.fillStyle = '#000000';
+    } else {
+      ctx.fillStyle = cHead;
+      ctx.fillRect(pad, y, innerW, totalH);
+      ctx.fillStyle = '#ffffff';
+    }
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'center';
+    let ty = y + 34;
+    ctx.font = `700 20px ${font}`;
+    ctx.fillText(totalLabel, W / 2, ty, innerW - 36);
+    ty += 46;
+    ctx.font = `900 36px ${font}`;
+    ctx.fillText(totalValue, W / 2, ty, innerW - 36);
+    if (wordLines.length) {
+      ctx.font = `600 17px ${font}`;
+      ty += 12;
+      for (const wl of wordLines) {
+        ty += 24;
+        ctx.fillText(wl, W / 2, ty, innerW - 40);
+      }
+    }
+    y += totalH + 16;
+
+    // Optional balance strip (3 boxes)
+    if (balances && balances.length) {
+      const gap = 12;
+      const bw = (innerW - gap * (balances.length - 1)) / balances.length;
+      balances.forEach((bx, idx) => {
+        const x = W - pad - bw - idx * (bw + gap);
+        ctx.fillStyle = monochrome ? '#ffffff' : (bx.bg || '#f4f7fa');
+        ctx.fillRect(x, y, bw, 76);
+        ctx.strokeStyle = monochrome ? '#000000' : (bx.border || '#b8c7d6');
+        ctx.lineWidth = 1.6;
+        ctx.strokeRect(x, y, bw, 76);
+        ctx.textAlign = 'center';
+        ctx.direction = 'rtl';
+        ctx.fillStyle = cMuted;
+        ctx.font = `600 15px ${font}`;
+        ctx.fillText(bx.label, x + bw / 2, y + 28, bw - 14);
+        ctx.fillStyle = monochrome ? '#000000' : (bx.color || cInk);
+        ctx.font = `800 20px ${font}`;
+        ctx.fillText(bx.value, x + bw / 2, y + 58, bw - 14);
+      });
+      y += 90;
+    }
+
+    if (noteLines.length) {
+      const nh = 18 + noteLines.length * 24 + 8;
+      ctx.fillStyle = monochrome ? '#ffffff' : '#fffaf0';
+      ctx.fillRect(pad, y, innerW, nh);
+      ctx.strokeStyle = monochrome ? '#000000' : '#e0cc9b';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(pad, y, innerW, nh);
+      ctx.fillStyle = monochrome ? '#000000' : '#5e4410';
+      ctx.font = `600 16px ${font}`;
+      ctx.textAlign = 'center';
+      let ny = y + 26;
+      for (const nl of noteLines) {
+        ctx.fillText(nl, W / 2, ny, innerW - 28);
+        ny += 24;
+      }
+      y += nh + 12;
+    }
+
+    // Footer
+    ctx.strokeStyle = cLine;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(pad, y + 10);
+    ctx.lineTo(W - pad, y + 10);
+    ctx.stroke();
+    ctx.fillStyle = cMuted;
+    ctx.font = `500 14px ${font}`;
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'right';
+    ctx.fillText(stName, W - pad, y + 36, innerW * 0.55);
+    ctx.direction = 'ltr';
+    ctx.textAlign = 'left';
+    ctx.fillText(printedAt || nowStamp(), pad, y + 36, innerW * 0.42);
+
+    return canvas;
+  }
+
+  function renderInvoiceCardCanvas(b, c, settings, opts = {}) {
+    const printedAt = nowStamp();
+    const name = c?.name || b.customerName || '—';
+    const meterNo = b.meterNo || c?.meterNo || '—';
+    const accountNo = c?.accountNo || c?.legacyCode || b.accountNo || '—';
+    const invNo = b.invoiceNumber || String(b.id || '').slice(-5) || '—';
+    const cycleAr = cycleLabelAr(b.cycle);
+    const prev = Number(b.previous) || 0;
+    const curr = Number(b.current) || 0;
+    const units = Number(b.units) || Math.max(0, curr - prev);
+    const billAmt = Number(b.amount) || 0;
+    const arrears = b.arrears !== undefined
+      ? Math.max(0, Number(b.arrears) || 0)
+      : Math.max(0, (Number(c?.balance) || 0) - billAmt);
+    const totalDue = fromCents(cents(arrears) + cents(billAmt));
+
+    const rows = [
+      { label: 'المشترك', value: name, bold: true, large: true, color: '#0f2c44' },
+      { label: 'دورة الفوترة', value: cycleAr, bold: true },
+      { label: 'التاريخ', value: b.date || printedAt.slice(0, 10), ltr: true },
+      { label: 'رقم العداد', value: meterNo, ltr: true },
+      accountNo !== '—' ? { label: 'رقم الحساب', value: accountNo, ltr: true } : null,
+      { label: 'القراءة السابقة', value: numFmt(prev), ltr: true },
+      { label: 'القراءة الحالية', value: numFmt(curr), ltr: true },
+      { label: 'كمية الاستهلاك', value: `${numFmt(units)} kWh`, bold: true, ltr: true, color: '#0f2c44' },
+      { label: 'فاتورة الدورة', value: moneyFmt(billAmt), bold: true, color: '#0f2c44' },
+      { label: 'متأخرات سابقة', value: moneyFmt(arrears), color: arrears > 0 ? '#b42318' : '#536577' },
+    ].filter(Boolean);
+
+    return renderCleanVoucherCardCanvas({
+      kindTitle: 'فاتورة استهلاك كهرباء',
+      refLine: `رقم #${invNo}`,
+      accent: '#0f2c44',
+      rows,
+      totalLabel: 'إجمالي المبلغ المستحق للسداد',
+      totalValue: moneyFmt(totalDue),
+      totalWords: tafqeetMoney(totalDue),
+      note: settings?.note || '',
+      settings,
+      printedAt,
+      monochrome: Boolean(opts?.monochrome),
+    });
+  }
+
+  function renderReceiptCardCanvas(p, settings, opts = {}) {
+    const printedAt = nowStamp();
+    const isDisc = String(p?.method || '').trim() === 'خصم';
+    const before = Number(p.balanceBefore);
+    const after = Number(p.balanceAfter);
+    const hasBalances = Number.isFinite(before) && Number.isFinite(after);
+    const cCode = String(p.collectorCode || '').trim();
+    const cName = String(p.collectorName || '').trim();
+    const cGroup = ['1', '2', '3', '4'].includes(String(p.collectorGroup || '').trim())
+      ? String(p.collectorGroup).trim()
+      : '';
+    const collectorLabel = [cCode ? `[${cCode}]` : '', cName].filter(Boolean).join(' ');
+
+    const rows = [
+      { label: isDisc ? 'المشترك المستفيد' : 'استلمنا من المشترك', value: p.customerName || '—', bold: true, large: true, color: '#0f2c44' },
+      { label: isDisc ? 'تاريخ الخصم' : 'تاريخ التحصيل', value: p.date || printedAt.slice(0, 10), ltr: true },
+      { label: isDisc ? 'النوع' : 'طريقة الدفع', value: isDisc ? 'خصم إداري' : 'نقداً', bold: true },
+      cGroup ? { label: 'المجموعة', value: `مجموعة ${cGroup}` } : null,
+      collectorLabel ? { label: isDisc ? 'اعتمد بواسطة' : 'المحصّل', value: collectorLabel } : null,
+      isDisc && p.note ? { label: 'سبب الخصم', value: p.note } : null,
+    ].filter(Boolean);
+
+    const balances = hasBalances
+      ? [
+          { label: isDisc ? 'الرصيد قبل الخصم' : 'الرصيد قبل السداد', value: moneyFmt(before), bg: '#fafcfe', border: '#b8c7d6', color: '#0f2c44' },
+          { label: isDisc ? 'قيمة الخصم' : 'المبلغ المسدد', value: moneyFmt(p.amount), bg: '#edf8f3', border: '#56a884', color: '#0f7653' },
+          { label: 'الرصيد المتبقي', value: moneyFmt(after), bg: after > 0 ? '#fdf1f0' : '#edf8f3', border: after > 0 ? '#d88780' : '#56a884', color: after > 0 ? '#b42318' : '#0f7653' },
+        ]
+      : null;
+
+    return renderCleanVoucherCardCanvas({
+      kindTitle: isDisc ? 'إشعار خصم مالي' : 'سند قبض مالي',
+      refLine: `رقم ${p.receipt || p.id || '—'}`,
+      accent: isDisc ? '#0f2c44' : '#0f7653',
+      rows,
+      totalLabel: isDisc ? 'قيمة الخصم' : 'المبلغ المستلم',
+      totalValue: moneyFmt(p.amount),
+      totalWords: tafqeetMoney(p.amount),
+      balances,
+      note: settings?.note || 'شكراً لتعاونكم وسرعة سدادكم',
+      settings,
+      printedAt,
+      monochrome: Boolean(opts?.monochrome),
+    });
+  }
+
+  async function shareOrDownloadCanvas(canvas, fileName, title, captionText = '') {
+    if (!canvas) return false;
+    const safeName = String(fileName || 'voucher.png').replace(/[\/:*?"<>|]/g, '_');
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) return false;
+    try {
+      if (typeof File === 'function' && navigator.share && navigator.canShare) {
+        const file = new File([blob], safeName, { type: 'image/png' });
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({ title: title || safeName, text: captionText || undefined, files: [file] });
+          return true;
+        }
+      }
+    } catch (err) {
+      if (String(err?.name || '') === 'AbortError') return false;
+    }
+    if (global.AndroidApp && typeof global.AndroidApp.saveFile === 'function') {
+      const dataUrl = canvas.toDataURL('image/png');
+      global.AndroidApp.saveFile(safeName, 'image/png', dataUrl.split(',')[1] || '');
+      global.showToast?.('تم حفظ صورة البطاقة بنجاح');
+      return true;
+    }
+    const a = document.createElement('a');
+    const u = URL.createObjectURL(blob);
+    a.href = u;
+    a.download = safeName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 2000);
+    global.showToast?.('تم حفظ صورة البطاقة (PNG) — يمكنك إرسالها مباشرةً في واتساب');
+    return true;
+  }
+
   global.AlmunirPDF = {
     esc,
     numFmt,
     moneyFmt,
     cycleLabelAr,
     tafqeetMoney,
+    stripToolbarHTML,
     buildCustomerTimeline,
     buildInvoiceHTML,
     buildBatchInvoicesHTML,
@@ -783,5 +1157,8 @@
     buildCustomerStatementHTML,
     buildLedgerStatementHTML,
     buildTableReportHTML,
+    renderInvoiceCardCanvas,
+    renderReceiptCardCanvas,
+    shareOrDownloadCanvas,
   };
 })(window);

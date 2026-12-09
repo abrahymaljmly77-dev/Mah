@@ -3,7 +3,7 @@ import {
   getApps,
   getApp,
   deleteApp,
-} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
+} from './vendor/firebase/firebase-app.js';
 import {
   getAuth,
   GoogleAuthProvider,
@@ -23,13 +23,16 @@ import {
   getRedirectResult,
   onAuthStateChanged,
   signOut,
-} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
+} from './vendor/firebase/firebase-auth.js';
 import {
   getFirestore,
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
   memoryLocalCache,
+  setLogLevel,
+  enableNetwork,
+  disableNetwork,
   doc,
   collection,
   query,
@@ -44,7 +47,7 @@ import {
   onSnapshot,
   writeBatch,
   serverTimestamp,
-} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
+} from './vendor/firebase/firebase-firestore.js';
 
 const BOOTSTRAP_ADMIN_EMAIL = 'abrahymaljmly77@gmail.com';
 const PRIMARY_STATION_ID = 'almunir_main';
@@ -93,6 +96,8 @@ let isBusy = false;
 let isApplyingRemote = false;
 let activeStationId = '';
 let activeStationDoc = null;
+let autoPublishedBuild = 0;
+const UPD_MUTED_BUILD_KEY = 'almunir_upd_muted_build_v1';
 let pinnedSession = readPinnedSession();
 let isExplicitSignOut = false;
 let myRole = readCachedRole() || pinnedSession?.role || '';
@@ -140,6 +145,7 @@ let lastSyncAt = '';
 let statusMessage = '';
 let statusIsError = false;
 let syncState = 'idle'; // 'idle' | 'connecting' | 'syncing' | 'synced' | 'offline' | 'error'
+let firestoreNetworkDisabled = false;
 
 const $ = (id) => (typeof document !== 'undefined' ? document.getElementById(id) : null);
 
@@ -590,12 +596,65 @@ function isOfflineFirestoreError(err) {
   return (
     code === 'unavailable' ||
     code === 'deadline-exceeded' ||
+    msg.includes('offline-timeout') ||
     msg.includes('client is offline') ||
     msg.includes('could not reach cloud firestore backend') ||
     msg.includes('failed to get document because the client is offline') ||
     msg.includes('network error') ||
-    msg.includes('failed to fetch')
+    msg.includes('failed to fetch') ||
+    msg.includes('network request failed') ||
+    msg.includes('aborted')
   );
+}
+
+function withOfflineTimeout(promise, ms = 4500) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const offErr = new Error('offline-timeout');
+    offErr.code = 'unavailable';
+    return Promise.reject(offErr);
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const err = new Error('offline-timeout');
+      err.code = 'unavailable';
+      reject(err);
+    }, ms);
+    Promise.resolve(promise).then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function checkNetworkReachable(ms = 1800) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  if (typeof location !== 'undefined' && location.protocol === 'file:') return false;
+  try {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const tmr = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+    const res = await fetch('/version.json?probe=' + Date.now(), {
+      method: 'GET',
+      cache: 'no-store',
+      signal: ctrl ? ctrl.signal : undefined,
+    });
+    if (tmr) clearTimeout(tmr);
+    return Boolean(res && res.ok);
+  } catch {
+    return false;
+  }
 }
 
 function clearAutoReconnect() {
@@ -623,8 +682,25 @@ function scheduleAutoReconnect() {
   }, delayMs);
 }
 
+function setFirestoreNetworkOffline(offline) {
+  if (!db) return;
+  const wantOff = Boolean(offline);
+  if (wantOff === firestoreNetworkDisabled) return;
+  firestoreNetworkDisabled = wantOff;
+  try {
+    if (wantOff) {
+      disableNetwork(db).catch(() => {});
+    } else {
+      enableNetwork(db).catch(() => {});
+    }
+  } catch {}
+}
+
 function createResilientFirestore(app, databaseId) {
   const dbId = String(databaseId || '').trim();
+  try {
+    setLogLevel('silent');
+  } catch {}
   const transportOpts = {
     experimentalAutoDetectLongPolling: true,
     useFetchStreams: false,
@@ -1276,6 +1352,12 @@ function applyRemoteToApp() {
           c.balance = roundMoney((Number(c.balance) || 0) + (Number(op.deltaBalance) || 0));
         }
       }
+    } else if (op.action === 'phone_update' && op.customerPatch && typeof op.customerPatch.phone === 'string') {
+      const cid = toSafeDocId(op.customerId, 'c');
+      const c = custMap.get(cid);
+      if (c) {
+        c.phone = clampRawStr(op.customerPatch.phone, 60);
+      }
     }
   }
 
@@ -1457,12 +1539,12 @@ async function flushOfflineQueue() {
           if (cleanBill) {
             const billRef = doc(db, 'stations', sid, 'bills', cleanBill.id);
             // Idempotency: check if already uploaded before applying balance delta again
-            const billSnap = await getDoc(billRef).catch(() => null);
+            const billSnap = await withOfflineTimeout(getDoc(billRef), 4500).catch(() => null);
             if (!billSnap || !billSnap.exists()) {
               batch.set(billRef, { ...cleanBill, updatedAt: ts });
               const cid = toSafeDocId(item.customerId || item.bill.customerId, 'c');
               const custRef = doc(db, 'stations', sid, 'customers', cid);
-              const custSnap = await getDoc(custRef).catch(() => null);
+              const custSnap = await withOfflineTimeout(getDoc(custRef), 4500).catch(() => null);
               if (custSnap && custSnap.exists()) {
                 const liveBal = Number(custSnap.data()?.balance) || 0;
                 const nextBal = roundMoney(liveBal + (Number(item.deltaBalance) || 0));
@@ -1481,12 +1563,12 @@ async function flushOfflineQueue() {
           const cleanPay = sanitizePayment(item.payment, sid, uid);
           if (cleanPay) {
             const payRef = doc(db, 'stations', sid, 'payments', cleanPay.id);
-            const paySnap = await getDoc(payRef).catch(() => null);
+            const paySnap = await withOfflineTimeout(getDoc(payRef), 4500).catch(() => null);
             if (!paySnap || !paySnap.exists()) {
               batch.set(payRef, { ...cleanPay, updatedAt: ts });
               const cid = toSafeDocId(item.customerId || item.payment.customerId, 'c');
               const custRef = doc(db, 'stations', sid, 'customers', cid);
-              const custSnap = await getDoc(custRef).catch(() => null);
+              const custSnap = await withOfflineTimeout(getDoc(custRef), 4500).catch(() => null);
               if (custSnap && custSnap.exists()) {
                 const liveBal = Number(custSnap.data()?.balance) || 0;
                 const nextBal = roundMoney(liveBal + (Number(item.deltaBalance) || 0));
@@ -1497,6 +1579,17 @@ async function flushOfflineQueue() {
                 });
               }
             }
+          }
+        } else if (item.action === 'phone_update' && item.customerId && item.customerPatch) {
+          const cid = toSafeDocId(item.customerId, 'c');
+          const custRef = doc(db, 'stations', sid, 'customers', cid);
+          const custSnap = await withOfflineTimeout(getDoc(custRef), 4500).catch(() => null);
+          if (custSnap && custSnap.exists()) {
+            batch.update(custRef, {
+              phone: clampRawStr(item.customerPatch.phone ?? '', 60),
+              updatedAt: ts,
+              updatedBy: uid,
+            });
           }
         }
 
@@ -1509,12 +1602,13 @@ async function flushOfflineQueue() {
           }
         }
 
-        await batch.commit();
+        await withOfflineTimeout(batch.commit(), 8000);
         completedIds.add(item.queueId);
         uploadedCount++;
       } catch (err) {
         const code = String(err?.code || '');
-        if (code === 'unavailable' || String(err?.message || '').includes('offline')) {
+        if (isOfflineFirestoreError(err)) {
+          syncState = 'offline';
           break; // Stop flushing until network returns
         }
         try {
@@ -1542,6 +1636,12 @@ async function flushOfflineQueue() {
       syncState = 'synced';
       if (isCollector()) {
         toast(`تم رفع ${uploadedCount} ${uploadedCount === 1 ? 'عملية' : 'عمليات'} إلى المحطة بنجاح`);
+      }
+      if (typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync) {
+        window.AlmunirAppUpdater.checkOnSync(activeStationDoc, {
+          isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
+          autoApply: true,
+        }).catch(() => {});
       }
     }
     renderSyncUI();
@@ -1853,8 +1953,14 @@ async function pushLocalDiff(forceAll = false) {
     syncState = 'synced';
     setStatus(forceAll ? `تمت مزامنة ${ops.length} سجل مع السحابة بنجاح.` : '');
   } catch (err) {
-    syncState = 'error';
-    setStatus(friendlyErrorAr(err), true);
+    if (isOfflineFirestoreError(err)) {
+      syncState = 'offline';
+      setStatus('', false);
+      scheduleAutoReconnect();
+    } else {
+      syncState = 'error';
+      setStatus(friendlyErrorAr(err), true);
+    }
   } finally {
     pushInFlight = false;
     if (pushQueued) {
@@ -2032,13 +2138,14 @@ async function acceptInviteAtomic(invite, user) {
 }
 
 async function verifyMembership(stationId, user) {
+  const timeoutMs = hasValidPinnedSession() ? 4500 : 10000;
   try {
-    const mSnap = await getDoc(doc(db, 'stations', stationId, 'members', user.uid));
+    const mSnap = await withOfflineTimeout(getDoc(doc(db, 'stations', stationId, 'members', user.uid)), timeoutMs);
     if (mSnap.exists()) {
       return { status: 'ok', data: mSnap.data() };
     }
     if (isBootstrappedAdmin(user)) {
-      const stSnap = await getDoc(doc(db, 'stations', stationId));
+      const stSnap = await withOfflineTimeout(getDoc(doc(db, 'stations', stationId)), timeoutMs);
       if (stSnap.exists()) {
         return {
           status: 'ok',
@@ -2074,10 +2181,14 @@ async function connectToStation(stationId) {
 
   const check = await verifyMembership(stationId, currentUser);
   if (check.status === 'offline') {
-    // Keep pinned session & cached role intact during transient offline / weak network
+    // Keep pinned session & cached role intact during offline / weak network without alarms
+    if (hasValidPinnedSession() && pinnedSession.role && !myRole) {
+      setMyRole(pinnedSession.role);
+    }
     syncState = 'offline';
-    setStatus('تعذر التحقق من الخادم حالياً — الجلسة المثبّتة محفوظة وستُستأنف المزامنة تلقائياً عند عودة الشبكة.');
+    setStatus('', false);
     renderSyncUI();
+    scheduleAutoReconnect();
     return;
   }
 
@@ -2209,16 +2320,24 @@ async function connectToStation(stationId) {
         initialLoadFlags.station = true;
         applyRemoteToApp();
         renderSyncUI();
-        if (typeof window !== 'undefined' && window.AlmunirAppUpdater?.evaluateCloudUpdate) {
+        if (typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync) {
+          window.AlmunirAppUpdater.checkOnSync(activeStationDoc, {
+            isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
+            autoApply: true,
+          }).catch(() => {});
+        } else if (typeof window !== 'undefined' && window.AlmunirAppUpdater?.evaluateCloudUpdate) {
           window.AlmunirAppUpdater.evaluateCloudUpdate(activeStationDoc, {
             isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
           });
+        }
+        if (!snap.metadata?.fromCache) {
+          autoPublishLatestVersionIfOwner().catch(() => {});
         }
       },
       (err) => {
         if (isOfflineFirestoreError(err)) {
           syncState = 'offline';
-          setStatus('تم فقدان الاتصال مؤقتاً — ستُستأنف المزامنة تلقائياً فور عودة الإنترنت.', false);
+          setStatus('', false);
           scheduleAutoReconnect();
           return;
         }
@@ -2266,7 +2385,7 @@ async function connectToStation(stationId) {
         (err) => {
           if (isOfflineFirestoreError(err)) {
             syncState = 'offline';
-            setStatus('تم فقدان الاتصال مؤقتاً — ستُستأنف المزامنة تلقائياً فور عودة الإنترنت.', false);
+            setStatus('', false);
             scheduleAutoReconnect();
             return;
           }
@@ -2322,6 +2441,11 @@ async function connectToStation(stationId) {
           renderSyncUI();
         },
         (err) => {
+          if (isOfflineFirestoreError(err)) {
+            syncState = 'offline';
+            scheduleAutoReconnect();
+            return;
+          }
           try {
             handleFirestoreError(err, OperationType.GET, `stations/${sid}/members/${uid}`);
           } catch {
@@ -2395,6 +2519,11 @@ async function connectToStation(stationId) {
           if (typeof window.AlmunirOwnerReports?.render === 'function') window.AlmunirOwnerReports.render();
         },
         (err) => {
+          if (isOfflineFirestoreError(err)) {
+            syncState = 'offline';
+            scheduleAutoReconnect();
+            return;
+          }
           try {
             handleFirestoreError(err, OperationType.LIST, `stations/${sid}/members`);
           } catch {
@@ -2440,6 +2569,7 @@ function attachAdminListenersIfAllowed(sid) {
       renderSyncUI();
     },
     (err) => {
+      if (isOfflineFirestoreError(err)) return;
       try {
         handleFirestoreError(err, OperationType.LIST, `stations/${sid}/invites`);
       } catch {
@@ -2485,6 +2615,7 @@ function attachAdminListenersIfAllowed(sid) {
       renderActivityUI();
     },
     (err) => {
+      if (isOfflineFirestoreError(err)) return;
       try {
         handleFirestoreError(err, OperationType.LIST, `stations/${sid}/activity`);
       } catch {
@@ -2523,18 +2654,38 @@ async function handleSignedInUser(user) {
   if (!isAuthorizedAuthUser(user)) {
     syncState = 'error';
     loginGateDismissed = false;
-    unauthGateMessage = 'بريد هذا الحساب غير مؤكد. استخدم حساب Google موثّقاً أو حساب كلمة السر المعتمد من المالك.';
+    unauthGateMessage = 'بريد هذا الحساب غير مؤكد. استخدم حساباً موثّقاً أو حساب كلمة السر المعتمد من المالك.';
     setStatus(unauthGateMessage, true);
     renderSyncUI();
     return;
   }
   unauthGateMessage = '';
 
+  const hasPinnedForUser = Boolean(
+    hasValidPinnedSession() &&
+    (!pinnedSession.uid || pinnedSession.uid === user.uid || pinnedSession.email === authEmailLower(user))
+  );
+  if (hasPinnedForUser) {
+    myAssignedGroup = normalizeGroupCode(pinnedSession.assignedGroup);
+    myCollectorCode = normalizeCollectorCode(pinnedSession.collectorCode);
+    if (!myRole || myRole !== pinnedSession.role) {
+      setMyRole(pinnedSession.role);
+    }
+  }
+
+  const netTimeoutMs = hasPinnedForUser ? 4500 : 12000;
   syncState = 'connecting';
   pendingInvitesDetected = [];
-  setStatus('جارٍ التحقق من الصلاحيات وربط المحطة…');
+  setStatus(hasPinnedForUser ? '' : 'جارٍ التحقق من الصلاحيات وربط المحطة…', false);
 
   try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false && hasPinnedForUser) {
+      syncState = 'offline';
+      setStatus('', false);
+      renderSyncUI();
+      return;
+    }
+
     const urlStation = getStationParamFromUrl() || readPendingStationParam();
     let localSavedId = '';
     try {
@@ -2567,7 +2718,7 @@ async function handleSignedInUser(user) {
 
       if (matchedStation) {
         try {
-          await loadUserStations(user);
+          await withOfflineTimeout(loadUserStations(user), netTimeoutMs);
         } catch {
           // first login — link doc will be created inside connectToStation
         }
@@ -2578,10 +2729,11 @@ async function handleSignedInUser(user) {
         return;
       }
 
-      if (sawOffline && pinnedSession?.stationId) {
+      if (sawOffline && hasPinnedForUser) {
         syncState = 'offline';
-        setStatus('تم الاحتفاظ بتسجيل الدخول المثبّت — ستتم المزامنة فور عودة الإنترنت.', false);
+        setStatus('', false);
         renderSyncUI();
+        scheduleAutoReconnect();
         return;
       }
 
@@ -2606,8 +2758,8 @@ async function handleSignedInUser(user) {
       return;
     }
 
-    const profileActiveId = await upsertUserProfile(user);
-    await loadUserStations(user);
+    const profileActiveId = await withOfflineTimeout(upsertUserProfile(user), netTimeoutMs);
+    await withOfflineTimeout(loadUserStations(user), netTimeoutMs);
 
     const candidates = new Set();
     if (urlStation) candidates.add(urlStation);
@@ -2618,12 +2770,12 @@ async function handleSignedInUser(user) {
     for (const sid of candidates) {
       const alreadyMember = userStations.some((s) => s.stationId === sid);
       if (alreadyMember) continue;
-      const inv = await probePendingInvite(sid, user);
+      const inv = await withOfflineTimeout(probePendingInvite(sid, user), netTimeoutMs).catch(() => null);
       if (inv) {
         try {
-          await acceptInviteAtomic(inv, user);
+          await withOfflineTimeout(acceptInviteAtomic(inv, user), netTimeoutMs);
           autoJoinedStationId = sid;
-          await loadUserStations(user);
+          await withOfflineTimeout(loadUserStations(user), netTimeoutMs);
           toast(`تم قبول الدعوة وتثبيت الدخول لمحطة «${inv.stationName || sid}» (${roleShortAr(inv.role)})`);
         } catch (accErr) {
           pendingInvitesDetected.push(inv);
@@ -2633,7 +2785,7 @@ async function handleSignedInUser(user) {
     }
 
     if (user.emailVerified && userStations.length === 0) {
-      const ownedStations = await loadOwnedStations(user);
+      const ownedStations = await withOfflineTimeout(loadOwnedStations(user), netTimeoutMs);
       if (ownedStations.length) {
         for (const st of ownedStations) {
           if (!userStations.some((s) => s.stationId === st.stationId)) {
@@ -2651,6 +2803,13 @@ async function handleSignedInUser(user) {
       const m = await verifyMembership(PRIMARY_STATION_ID, user);
       primaryCheckStatus = m.status;
       if (m.status === 'ok' && m.data) autoJoinedStationId = PRIMARY_STATION_ID;
+      if (m.status === 'offline' && hasPinnedForUser) {
+        syncState = 'offline';
+        setStatus('', false);
+        renderSyncUI();
+        scheduleAutoReconnect();
+        return;
+      }
     }
 
     const pickOrder = [
@@ -2728,15 +2887,10 @@ async function handleSignedInUser(user) {
       renderSyncUI();
     }
   } catch (err) {
-    // Keep pinned session alive if offline / network issue occurs
-    const offlineNow = isOfflineFirestoreError(err);
+    // Keep pinned session alive seamlessly if offline / lie-fi occurs without showing scary warnings
+    const offlineNow = isOfflineFirestoreError(err) || hasPinnedForUser;
     syncState = offlineNow ? 'offline' : 'error';
-    setStatus(
-      offlineNow
-        ? 'تم الاحتفاظ بتسجيل الدخول والبيانات محلياً — ستتم المزامنة تلقائياً فور توفر الاتصال.'
-        : friendlyErrorAr(err),
-      !offlineNow
-    );
+    setStatus(offlineNow ? '' : friendlyErrorAr(err), !offlineNow);
     renderSyncUI();
     if (offlineNow) {
       scheduleAutoReconnect();
@@ -2776,16 +2930,16 @@ function buildGoogleErrorHelpHtml(code) {
   }
   if (code === 'auth/operation-not-allowed') {
     return `<div style="background:#fff8eb;border:1px solid #f0c36d;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.7;color:#5c3d00">
-      <div>مزوّد <b>Google</b> غير مفعّل في مشروع Firebase. فعّله من لوحة التحكم ثم أعد المحاولة:</div>
+      <div>مزوّد الدخول غير مفعّل في مشروع Firebase. فعّله من لوحة التحكم ثم أعد المحاولة:</div>
       <div class="actions" style="margin-top:6px">
-        <a href="${FIREBASE_AUTH_PROVIDERS_URL}" target="_blank" rel="noopener noreferrer" class="btn-like small" style="background:#0f2c44;color:#fff">تفعيل Google في Firebase</a>
+        <a href="${FIREBASE_AUTH_PROVIDERS_URL}" target="_blank" rel="noopener noreferrer" class="btn-like small" style="background:#0f2c44;color:#fff">فتح الإعدادات</a>
       </div>
     </div>`;
   }
   if (code === 'auth/webview-disallowed') {
     const shareUrl = 'https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main';
     return `<div style="background:#f4f8fb;border:1px solid #b6c6d6;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.7;color:#1e3a52">
-      <div>سياسة Google تمنع تسجيل الدخول بحساب Google داخل نافذة WebView المضمّنة. افتح التطبيق عبر <b>Chrome</b> (أو حزمة <b>PWABuilder</b>) أو استخدم الدخول باسم المستخدم وكلمة السر.</div>
+      <div>استخدم الدخول باسم المستخدم وكلمة المرور أو افتح الرابط في المتصفح:</div>
       <div class="actions" style="margin-top:6px">
         <a href="${shareUrl}" target="_blank" rel="noopener noreferrer" class="btn-like small good">فتح في المتصفح</a>
       </div>
@@ -2796,7 +2950,7 @@ function buildGoogleErrorHelpHtml(code) {
       ? location.href
       : 'https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main';
     return `<div style="background:#f4f8fb;border:1px solid #b6c6d6;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.7;color:#1e3a52">
-      <div>المتصفح منع النافذة المنبثقة داخل المعاينة. افتح التطبيق في تبويب مستقل ثم اضغط دخول بحساب Google:</div>
+      <div>المتصفح منع النافذة المنبثقة داخل المعاينة. افتح التطبيق في تبويب مستقل:</div>
       <div class="actions" style="margin-top:6px">
         <a href="${escHtml(curUrl)}" target="_blank" rel="noopener noreferrer" class="btn-like small good">فتح في تبويب جديد</a>
       </div>
@@ -2821,11 +2975,11 @@ async function signIn(options = {}) {
     return;
   }
   if (typeof location !== 'undefined' && !/^https?:$/i.test(location.protocol)) {
-    reportGoogleAuthMsg('تسجيل الدخول بحساب Google يتطلب فتح التطبيق عبر رابط ويب (HTTPS).', true);
+    reportGoogleAuthMsg('تسجيل الدخول يتطلب فتح التطبيق عبر رابط ويب (HTTPS).', true);
     return;
   }
   if (isAndroidWebView()) {
-    reportGoogleAuthMsg('لا يسمح Google بتسجيل الدخول داخل WebView مباشرة. افتح التطبيق في Chrome أو استخدم اسم المستخدم وكلمة السر.', true, 'auth/webview-disallowed');
+    reportGoogleAuthMsg('استخدم الاسم وكلمة المرور لتسجيل الدخول.', true, 'auth/webview-disallowed');
     return;
   }
   const urlSt = getStationParamFromUrl();
@@ -2833,15 +2987,15 @@ async function signIn(options = {}) {
 
   await ensureInitialized();
   if (!auth || !googleProvider) {
-    reportGoogleAuthMsg('تعذر تهيئة خدمة تسجيل الدخول بحساب Google. تحقق من الاتصال ثم أعد المحاولة.', true);
+    reportGoogleAuthMsg('تعذر تهيئة خدمة تسجيل الدخول. تحقق من الاتصال ثم أعد المحاولة.', true);
     return;
   }
 
   await ensureAuthPersistence();
   isSigningIn = true;
   renderSyncUI();
-  setStatus('جارٍ فتح نافذة تسجيل الدخول بحساب Google…');
-  setLoginGateMessage('جارٍ فتح نافذة تسجيل الدخول بحساب Google…', false, false);
+  setStatus('جارٍ فتح نافذة تسجيل الدخول…');
+  setLoginGateMessage('جارٍ فتح نافذة تسجيل الدخول…', false, false);
 
   try {
     const rememberedEmail = readLastEmail();
@@ -2855,31 +3009,31 @@ async function signIn(options = {}) {
     const code = err?.code || '';
     if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') {
       if (!isEmbeddedIframe()) {
-        setStatus('تم حظر النافذة المنبثقة. جارٍ التحويل لتسجيل الدخول بحساب Google…');
-        setLoginGateMessage('تم حظر النافذة المنبثقة. جارٍ التحويل لتسجيل الدخول بحساب Google…', false, false);
+        setStatus('تم حظر النافذة المنبثقة. جارٍ التحويل لتسجيل الدخول…');
+        setLoginGateMessage('تم حظر النافذة المنبثقة. جارٍ التحويل لتسجيل الدخول…', false, false);
         try {
           await signInWithRedirect(auth, googleProvider);
           return;
         } catch (rErr) {
           const rCode = rErr?.code || '';
-          reportGoogleAuthMsg(rErr?.message || 'تعذر تسجيل الدخول بحساب Google.', true, rCode);
+          reportGoogleAuthMsg(rErr?.message || 'تعذر تسجيل الدخول.', true, rCode);
         }
       } else {
-        reportGoogleAuthMsg('المتصفح منع النافذة المنبثقة داخل المعاينة. افتح التطبيق في تبويب مستقل ثم سجّل الدخول بحساب Google.', true, 'auth/iframe-popup-blocked');
+        reportGoogleAuthMsg('المتصفح منع النافذة المنبثقة داخل المعاينة.', true, 'auth/iframe-popup-blocked');
       }
     } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
       setStatus('تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية.', false);
       setLoginGateMessage('تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية.', false, false);
     } else if (code === 'auth/unauthorized-domain') {
-      reportGoogleAuthMsg('هذا النطاق غير مضاف في النطاقات المصرح بها لحساب Google في Firebase.', true, 'auth/unauthorized-domain');
+      reportGoogleAuthMsg('هذا النطاق غير مضاف في النطاقات المصرح بها في Firebase.', true, 'auth/unauthorized-domain');
     } else if (code === 'auth/operation-not-allowed') {
-      reportGoogleAuthMsg('خيار الدخول بحساب Google غير مفعّل في لوحة تحكم Firebase.', true, 'auth/operation-not-allowed');
+      reportGoogleAuthMsg('خيار الدخول غير مفعّل في لوحة تحكم Firebase.', true, 'auth/operation-not-allowed');
     } else if (code === 'auth/network-request-failed') {
-      reportGoogleAuthMsg('تعذر الاتصال بخوادم Google. تحقق من الإنترنت ثم أعد المحاولة.', true);
+      reportGoogleAuthMsg('تعذر الاتصال بالخادم. تحقق من الإنترنت ثم أعد المحاولة.', true);
     } else if (code === 'auth/user-disabled') {
       reportGoogleAuthMsg('تم تعطيل هذا الحساب. تواصل مع إدارة المحطة.', true);
     } else {
-      reportGoogleAuthMsg(err?.message || 'تعذر تسجيل الدخول بحساب Google.', true);
+      reportGoogleAuthMsg(err?.message || 'تعذر تسجيل الدخول.', true);
     }
   } finally {
     isSigningIn = false;
@@ -2913,29 +3067,24 @@ function hasValidPinnedSession() {
 
 function isAccessGranted() {
   const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const pinnedOk = hasValidPinnedSession() && !isExplicitSignOut;
   if (currentUser) {
     if (isAuthorizedAuthUser(currentUser) && activeStationId && VALID_ROLES.has(myRole)) {
       return true;
     }
     if (
-      syncState === 'connecting' &&
-      hasValidPinnedSession() &&
-      pinnedSession.uid === currentUser.uid
-    ) {
-      return true;
-    }
-    if (
-      offlineNow &&
-      hasValidPinnedSession() &&
-      pinnedSession.uid === currentUser.uid &&
-      !isExplicitSignOut
+      pinnedOk &&
+      (!pinnedSession.uid || pinnedSession.uid === currentUser.uid || pinnedSession.email === authEmailLower(currentUser)) &&
+      (syncState === 'connecting' || syncState === 'offline' || syncState === 'error' || offlineNow)
     ) {
       return true;
     }
     return false;
   }
-  if (!authStateResolved && hasValidPinnedSession()) return true;
-  if (offlineNow && hasValidPinnedSession() && !isExplicitSignOut) return true;
+  if (!authStateResolved && pinnedOk) return true;
+  if (pinnedOk && (offlineNow || syncState === 'offline' || syncState === 'error' || syncState === 'connecting')) {
+    return true;
+  }
   return false;
 }
 
@@ -2979,22 +3128,12 @@ function renderUnifiedLoginGate() {
   }
 
   const wvHint = $('lgWebViewHint');
-  if (wvHint) wvHint.style.display = isAndroidWebView() ? 'block' : 'none';
+  if (wvHint) wvHint.style.display = 'none';
 
   const uIn = $('lgStaffUser');
   if (uIn && !uIn.value) {
     const lastStaff = readLastStaffName();
     if (lastStaff) uIn.value = lastStaff;
-  }
-
-  const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
-  const statusEl = $('lgStatusMsg');
-  if (offlineNow && statusEl && !statusEl.textContent) {
-    setLoginGateMessage(
-      'يتطلب استخدام التطبيق تسجيل الدخول أولاً — اتصل بالإنترنت لإتمام أول تسجيل دخول، وبعدها يبقى الدخول مثبّتاً حتى بدون إنترنت.',
-      true,
-      false
-    );
   }
 }
 
@@ -3165,7 +3304,7 @@ async function sendOwnerPasswordReset(explicitEmail = '') {
       setLoginGateMessage(msg, true, true);
       setStatus(msg, true);
     } else if (code === 'auth/user-not-found') {
-      const msg = `لم يُنشأ حساب للبريد ${targetEmail} بعد — سجّل الدخول مرة واحدة بحساب Google من المتصفح ثم عيّن كلمة سر المالك من الضبط.`;
+      const msg = `لم يُنشأ حساب للبريد ${targetEmail} بعد.`;
       setLoginGateMessage(msg, true, false);
       setStatus(msg, true);
     } else if (code === 'auth/too-many-requests') {
@@ -3234,7 +3373,7 @@ async function setOwnerPassword() {
       setStatus('فعّل مزوّد البريد وكلمة السر (Email/Password) في Firebase أولاً.', true);
       openEmailProviderHelpModal();
     } else if (code === 'auth/requires-recent-login') {
-      setStatus('لدواعي الأمان: اضغط «إرسال رابط تعيين للبريد» بالأسفل، أو أعد تسجيل الدخول بحساب Google ثم احفظ كلمة السر.', true);
+      setStatus('لدواعي الأمان: اضغط «إرسال رابط تعيين للبريد» بالأسفل ثم أعد المحاولة.', true);
     } else if (code === 'auth/weak-password') {
       setStatus('كلمة السر ضعيفة — استخدم 6 أحرف وأرقام على الأقل.', true);
     } else {
@@ -3244,6 +3383,195 @@ async function setOwnerPassword() {
     isBusy = false;
     renderSyncUI();
   }
+}
+
+function getMutedAutoPublishBuild() {
+  try {
+    return Number.parseInt(localStorage.getItem(UPD_MUTED_BUILD_KEY) || '0', 10) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function setMutedAutoPublishBuild(buildNum) {
+  try {
+    if (buildNum > 0) localStorage.setItem(UPD_MUTED_BUILD_KEY, String(buildNum));
+    else localStorage.removeItem(UPD_MUTED_BUILD_KEY);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function resolveBroadcastUpdateUrl(preferredUrl = '') {
+  const defaultUrl =
+    window.AlmunirAppUpdater?.getDefaultUpdateUrl?.() ||
+    window.ALMUNIR_DEFAULT_UPDATE_URL ||
+    'https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main';
+  const cand = String(preferredUrl || '').trim();
+  if (cand && cand.length <= 500 && /^https:\/\/[^\s<>"']+$/.test(cand)) {
+    if (cand.includes('ais-dev-')) return defaultUrl;
+    return cand;
+  }
+  return defaultUrl;
+}
+
+async function autoPublishLatestVersionIfOwner() {
+  if (!db || !currentUser || !activeStationId || !activeStationDoc) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  if (!isBootstrappedAdmin(currentUser) && myRole !== 'owner') return false;
+
+  const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.6').trim();
+  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 42), 10);
+  const pubBuild = Number(activeStationDoc.appLatestBuild) || 0;
+
+  if (!curVer || curVer.length > 32 || !/^[0-9a-zA-Z._\-]+$/.test(curVer)) return false;
+  if (!Number.isInteger(curBuild) || curBuild < 1 || curBuild > 1000000) return false;
+  if (curBuild <= pubBuild) return false;
+  if (autoPublishedBuild === curBuild) return false;
+  if (getMutedAutoPublishBuild() === curBuild) return false;
+
+  const updUrl = resolveBroadcastUpdateUrl(activeStationDoc.appUpdateUrl);
+  if (!updUrl || updUrl.length > 500 || !/^https:\/\/[^\s<>"']+$/.test(updUrl)) return false;
+
+  const defaultNotes = clampRawStr(
+    window.ALMUNIR_APP_NOTES ||
+      'إزالة أزرار التثبيت والمزامنة ورمز المحطة للمتحصلين، إتاحة تعديل هاتف المشتركين، دمج التحصيل وتقارير المتحصلين بالإجماليات، وتقسيم دفتر الحسابات إلى دائن ومدين.',
+    400
+  );
+
+  autoPublishedBuild = curBuild;
+  try {
+    await updateDoc(doc(db, 'stations', activeStationId), {
+      appLatestVersion: curVer,
+      appLatestBuild: curBuild,
+      appUpdateUrl: updUrl,
+      appUpdateNotes: defaultNotes,
+      appUpdateMandatory: Boolean(activeStationDoc.appUpdateMandatory),
+      appUpdatePublishedAt: new Date().toISOString().slice(0, 19) + 'Z',
+      updatedAt: serverTimestamp(),
+      updatedBy: currentUser.uid,
+    });
+    toast(`تم إرسال إشعار التحديث v${curVer} تلقائياً لجميع هواتف المتحصلين`);
+    return true;
+  } catch (err) {
+    autoPublishedBuild = 0;
+    console.warn('Auto update broadcast skipped:', err?.message || err);
+    return false;
+  }
+}
+
+async function publishCurrentVersionNow() {
+  if (isBusy || !db || !currentUser || !activeStationId) {
+    setStatus('سجّل الدخول واربط المحطة أولاً.', true);
+    return;
+  }
+  if (!isBootstrappedAdmin(currentUser) && myRole !== 'owner') {
+    setStatus('نشر تحديثات التطبيق متاح للمالك فقط.', true);
+    return;
+  }
+  const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.6').trim();
+  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 42), 10);
+  const typedUrl = String($('csUpdUrl')?.value || '').trim();
+  const updUrl = resolveBroadcastUpdateUrl(typedUrl || activeStationDoc?.appUpdateUrl);
+  const typedNotes = clampRawStr($('csUpdNotes')?.value || '', 400);
+  const notes =
+    typedNotes ||
+    clampRawStr(
+      window.ALMUNIR_APP_NOTES ||
+        'إزالة أزرار التثبيت والمزامنة ورمز المحطة للمتحصلين، إتاحة تعديل هاتف المشتركين، دمج التحصيل وتقارير المتحصلين بالإجماليات، وتقسيم دفتر الحسابات إلى دائن ومدين.',
+      400
+    );
+  const mandatory = Boolean($('csUpdMandatory')?.checked);
+
+  if ($('csUpdVer')) $('csUpdVer').value = curVer;
+  if ($('csUpdBuild')) $('csUpdBuild').value = String(curBuild);
+  if ($('csUpdUrl')) $('csUpdUrl').value = updUrl;
+  if ($('csUpdNotes')) $('csUpdNotes').value = notes;
+
+  setMutedAutoPublishBuild(0);
+  autoPublishedBuild = curBuild;
+  isBusy = true;
+  setStatus(`جارٍ إرسال إشعار الإصدار v${curVer} (${curBuild}) إلى جميع هواتف المتحصلين…`);
+  try {
+    await updateDoc(doc(db, 'stations', activeStationId), {
+      appLatestVersion: curVer,
+      appLatestBuild: curBuild,
+      appUpdateUrl: updUrl,
+      appUpdateNotes: notes,
+      appUpdateMandatory: mandatory,
+      appUpdatePublishedAt: new Date().toISOString().slice(0, 19) + 'Z',
+      updatedAt: serverTimestamp(),
+      updatedBy: currentUser.uid,
+    });
+    setStatus(`تم تفعيل التحديث v${curVer} (${curBuild}) — سيظهر تلقائياً على كل هاتف عند المزامنة.`);
+    toast(`تم إشعار جميع الهواتف بتحديث v${curVer}`);
+  } catch (err) {
+    autoPublishedBuild = 0;
+    setStatus(friendlyErrorAr(err), true);
+    handleFirestoreError(err, OperationType.UPDATE, `stations/${activeStationId}`);
+  } finally {
+    isBusy = false;
+    renderSyncUI();
+  }
+}
+
+function getCollectorUpdateShareMessage() {
+  const stName = String(activeStationDoc?.name || 'محطة المنير').trim();
+  const curVer = String(activeStationDoc?.appLatestVersion || window.ALMUNIR_APP_VERSION || '2.15.6').trim();
+  const updUrl = resolveBroadcastUpdateUrl(
+    $('csUpdUrl')?.value || activeStationDoc?.appUpdateUrl || $('csActiveUpdateLinkInput')?.value
+  );
+  return [
+    `🔔 تحديث جديد لبرنامج ${stName} (الإصدار v${curVer})`,
+    '',
+    'للحصول على آخر تحديث وتشغيل التحديث التلقائي مستقبلاً:',
+    `1) افتح الرابط التالي في متصفح Chrome:`,
+    updUrl,
+    '2) سجّل الدخول بنفس حسابك (بياناتك محفوظة في السحابة).',
+    '3) اضغط قائمة المتصفح (⋮) ثم «إضافة إلى الشاشة الرئيسية» لتصلك كل التحديثات القادمة تلقائياً.',
+  ].join('\n');
+}
+
+function getCollectorUpdateWhatsAppHref() {
+  return `https://wa.me/?text=${encodeURIComponent(getCollectorUpdateShareMessage())}`;
+}
+
+async function copyCollectorUpdateMessage() {
+  const msg = getCollectorUpdateShareMessage();
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(msg);
+      toast('تم نسخ رسالة التحديث — ألصقها في مجموعة المتحصلين');
+      return;
+    }
+  } catch {
+    // fallback below
+  }
+  const ta = document.createElement('textarea');
+  ta.value = msg;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand('copy');
+    toast('تم نسخ رسالة التحديث');
+  } catch {
+    toast('تعذر النسخ التلقائي — انسخ الرابط من الحقل');
+  }
+  ta.remove();
+}
+
+async function shareCollectorUpdateWhatsApp() {
+  const href = getCollectorUpdateWhatsAppHref();
+  const a = document.createElement('a');
+  a.href = href;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
 async function publishAppUpdate() {
@@ -3260,17 +3588,19 @@ async function publishAppUpdate() {
 
   const ver = String(verEl?.value || '').trim();
   const buildNum = Number.parseInt(String(buildEl?.value || '').trim(), 10);
-  const updUrl = String(urlEl?.value || '').trim();
+  const defaultUrl = window.AlmunirAppUpdater?.getDefaultUpdateUrl?.() || window.ALMUNIR_DEFAULT_UPDATE_URL || '';
+  const updUrl = String(urlEl?.value || '').trim() || defaultUrl;
+  if (urlEl && !urlEl.value.trim() && updUrl) urlEl.value = updUrl;
   const notes = clampRawStr(notesEl?.value || '', 400);
   const mandatory = Boolean(mandEl?.checked);
 
   if (!ver || ver.length > 32 || !/^[0-9a-zA-Z._\-]+$/.test(ver)) {
-    setStatus('أدخل رقم إصدار صحيح (مثل: 3.0.0 — أحرف إنجليزية وأرقام ونقاط فقط).', true);
+    setStatus('أدخل رقم إصدار صحيح (مثل: 2.16.0 — أحرف إنجليزية وأرقام ونقاط فقط).', true);
     verEl?.focus();
     return;
   }
   if (!Number.isInteger(buildNum) || buildNum < 1 || buildNum > 1000000) {
-    setStatus('أدخل رقم بناء صحيح أكبر من 0 (مثلاً 30).', true);
+    setStatus('أدخل رقم بناء صحيح أكبر من 0 (مثلاً 36).', true);
     buildEl?.focus();
     return;
   }
@@ -3280,6 +3610,8 @@ async function publishAppUpdate() {
     return;
   }
 
+  setMutedAutoPublishBuild(0);
+  autoPublishedBuild = buildNum;
   isBusy = true;
   setStatus('جارٍ نشر التحديث وإشعار جميع الهواتف المتصلة…');
   try {
@@ -3310,6 +3642,9 @@ async function clearAppUpdate() {
     setStatus('إيقاف إشعار التحديث متاح للمالك فقط.', true);
     return;
   }
+  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 42), 10) || 42;
+  autoPublishedBuild = curBuild;
+  setMutedAutoPublishBuild(curBuild);
   isBusy = true;
   setStatus('جارٍ إيقاف إشعار التحديث على الهواتف…');
   try {
@@ -3364,9 +3699,9 @@ async function checkAppUpdateNow() {
     }
   }
   if (!foundCloud && window.AlmunirAppUpdater?.checkWebVersion) {
-    const foundWeb = await window.AlmunirAppUpdater.checkWebVersion(true);
+    const foundWeb = await window.AlmunirAppUpdater.checkWebVersion(true, { onSync: true, autoApply: false });
     if (!foundWeb) {
-      const curVer = window.ALMUNIR_APP_VERSION || '2.10.0';
+      const curVer = window.ALMUNIR_APP_VERSION || '2.15.6';
       toast(`تطبيقك محدّث على آخر إصدار (${curVer})`);
     }
   }
@@ -4116,7 +4451,7 @@ async function copyJoinLink() {
   if (typeof window.openModal === 'function') {
     window.openModal(
       'رابط الربط للهاتف الآخر',
-      `<div class="notice">انسخ هذا الرابط وافتحه من الهاتف الآخر ثم سجّل الدخول بحساب Google المضاف:</div>
+      `<div class="notice">انسخ هذا الرابط وافتحه من الهاتف الآخر ثم سجّل الدخول:</div>
        <input type="text" readonly value="${escHtml(link)}" onclick="this.select()" style="direction:ltr;text-align:left;margin-bottom:8px">
        <div class="muted" style="margin-bottom:10px">رمز المحطة اليدوي: <b class="num">${escHtml(activeStationId)}</b></div>
        <div class="actions"><button type="button" class="secondary" onclick="closeModal()">إغلاق</button></div>`
@@ -4132,7 +4467,7 @@ async function shareJoinLink() {
     try {
       await navigator.share({
         title: `المنير — ${activeStationDoc?.name || 'مشاركة المحطة'}`,
-        text: `افتح الرابط وسجّل الدخول بحساب Google المضاف للمزامنة مع المحطة (الرمز: ${activeStationId})`,
+        text: `افتح الرابط وسجّل الدخول للمزامنة مع المحطة (الرمز: ${activeStationId})`,
         url: link,
       });
       return;
@@ -4149,6 +4484,26 @@ async function pushAllLocalNow() {
     return;
   }
   await pushLocalDiff(true);
+  // Automatically check & apply/prompt app update as soon as sync completes
+  if (db && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+    try {
+      const snap = await getDocFromServer(doc(db, 'stations', activeStationId));
+      if (snap.exists()) {
+        activeStationDoc = snap.data();
+        autoPublishLatestVersionIfOwner().catch(() => {});
+      }
+    } catch {
+      // ignore fetch issue and check web/cached version
+    }
+    if (window.AlmunirAppUpdater?.checkOnSync) {
+      await window.AlmunirAppUpdater.checkOnSync(activeStationDoc, {
+        isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
+        manual: true,
+        forceShow: true,
+        autoApply: true,
+      }).catch(() => {});
+    }
+  }
 }
 
 function openPanel(subTab = 'sync') {
@@ -4163,9 +4518,14 @@ function openPanel(subTab = 'sync') {
 // ── Live Activity Log UI Renderer (Owner / Admin) ──
 const ACT_STATE_KEY = 'almunir_act_period_v1';
 const ACT_PAGE_STEP = 150;
-let activityQuickMode = 'today';
+let activityQuickMode = 'month';
 let activityRangeInit = false;
 let activityVisibleLimit = ACT_PAGE_STEP;
+let activitySubTab = 'payments';
+let activitySortCol = 'total';
+let activitySortDir = 'desc';
+let activityDrillActor = '';
+let activityMenuBound = false;
 
 const ACT_PRESET_TITLES = {
   today: 'اليوم',
@@ -4426,10 +4786,10 @@ function ensureActivityDefaults() {
       if (tEl) tEl.value = r.to;
     }
   } else {
-    const today = actLocalDay();
-    activityQuickMode = 'today';
-    if (fEl && !fEl.value) fEl.value = today;
-    if (tEl && !tEl.value) tEl.value = today;
+    const r = actComputeQuickDates('month');
+    activityQuickMode = 'month';
+    if (fEl && !fEl.value) fEl.value = r.from;
+    if (tEl && !tEl.value) tEl.value = r.to;
   }
   syncActivityQuickBar(fEl?.value || '', tEl?.value || '');
 }
@@ -4557,7 +4917,211 @@ function resetActivityFilters() {
   if ($('csActTimeFrom')) $('csActTimeFrom').value = '';
   if ($('csActTimeTo')) $('csActTimeTo').value = '';
   if ($('csActGroupByDay')) $('csActGroupByDay').checked = true;
-  setActivityQuickRange('today');
+  activityDrillActor = '';
+  activitySortCol = 'total';
+  activitySortDir = 'desc';
+  closeActivityReportMenu();
+  setActivityQuickRange('month');
+}
+
+function actNumAr(n) {
+  return (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+}
+
+function actJsStr(v) {
+  return escHtml(JSON.stringify(String(v ?? '')));
+}
+
+function actSortIndicator(col) {
+  if (activitySortCol !== col) return '';
+  return activitySortDir === 'desc'
+    ? ' <span class="or-sort-ico">▾</span>'
+    : ' <span class="or-sort-ico">▴</span>';
+}
+
+function setActivityFooterBar(rightHtml, leftHtml) {
+  const footEl = $('csActFooterBar');
+  if (!footEl) return;
+  footEl.innerHTML = `<div class="or-foot-lbl">${rightHtml}</div><div class="or-foot-val num">${leftHtml}</div>`;
+}
+
+function closeActivityReportMenu() {
+  const menu = $('csActReportMenu');
+  if (menu) menu.classList.remove('open');
+}
+
+function toggleActivityReportMenu(ev) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  const menu = $('csActReportMenu');
+  if (menu) menu.classList.toggle('open');
+}
+
+function bindActivityMenuDismiss() {
+  if (activityMenuBound || typeof document === 'undefined' || !document.addEventListener) return;
+  activityMenuBound = true;
+  document.addEventListener('click', (e) => {
+    const wrap = $('csActReportWrap');
+    if (wrap && !wrap.contains(e.target)) closeActivityReportMenu();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeActivityReportMenu();
+  });
+}
+
+function toggleActivityAdvFilters(force) {
+  const panel = $('csActAdvPanel');
+  const btn = $('csActAdvToggleBtn');
+  if (!panel) return;
+  const open = typeof force === 'boolean' ? force : panel.style.display === 'none' || !panel.style.display;
+  panel.style.display = open ? 'flex' : 'none';
+  if (btn) btn.classList.toggle('is-open', open);
+  closeActivityReportMenu();
+}
+
+function setActivitySubTab(tab) {
+  activitySubTab = tab || 'payments';
+  if (activitySubTab !== 'feed') activityDrillActor = '';
+  activityVisibleLimit = ACT_PAGE_STEP;
+  closeActivityReportMenu();
+  renderActivityUI();
+}
+
+function toggleActivitySort(col) {
+  if (activitySortCol === col) {
+    activitySortDir = activitySortDir === 'desc' ? 'asc' : 'desc';
+  } else {
+    activitySortCol = col;
+    activitySortDir = col === 'name' ? 'asc' : 'desc';
+  }
+  renderActivityUI();
+}
+
+function actActorKey(ev) {
+  return String(ev.actorEmail || ev.actorName || '__unknown__').trim().toLowerCase();
+}
+
+function drillIntoActivityActor(key) {
+  activityDrillActor = key || '';
+  activityVisibleLimit = ACT_PAGE_STEP;
+  closeActivityReportMenu();
+  renderActivityUI();
+}
+
+function handleActivityBackBtn() {
+  closeActivityReportMenu();
+  if (activityDrillActor) {
+    activityDrillActor = '';
+    renderActivityUI();
+    return;
+  }
+  const actorSel = $('csActActorFilter');
+  if (actorSel && actorSel.value && actorSel.value !== 'all') {
+    actorSel.value = 'all';
+    renderActivityUI();
+    return;
+  }
+  if (activitySubTab === 'feed') {
+    setActivitySubTab('payments');
+    return;
+  }
+  if (typeof window.setSettingsTab === 'function') {
+    window.setSettingsTab('station');
+  }
+}
+
+function buildActivityActorRows(events) {
+  const mByEmail = new Map();
+  for (const m of membersList || []) {
+    if (m.email) mByEmail.set(String(m.email).trim().toLowerCase(), m);
+  }
+  const map = new Map();
+  for (const ev of events) {
+    const key = actActorKey(ev);
+    let r = map.get(key);
+    if (!r) {
+      const m = ev.actorEmail ? mByEmail.get(String(ev.actorEmail).trim().toLowerCase()) : null;
+      const dispName = (m?.displayName || ev.actorName || ev.actorEmail || 'الإدارة / غير محدد').trim();
+      r = {
+        key,
+        name: dispName,
+        email: ev.actorEmail || '',
+        count: 0,
+        payCount: 0,
+        paySum: 0,
+        readCount: 0,
+        readSum: 0,
+        delCount: 0,
+        delSum: 0,
+      };
+      map.set(key, r);
+    }
+    const amt = Number(ev.amount) || 0;
+    r.count++;
+    if (ev.action === 'payment') {
+      r.payCount++;
+      r.paySum += amt;
+    } else if (ev.action === 'reading') {
+      r.readCount++;
+      r.readSum += amt;
+    } else if (ev.action === 'payment_delete' || ev.action === 'bill_delete') {
+      r.delCount++;
+      r.delSum += amt;
+    }
+  }
+  return Array.from(map.values());
+}
+
+function printActivityCompactPDF(mode = 'payments') {
+  closeActivityReportMenu();
+  if (!canManageStation()) return;
+  const view = buildFilteredActivityView();
+  if (!window.AlmunirPDF?.buildTableReportHTML) {
+    toast('وحدة الطباعة غير متاحة حالياً');
+    return;
+  }
+  const isRead = mode === 'readings';
+  const targetEvents = view.filtered.filter((e) => e.action === (isRead ? 'reading' : 'payment'));
+  const rowsData = buildActivityActorRows(targetEvents)
+    .map((r) => ({
+      name: r.name,
+      count: isRead ? r.readCount : r.payCount,
+      total: isRead ? r.readSum : r.paySum,
+    }))
+    .filter((r) => r.count > 0 || r.total > 0)
+    .sort((a, b) => b.total - a.total || b.count - a.count);
+
+  const grandCount = rowsData.reduce((s, r) => s + r.count, 0);
+  const grandTotal = rowsData.reduce((s, r) => s + r.total, 0);
+  const title = isRead ? 'ملخص قراءات المحصلين (السجل المباشر)' : 'ملخص تحصيل المحصلين (السجل المباشر)';
+
+  const html = window.AlmunirPDF.buildTableReportHTML({
+    title,
+    subtitleLines: [
+      `الفترة: <b>${escHtml(view.periodLabel)}</b>`,
+      view.timeFrom || view.timeTo ? `الوقت: <b class="num">${escHtml(view.timeFrom || '00:00')} ← ${escHtml(view.timeTo || '23:59')}</b>` : '',
+      view.groupFilter !== 'all' ? `المجموعة: <b>${view.groupFilter === 'none' ? 'غير مصنّف' : 'مجموعة ' + escHtml(view.groupFilter)}</b>` : '',
+    ].filter(Boolean),
+    kpis: [
+      { label: 'عدد المحصلين', value: actNumAr(rowsData.length) },
+      { label: 'العدد', value: actNumAr(grandCount) },
+      { label: isRead ? 'إجمالي القراءات' : 'إجمالي التحصيل', value: moneyAr(grandTotal), tone: isRead ? 'navy' : 'green' },
+    ],
+    columns: ['اسم المحصل', 'العدد', 'المجموع'],
+    rows: [
+      ...rowsData.map((r) => [
+        `<b>${escHtml(r.name)}</b>`,
+        `<span class="num">${escHtml(actNumAr(r.count))}</span>`,
+        `<b class="num">${escHtml(actNumAr(r.total))}</b>`,
+      ]),
+      [
+        `<b>${isRead ? 'إجمالي القراءات' : 'إجمالي التحصيل'}</b>`,
+        `<b class="num">${escHtml(actNumAr(grandCount))}</b>`,
+        `<b class="num">${escHtml(moneyAr(grandTotal))}</b>`,
+      ],
+    ],
+    settings: window.D?.settings || {},
+  });
+  window.openPdfOutput?.(title, html, `${isRead ? 'ملخص-قراءات-مباشر' : 'ملخص-تحصيل-مباشر'}-${actLocalDay()}.html`);
 }
 
 function showMoreActivityRows(showAll = false) {
@@ -4684,6 +5248,7 @@ function formatEventTime(ev, timeOnly = false) {
 }
 
 function printActivityLog() {
+  closeActivityReportMenu();
   if (!canManageStation()) return;
   const view = buildFilteredActivityView();
   if (!window.AlmunirPDF?.buildTableReportHTML) {
@@ -4734,6 +5299,7 @@ function printActivityLog() {
 }
 
 function exportActivityCsv() {
+  closeActivityReportMenu();
   if (!canManageStation()) return;
   const view = buildFilteredActivityView();
   if (!view.filtered.length) {
@@ -4773,94 +5339,19 @@ function exportActivityCsv() {
   toast(`تم تصدير ${view.filtered.length} عملية (CSV)`);
 }
 
-function renderActivityUI() {
-  const isAdmin = Boolean(currentUser && activeStationId && canManageStation());
-  const tabBtn = document.querySelector('.settings-tabs button[data-settab="activity"]');
-  const secEl = $('cloudActivitySection');
-  if (tabBtn) tabBtn.style.display = isAdmin ? '' : 'none';
-  if (secEl && !isAdmin) secEl.style.display = 'none';
+function renderActivityFeedTable(events, view, listEl, drillTitle = '') {
+  const drillBar = drillTitle
+    ? `<div class="or-drill-bar">
+        <button type="button" class="small secondary" onclick="AlmunirCloudSync.handleActivityBackBtn()">‹ رجوع للمحصلين</button>
+        <span class="or-drill-title">${escHtml(drillTitle)} <span class="muted num">(${actNumAr(events.length)})</span></span>
+      </div>`
+    : '';
 
-  const today = localDayStr();
-  const todayList = activityList.filter((ev) => getEventDay(ev) === today);
-  const todayCollect = todayList.filter((ev) => ev.action === 'payment');
-  const todayCollectSum = todayCollect.reduce((s, e) => s + (Number(e.amount) || 0), 0);
-
-  // Subtle badge on Cash page for owner/admin
-  const liveBtn = $('ownerActivityQuickBtn');
-  if (liveBtn) {
-    liveBtn.style.display = isAdmin ? '' : 'none';
-    liveBtn.textContent = todayList.length
-      ? `سجل المحصّلين اليوم (${todayList.length})`
-      : 'سجل المحصّلين المباشر';
-  }
-
-  if (!isAdmin) return;
-
-  // Populate actor filter options preserving selection
-  const actorSel = $('csActActorFilter');
-  if (actorSel) {
-    const actors = new Map();
-    for (const ev of activityList) {
-      if (ev.actorEmail && !actors.has(ev.actorEmail)) {
-        actors.set(ev.actorEmail, `${ev.actorName || ev.actorEmail} (${roleShortAr(ev.actorRole)})`);
-      }
-    }
-    const prevVal = actorSel.value || 'all';
-    actorSel.innerHTML =
-      '<option value="all">جميع المستخدمين</option>' +
-      Array.from(actors.entries())
-        .map(([em, lbl]) => `<option value="${escHtml(em)}" ${em === prevVal ? 'selected' : ''}>${escHtml(lbl)}</option>`)
-        .join('');
-  }
-
-  const view = buildFilteredActivityView();
-  const filtered = view.filtered;
-
-  // Update active period indicator badge
-  const badgeEl = $('csActPeriodBadge');
-  if (badgeEl) {
-    const presetTitle = ACT_PRESET_TITLES[activityQuickMode] || (activityQuickMode === 'month_pick' && view.from ? actMonthAr(view.from.slice(0, 7)) : 'فترة مخصصة');
-    let txt = '';
-    if (!view.hasRange) {
-      txt = `<b>جميع الفترات</b> <span class="muted">· ${activityList.length} سجل محفوظ</span>`;
-    } else if (view.from && view.to && view.from === view.to) {
-      const wd = actWeekdayAr(view.from);
-      txt = `<b>${escHtml(presetTitle)}</b> · ${wd ? escHtml(wd) + ' ' : ''}<span class="num">${escHtml(view.from)}</span> <span class="muted">(يوم واحد)</span>`;
-    } else if (view.from && view.to) {
-      txt = `<b>${escHtml(presetTitle)}</b> · <span class="num">${escHtml(view.from)}</span> ← <span class="num">${escHtml(view.to)}</span> <span class="muted">(${escHtml(actDaysAr(view.spanDays))})</span>`;
-    } else {
-      txt = `<b>${escHtml(view.periodLabel)}</b>`;
-    }
-    const extras = [];
-    if (view.timeFrom || view.timeTo) extras.push(`الوقت ${view.timeFrom || '00:00'}–${view.timeTo || '23:59'}`);
-    if (view.swapped) extras.push('تم ترتيب التاريخين');
-    extras.push(`${filtered.length} من ${activityList.length}`);
-    badgeEl.innerHTML = `${txt} <span class="muted" style="font-size:11px">· ${escHtml(extras.join(' · '))}</span>`;
-  }
-
-  const statsEl = $('csActivityStats');
-  if (statsEl) {
-    const filtPays = filtered.filter((e) => e.action === 'payment');
-    const filtReads = filtered.filter((e) => e.action === 'reading');
-    const filtDels = filtered.filter((e) => e.action === 'payment_delete' || e.action === 'bill_delete');
-    const filtPaySum = filtPays.reduce((s, e) => s + (Number(e.amount) || 0), 0);
-    const filtReadSum = filtReads.reduce((s, e) => s + (Number(e.amount) || 0), 0);
-    const showTodayHint = !(view.from === today && view.to === today);
-    statsEl.innerHTML = `
-      <div class="cs-meta-item"><small>التحصيل (${filtPays.length} سند)</small><b class="green num">${escHtml(moneyAr(filtPaySum))}</b>${showTodayHint ? `<div class="muted" style="font-size:10.5px">اليوم: ${escHtml(moneyAr(todayCollectSum))}</div>` : ''}</div>
-      <div class="cs-meta-item"><small>القراءات (${filtReads.length} قراءة)</small><b class="blue num">${escHtml(moneyAr(filtReadSum))}</b></div>
-      <div class="cs-meta-item"><small>عمليات الحذف</small><b class="${filtDels.length ? 'red' : ''} num">${filtDels.length}</b></div>
-      <div class="cs-meta-item"><small>العمليات المعروضة</small><b class="num">${filtered.length}</b>${showTodayHint ? `<div class="muted" style="font-size:10.5px">اليوم: ${todayList.length} عملية</div>` : ''}</div>
-    `;
-  }
-
-  const listEl = $('csActivityList');
-  if (!listEl) return;
-  if (!filtered.length) {
+  if (!events.length) {
     const emptyHint = activityList.length
-      ? `لا توجد عمليات مطابقة للتصفية الحالية (إجمالي السجل المحفوظ: ${activityList.length} عملية). جرّب توسيع الفترة أو اضغط «إعادة ضبط».`
+      ? `لا توجد عمليات مطابقة في هذه الفترة (إجمالي المحفوظ: ${actNumAr(activityList.length)} عملية).`
       : 'لا توجد عمليات مسجلة بعد. أي قراءة أو تحصيل يجريه المحصّل سيظهر هنا فور اتصاله بالإنترنت.';
-    listEl.innerHTML = `<div class="empty"><p style="margin:0 0 8px">${escHtml(emptyHint)}</p>${activityList.length ? `<div class="actions" style="justify-content:center"><button type="button" class="small secondary" onclick="AlmunirCloudSync.setActivityQuickRange('all')">عرض كل السجلات (${activityList.length})</button><button type="button" class="small secondary" onclick="AlmunirCloudSync.resetActivityFilters()">إعادة ضبط</button></div>` : ''}</div>`;
+    listEl.innerHTML = `${drillBar}<div class="empty" style="margin:26px 14px"><p style="margin:0 0 10px">${escHtml(emptyHint)}</p>${activityList.length ? `<div class="actions" style="justify-content:center"><button type="button" class="small secondary" onclick="AlmunirCloudSync.setActivityQuickRange('all')">عرض كل السجلات (${actNumAr(activityList.length)})</button><button type="button" class="small secondary" onclick="AlmunirCloudSync.resetActivityFilters()">إعادة ضبط</button></div>` : ''}</div>`;
     return;
   }
 
@@ -4868,12 +5359,11 @@ function renderActivityUI() {
     (view.sortMode === 'newest' || view.sortMode === 'oldest') &&
     !(view.from && view.to && view.from === view.to);
 
-  const visible = filtered.slice(0, activityVisibleLimit);
+  const visible = events.slice(0, activityVisibleLimit);
 
-  // Precompute daily totals across ALL matching records so group headers reflect accurate full-day totals
   const dayStats = new Map();
   if (groupByDayOn) {
-    for (const ev of filtered) {
+    for (const ev of events) {
       const dk = getEventDay(ev) || 'غير محدد';
       let st = dayStats.get(dk);
       if (!st) {
@@ -4898,8 +5388,7 @@ function renderActivityUI() {
       lastDay = evDay;
       const st = dayStats.get(evDay) || { count: 0, paySum: 0, payCount: 0, readCount: 0 };
       const wd = actWeekdayAr(evDay);
-      const dayLabel = evDay === today ? 'اليوم' : (evDay === actLocalDay(-1) ? 'أمس' : wd);
-      rowParts.push(`<tr class="act-day-sep"><td colspan="7"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><span><b>${dayLabel ? escHtml(dayLabel) + ' · ' : ''}</b><span class="num" style="font-weight:700">${escHtml(evDay)}</span></span><span class="muted" style="font-size:11.5px">${st.count} عملية${st.payCount ? ` · تحصيل: <b class="green num">${escHtml(moneyAr(st.paySum))}</b> (${st.payCount})` : ''}${st.readCount ? ` · <b class="blue num">${st.readCount}</b> قراءة` : ''}</span></div></td></tr>`);
+      rowParts.push(`<tr class="act-day-sep"><td colspan="7"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><span>${wd ? `<b>${escHtml(wd)} · </b>` : ''}<span class="num" style="font-weight:700">${escHtml(evDay)}</span></span><span class="muted" style="font-size:11.5px">${st.count} عملية${st.payCount ? ` · تحصيل: <b class="green num">${escHtml(moneyAr(st.paySum))}</b> (${st.payCount})` : ''}${st.readCount ? ` · <b class="blue num">${st.readCount}</b> قراءة` : ''}</span></div></td></tr>`);
     }
     const tone =
       ev.action === 'payment'
@@ -4914,32 +5403,304 @@ function renderActivityUI() {
       <td><b class="${tone}">${escHtml(actionLabelAr(ev.action))}</b></td>
       <td>${escHtml(ev.customerName || '—')}</td>
       <td class="num">${escHtml(ev.refNo || '—')}</td>
-      <td class="num"><b class="${tone}">${escHtml(moneyAr(ev.amount))}</b></td>
+      <td class="num"><b class="${tone}">${escHtml(actNumAr(ev.amount))}</b></td>
       <td>${escHtml(ev.summary || '—')}</td>
     </tr>`);
   }
 
-  const remaining = filtered.length - visible.length;
+  const remaining = events.length - visible.length;
   const moreHtml = remaining > 0
-    ? `<div class="actions" style="justify-content:center;margin-top:8px;align-items:center"><span class="muted" style="font-size:11.5px">معروض ${visible.length} من ${filtered.length} عملية</span><button type="button" class="small secondary" onclick="AlmunirCloudSync.showMoreActivityRows(false)">عرض ${Math.min(ACT_PAGE_STEP, remaining)} إضافية</button><button type="button" class="small secondary" onclick="AlmunirCloudSync.showMoreActivityRows(true)">عرض الكل (${filtered.length})</button></div>`
+    ? `<div class="actions" style="justify-content:center;padding:10px 8px;align-items:center"><span class="muted" style="font-size:11.5px">معروض ${actNumAr(visible.length)} من ${actNumAr(events.length)} عملية</span><button type="button" class="small secondary" onclick="AlmunirCloudSync.showMoreActivityRows(false)">عرض ${actNumAr(Math.min(ACT_PAGE_STEP, remaining))} إضافية</button><button type="button" class="small secondary" onclick="AlmunirCloudSync.showMoreActivityRows(true)">عرض الكل (${actNumAr(events.length)})</button></div>`
     : '';
 
-  listEl.innerHTML = `<div class="tablewrap"><table>
+  listEl.innerHTML = `${drillBar}<div class="tablewrap"><table>
     <thead><tr><th>${groupByDayOn ? 'الساعة' : 'الوقت'}</th><th>المستخدم</th><th>العملية</th><th>المشترك</th><th>المرجع</th><th>المبلغ</th><th>التفاصيل</th></tr></thead>
     <tbody>${rowParts.join('')}</tbody>
   </table></div>${moreHtml}`;
+}
+
+function renderActivityUI() {
+  bindActivityMenuDismiss();
+  const isAdmin = Boolean(currentUser && activeStationId && canManageStation());
+  const tabBtn = document.querySelector('.settings-tabs button[data-settab="activity"]');
+  const secEl = $('cloudActivitySection');
+  if (tabBtn) tabBtn.style.display = isAdmin ? '' : 'none';
+  if (secEl && !isAdmin) secEl.style.display = 'none';
+
+  const liveBtn = $('ownerActivityQuickBtn');
+  if (liveBtn) {
+    liveBtn.style.display = isAdmin ? '' : 'none';
+    liveBtn.textContent = activityList.length
+      ? `السجل المباشر (${actNumAr(activityList.length)})`
+      : 'السجل المباشر';
+  }
+
+  if (!isAdmin) return;
+
+  // Populate actor filter options preserving selection
+  const actorSel = $('csActActorFilter');
+  if (actorSel) {
+    const actors = new Map();
+    for (const ev of activityList) {
+      if (ev.actorEmail && !actors.has(ev.actorEmail)) {
+        actors.set(ev.actorEmail, `${ev.actorName || ev.actorEmail} (${roleShortAr(ev.actorRole)})`);
+      }
+    }
+    const prevVal = actorSel.value || 'all';
+    actorSel.innerHTML =
+      '<option value="all">جميع المستخدمين</option>' +
+      Array.from(actors.entries())
+        .map(([em, lbl]) => `<option value="${escHtml(em)}" ${em === prevVal ? 'selected' : ''}>${escHtml(lbl)}</option>`)
+        .join('');
+  }
+
+  const view = buildFilteredActivityView();
+  const filtered = view.filtered;
+
+  // Keep legacy stats strip hidden so the clean table starts immediately like the photo
+  const statsEl = $('csActivityStats');
+  if (statsEl) {
+    statsEl.style.display = 'none';
+    statsEl.innerHTML = '';
+  }
+
+  // Update active tab styling
+  document.querySelectorAll('#csActSubTabs button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.acttab === activitySubTab);
+  });
+
+  // Update advanced filter indicator dot
+  const advBtn = $('csActAdvToggleBtn');
+  if (advBtn) {
+    const hasAdv =
+      view.typeFilter !== 'all' ||
+      view.actorFilter !== 'all' ||
+      view.groupFilter !== 'all' ||
+      Boolean(view.timeFrom || view.timeTo || view.searchQ);
+    advBtn.classList.toggle('has-filter', hasAdv);
+  }
+
+  // Update back chevron visual state when drilled into a collector
+  const backBtn = $('csActBackBtn');
+  if (backBtn) {
+    backBtn.classList.toggle('is-drill', Boolean(activityDrillActor || activitySubTab === 'feed'));
+  }
+
+  // Update period indicator badge inside advanced panel
+  const badgeEl = $('csActPeriodBadge');
+  if (badgeEl) {
+    let txt = '';
+    if (!view.hasRange) {
+      txt = `<b>جميع الفترات</b>`;
+    } else if (view.from && view.to && view.from === view.to) {
+      const wd = actWeekdayAr(view.from);
+      txt = `${wd ? `<b>${escHtml(wd)}</b> · ` : ''}<span class="num"><b>${escHtml(view.from)}</b></span>`;
+    } else if (view.from && view.to) {
+      txt = `<span class="num"><b>${escHtml(view.from)}</b></span> ← <span class="num"><b>${escHtml(view.to)}</b></span> <span class="muted">(${escHtml(actDaysAr(view.spanDays))})</span>`;
+    } else {
+      txt = `<b>${escHtml(view.periodLabel)}</b>`;
+    }
+    const extras = [];
+    if (view.timeFrom || view.timeTo) extras.push(`الوقت ${view.timeFrom || '00:00'}–${view.timeTo || '23:59'}`);
+    if (view.swapped) extras.push('تم ترتيب التاريخين');
+    extras.push(`${actNumAr(filtered.length)} من ${actNumAr(activityList.length)}`);
+    badgeEl.innerHTML = `${txt} <span class="muted" style="font-size:11px">· ${escHtml(extras.join(' · '))}</span>`;
+  }
+
+  const listEl = $('csActivityList');
+  if (!listEl) return;
+
+  // Scope events by active sub-tab (explicit type dropdown overrides tab filter)
+  const effectiveMode =
+    view.typeFilter === 'payment'
+      ? 'payments'
+      : view.typeFilter === 'reading'
+      ? 'readings'
+      : view.typeFilter !== 'all'
+      ? 'summary'
+      : activitySubTab;
+
+  const scopedEvents =
+    view.typeFilter !== 'all'
+      ? filtered
+      : activitySubTab === 'payments'
+      ? filtered.filter((e) => e.action === 'payment')
+      : activitySubTab === 'readings'
+      ? filtered.filter((e) => e.action === 'reading')
+      : filtered;
+
+  // Chronological detailed feed OR collector drill-down
+  if (activitySubTab === 'feed' || activityDrillActor) {
+    const drillEvents = activityDrillActor
+      ? scopedEvents.filter((ev) => actActorKey(ev) === activityDrillActor)
+      : scopedEvents;
+
+    let drillTitle = '';
+    if (activityDrillActor) {
+      const firstEv = drillEvents[0] || activityList.find((e) => actActorKey(e) === activityDrillActor);
+      const m = firstEv?.actorEmail
+        ? (membersList || []).find((x) => String(x.email || '').trim().toLowerCase() === String(firstEv.actorEmail).trim().toLowerCase())
+        : null;
+      drillTitle = (m?.displayName || firstEv?.actorName || firstEv?.actorEmail || 'المحصل').trim();
+    }
+
+    const payEvs = drillEvents.filter((e) => e.action === 'payment');
+    const readEvs = drillEvents.filter((e) => e.action === 'reading');
+    const paySum = payEvs.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+    const readSum = readEvs.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+    const allSum = drillEvents.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+
+    if (effectiveMode === 'readings') {
+      setActivityFooterBar(
+        `إجمالي القراءات${drillEvents.length ? ` <span class="or-foot-sub num">(${actNumAr(drillEvents.length)})</span>` : ''}`,
+        `${escHtml(actNumAr(readSum))} <span class="or-foot-cur">ريال</span>`
+      );
+    } else if (effectiveMode === 'payments') {
+      setActivityFooterBar(
+        `إجمالي التحصيل${drillEvents.length ? ` <span class="or-foot-sub num">(${actNumAr(drillEvents.length)})</span>` : ''}`,
+        `${escHtml(actNumAr(paySum))} <span class="or-foot-cur">ريال</span>`
+      );
+    } else if (view.typeFilter === 'payment_delete' || view.typeFilter === 'bill_delete') {
+      setActivityFooterBar(
+        `إجمالي ${escHtml(actionLabelAr(view.typeFilter))}${drillEvents.length ? ` <span class="or-foot-sub num">(${actNumAr(drillEvents.length)})</span>` : ''}`,
+        `${escHtml(actNumAr(allSum))} <span class="or-foot-cur">ريال</span>`
+      );
+    } else {
+      const subParts = [`${actNumAr(drillEvents.length)} عملية`];
+      if (readEvs.length) subParts.push(`${actNumAr(readEvs.length)} قراءة`);
+      setActivityFooterBar(
+        `إجمالي التحصيل <span class="or-foot-sub num">(${escHtml(subParts.join(' · '))})</span>`,
+        `${escHtml(actNumAr(paySum))} <span class="or-foot-cur">ريال</span>`
+      );
+    }
+
+    renderActivityFeedTable(drillEvents, view, listEl, drillTitle);
+    return;
+  }
+
+  // Clean 3-column photo-style summary table (التحصيل / القراءات / الكل)
+  const rawRows = buildActivityActorRows(scopedEvents);
+  const mapped = rawRows.map((r) => {
+    if (effectiveMode === 'readings') {
+      return { row: r, count: r.readCount, total: r.readSum, micro: '' };
+    }
+    if (effectiveMode === 'payments') {
+      return { row: r, count: r.payCount, total: r.paySum, micro: '' };
+    }
+    if (view.typeFilter === 'payment_delete' || view.typeFilter === 'bill_delete') {
+      return { row: r, count: r.delCount, total: r.delSum, micro: '' };
+    }
+    const parts = [];
+    if (r.payCount) parts.push(`${actNumAr(r.payCount)} تحصيل`);
+    if (r.readCount) parts.push(`${actNumAr(r.readCount)} قراءة`);
+    if (r.delCount) parts.push(`${actNumAr(r.delCount)} حذف`);
+    const totalVal = r.paySum > 0 ? r.paySum : (r.readSum > 0 ? r.readSum : r.delSum);
+    return {
+      row: r,
+      count: r.count,
+      total: totalVal,
+      micro: parts.length > 1 || (r.readCount && !r.payCount) || (r.delCount && !r.payCount) ? parts.join(' · ') : '',
+      isReadOnly: !r.payCount && r.readCount > 0,
+    };
+  }).filter((x) => x.count > 0 || x.total > 0);
+
+  mapped.sort((a, b) => {
+    const mul = activitySortDir === 'desc' ? -1 : 1;
+    if (activitySortCol === 'name') return a.row.name.localeCompare(b.row.name, 'ar') * mul;
+    if (activitySortCol === 'count') return ((a.count - b.count) || (a.total - b.total)) * mul;
+    return ((a.total - b.total) || (a.count - b.count)) * mul;
+  });
+
+  if (effectiveMode === 'readings') {
+    const grandCount = mapped.reduce((s, x) => s + x.count, 0);
+    const grandTotal = mapped.reduce((s, x) => s + x.total, 0);
+    setActivityFooterBar(
+      `إجمالي القراءات${grandCount ? ` <span class="or-foot-sub num">(${actNumAr(grandCount)})</span>` : ''}`,
+      `${escHtml(actNumAr(grandTotal))} <span class="or-foot-cur">ريال</span>`
+    );
+  } else if (effectiveMode === 'payments') {
+    const grandCount = mapped.reduce((s, x) => s + x.count, 0);
+    const grandTotal = mapped.reduce((s, x) => s + x.total, 0);
+    setActivityFooterBar(
+      `إجمالي التحصيل${grandCount ? ` <span class="or-foot-sub num">(${actNumAr(grandCount)})</span>` : ''}`,
+      `${escHtml(actNumAr(grandTotal))} <span class="or-foot-cur">ريال</span>`
+    );
+  } else if (view.typeFilter === 'payment_delete' || view.typeFilter === 'bill_delete') {
+    const grandCount = mapped.reduce((s, x) => s + x.count, 0);
+    const grandTotal = mapped.reduce((s, x) => s + x.total, 0);
+    setActivityFooterBar(
+      `إجمالي ${escHtml(actionLabelAr(view.typeFilter))}${grandCount ? ` <span class="or-foot-sub num">(${actNumAr(grandCount)})</span>` : ''}`,
+      `${escHtml(actNumAr(grandTotal))} <span class="or-foot-cur">ريال</span>`
+    );
+  } else {
+    const totalOps = rawRows.reduce((s, r) => s + r.count, 0);
+    const totalPaySum = rawRows.reduce((s, r) => s + r.paySum, 0);
+    const totalReadCnt = rawRows.reduce((s, r) => s + r.readCount, 0);
+    const totalReadSum = rawRows.reduce((s, r) => s + r.readSum, 0);
+    if (totalPaySum === 0 && totalReadSum > 0) {
+      setActivityFooterBar(
+        `إجمالي القراءات <span class="or-foot-sub num">(${actNumAr(totalOps)} عملية)</span>`,
+        `${escHtml(actNumAr(totalReadSum))} <span class="or-foot-cur">ريال</span>`
+      );
+    } else {
+      setActivityFooterBar(
+        `إجمالي التحصيل${totalOps ? ` <span class="or-foot-sub num">(${actNumAr(totalOps)} عملية${totalReadCnt ? ` · ${actNumAr(totalReadCnt)} قراءة` : ''})</span>` : ''}`,
+        `${escHtml(actNumAr(totalPaySum))} <span class="or-foot-cur">ريال</span>`
+      );
+    }
+  }
+
+  if (!mapped.length) {
+    const modeLbl = activitySubTab === 'readings' ? 'قراءات' : activitySubTab === 'payments' ? 'عمليات تحصيل' : 'عمليات';
+    listEl.innerHTML = `<div class="empty" style="margin:26px 14px">
+      <p style="margin:0 0 10px">لا توجد ${modeLbl} في هذه الفترة.</p>
+      ${activityList.length ? `<div class="actions" style="justify-content:center"><button type="button" class="small secondary" onclick="AlmunirCloudSync.setActivityQuickRange('all')">عرض كل السجلات (${actNumAr(activityList.length)})</button></div>` : ''}
+    </div>`;
+    return;
+  }
+
+  const rowsHtml = mapped
+    .map((x) => {
+      const r = x.row;
+      return `<tr class="or-clean-row" onclick="AlmunirCloudSync.drillIntoActivityActor(${actJsStr(r.key)})">
+        <td class="or-col-name"><button type="button" class="or-name-link">${escHtml(r.name)}</button>${x.micro ? `<div class="or-row-micro">${escHtml(x.micro)}</div>` : ''}</td>
+        <td class="or-col-cnt num">${escHtml(actNumAr(x.count))}</td>
+        <td class="or-col-sum num">${escHtml(actNumAr(x.total))}${x.isReadOnly ? '<div class="or-row-micro">قراءات</div>' : ''}</td>
+      </tr>`;
+    })
+    .join('');
+
+  const ariaLbl = activitySubTab === 'readings'
+    ? 'ملخص قراءات السجل المباشر'
+    : activitySubTab === 'payments'
+    ? 'ملخص تحصيل السجل المباشر'
+    : 'ملخص السجل المباشر';
+
+  listEl.innerHTML = `<table class="or-clean-table" aria-label="${ariaLbl}">
+    <thead>
+      <tr>
+        <th class="or-col-name" onclick="AlmunirCloudSync.toggleActivitySort('name')">اسم المحصل${actSortIndicator('name')}</th>
+        <th class="or-col-cnt" onclick="AlmunirCloudSync.toggleActivitySort('count')">العدد${actSortIndicator('count')}</th>
+        <th class="or-col-sum" onclick="AlmunirCloudSync.toggleActivitySort('total')">المجموع${actSortIndicator('total')}</th>
+      </tr>
+    </thead>
+    <tbody>${rowsHtml}</tbody>
+  </table>`;
 }
 
 // ── Main Sync Panel UI Renderer ──
 function renderHeaderButton() {
   const btn = $('headerSyncBtn');
   if (!btn) return;
+  if (isCollector() || pinnedSession?.role === 'collector') {
+    btn.style.display = 'none';
+    return;
+  }
+  btn.style.display = '';
   const online = typeof navigator === 'undefined' || navigator.onLine !== false;
   const pending = pendingCountForStation(activeStationId || pinnedSession?.stationId || '');
-  if (!online) {
-    btn.textContent = pending
-      ? `أوفلاين (${pending} معلّقة)`
-      : (pinnedSession ? 'مثبّت · أوفلاين' : 'محلي (أوفلاين)');
+  if (!online || syncState === 'offline') {
+    btn.textContent = pending ? `محلي (${pending} معلّقة)` : 'محلي';
     btn.dataset.state = 'offline';
   } else if (currentUser && activeStationId) {
     if (syncState === 'syncing' || syncState === 'connecting') {
@@ -4953,7 +5714,7 @@ function renderHeaderButton() {
       btn.dataset.state = 'synced';
     }
   } else if (pinnedSession && pinnedSession.stationId) {
-    btn.textContent = pending ? `مثبّت (${pending} معلّقة)` : 'دخول مثبّت';
+    btn.textContent = pending ? `محلي (${pending} معلّقة)` : 'محلي';
     btn.dataset.state = 'syncing';
   } else if (currentUser) {
     btn.textContent = 'اختر محطة';
@@ -5000,9 +5761,9 @@ function renderSyncUI() {
 
   if (stateEl) {
     const online = typeof navigator === 'undefined' || navigator.onLine !== false;
-    if (!online) {
-      stateEl.textContent = 'غير متصل بالإنترنت — العمل محفوظ محلياً';
-      stateEl.style.color = '#b45309';
+    if (!online || syncState === 'offline') {
+      stateEl.textContent = 'وضع محلي — الحفظ فوري على الجهاز والمزامنة تلقائية عند توفر الشبكة';
+      stateEl.style.color = '#486174';
     } else if (currentUser && activeStationId) {
       if (syncState === 'syncing' || syncState === 'connecting') {
         stateEl.textContent = 'جارٍ مزامنة البيانات…';
@@ -5014,6 +5775,9 @@ function renderSyncUI() {
         stateEl.textContent = 'المزامنة السحابية مفعّلة وفورية';
         stateEl.style.color = '#0f7653';
       }
+    } else if (pinnedSession && pinnedSession.stationId) {
+      stateEl.textContent = 'وضع محلي — الجلسة محفوظة';
+      stateEl.style.color = '#486174';
     } else if (currentUser) {
       stateEl.textContent = 'تم تسجيل الدخول — بانتظار ربط محطة';
       stateEl.style.color = '#156589';
@@ -5055,9 +5819,16 @@ function renderSyncUI() {
   }
   renderUnifiedLoginGate();
 
+  const colModeAll = isCollector() || pinnedSession?.role === 'collector';
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.classList.toggle('is-collector-mode', colModeAll);
+  }
+  if (stateEl) {
+    stateEl.style.display = colModeAll ? 'none' : '';
+  }
   const pinnedBadge = $('csPinnedBadge');
   if (pinnedBadge) {
-    pinnedBadge.style.display = isConnected ? 'inline-flex' : 'none';
+    pinnedBadge.style.display = isConnected && !colModeAll ? 'inline-flex' : 'none';
   }
 
   if (signedInEmailNoSt && currentUser) {
@@ -5101,7 +5872,13 @@ function renderSyncUI() {
     if (stationNameEl) stationNameEl.textContent = shownStationName;
     if (stationIdEl) stationIdEl.textContent = shownStationId;
     if (userEmailEl) userEmailEl.textContent = formatUserIdentity(shownEmail, shownDisplayName);
-    const colModeNow = isCollector();
+    const colModeNow = isCollector() || pinnedSession?.role === 'collector';
+    const stCodeItem = $('csStationCodeItem');
+    if (stCodeItem) stCodeItem.style.display = colModeNow ? 'none' : '';
+    const updLinkIn = $('csActiveUpdateLinkInput');
+    if (updLinkIn) updLinkIn.style.display = colModeNow ? 'none' : '';
+    const updCopyBtn = $('csActiveUpdateCopyBtn');
+    if (updCopyBtn) updCopyBtn.style.display = colModeNow ? 'none' : '';
     if (userRoleEl) {
       userRoleEl.textContent = colModeNow ? '' : roleLabelAr(shownRole);
       userRoleEl.style.display = colModeNow ? 'none' : '';
@@ -5109,16 +5886,16 @@ function renderSyncUI() {
     const roleSepEl = $('csUserRoleSep');
     if (roleSepEl) roleSepEl.style.display = colModeNow ? 'none' : '';
     const roleMetaLbl = $('csUserRoleMetaLbl');
-    if (roleMetaLbl) roleMetaLbl.textContent = colModeNow ? 'حالة المزامنة' : 'الصلاحية';
+    if (roleMetaLbl) roleMetaLbl.textContent = colModeNow ? 'المزامنة' : 'الصلاحية';
     const fixedLinkIn = $('csFixedStationLinkInput');
     if (fixedLinkIn) fixedLinkIn.value = getFixedStationLink(shownStationId);
     if (lastSyncEl) {
-      if (currentUser && activeStationId) {
-        lastSyncEl.textContent = lastSyncAt ? `آخر مزامنة: ${lastSyncAt}` : 'جارٍ الاتصال…';
-      } else if (!isOnlineNow) {
-        lastSyncEl.textContent = 'جلسة مثبّتة (أوفلاين — ستتزامن تلقائياً)';
+      if (currentUser && activeStationId && syncState === 'synced') {
+        lastSyncEl.textContent = lastSyncAt ? `آخر مزامنة: ${lastSyncAt}` : 'متصل';
+      } else if (!isOnlineNow || syncState === 'offline') {
+        lastSyncEl.textContent = 'وضع محلي — المزامنة تلقائية عند عودة الشبكة';
       } else {
-        lastSyncEl.textContent = 'جارٍ استعادة الجلسة المثبّتة…';
+        lastSyncEl.textContent = lastSyncAt ? `آخر مزامنة: ${lastSyncAt}` : 'جارٍ الاتصال…';
       }
     }
 
@@ -5160,11 +5937,19 @@ function renderSyncUI() {
       }
     }
 
+    window.AlmunirAppUpdater?.syncUpdateLinkInputs?.(activeStationDoc?.appUpdateUrl);
+    const isOwnerNow = Boolean(
+      currentUser && activeStationId && (isBootstrappedAdmin(currentUser) || myRole === 'owner')
+    );
+    const waHref = getCollectorUpdateWhatsAppHref();
+    document.querySelectorAll('[data-cs-owner-share="1"]').forEach((el) => {
+      el.style.display = isOwnerNow ? '' : 'none';
+    });
+    document.querySelectorAll('[data-cs-wa-share="1"]').forEach((el) => {
+      if (el.tagName === 'A') el.href = waHref;
+    });
     const appUpdBox = $('csAppUpdateBox');
     if (appUpdBox) {
-      const isOwnerNow = Boolean(
-        currentUser && activeStationId && (isBootstrappedAdmin(currentUser) || myRole === 'owner')
-      );
       appUpdBox.style.display = isOwnerNow ? 'block' : 'none';
       if (isOwnerNow && activeStationDoc) {
         const pubBuild = Number(activeStationDoc.appLatestBuild) || 0;
@@ -5174,7 +5959,7 @@ function renderSyncUI() {
           badgeEl.textContent =
             pubBuild > 0 && pubVer
               ? `منشور: v${pubVer} (${pubBuild})${activeStationDoc.appUpdateMandatory ? ' · إلزامي' : ''}`
-              : `الحالي: v${window.ALMUNIR_APP_VERSION || '2.10.0'}`;
+              : `الحالي: v${window.ALMUNIR_APP_VERSION || '2.15.6'}`;
           badgeEl.style.color = pubBuild > 0 && pubVer ? '#0f7653' : '#486174';
         }
         const hydrateKey = `${activeStationId}:${pubBuild}:${pubVer}:${activeStationDoc.appUpdatePublishedAt || ''}`;
@@ -5182,10 +5967,11 @@ function renderSyncUI() {
           const activeEl = document.activeElement;
           const editingInside = activeEl && appUpdBox.contains(activeEl);
           if (!editingInside) {
-            const curBuild = Number(window.ALMUNIR_APP_BUILD) || 30;
-            if ($('csUpdVer')) $('csUpdVer').value = pubVer || window.ALMUNIR_APP_VERSION || '2.10.0';
-            if ($('csUpdBuild')) $('csUpdBuild').value = String(pubBuild > 0 ? pubBuild : curBuild + 1);
-            if ($('csUpdUrl')) $('csUpdUrl').value = String(activeStationDoc.appUpdateUrl || '');
+            const curBuild = Number(window.ALMUNIR_APP_BUILD) || 42;
+            const defaultUrl = window.AlmunirAppUpdater?.getDefaultUpdateUrl?.() || window.ALMUNIR_DEFAULT_UPDATE_URL || '';
+            if ($('csUpdVer')) $('csUpdVer').value = pubVer || window.ALMUNIR_APP_VERSION || '2.15.6';
+            if ($('csUpdBuild')) $('csUpdBuild').value = String(pubBuild > 0 ? pubBuild : curBuild);
+            if ($('csUpdUrl')) $('csUpdUrl').value = String(activeStationDoc.appUpdateUrl || defaultUrl);
             if ($('csUpdNotes')) $('csUpdNotes').value = String(activeStationDoc.appUpdateNotes || '');
             if ($('csUpdMandatory')) $('csUpdMandatory').checked = Boolean(activeStationDoc.appUpdateMandatory);
             appUpdBox.dataset.hydratedSid = hydrateKey;
@@ -5343,27 +6129,31 @@ function renderSyncUI() {
 
 // ── Startup Connection Validation ──
 async function testConnection() {
-  if (!db || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+  if (!db) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    setFirestoreNetworkOffline(true);
+    return;
+  }
+  const reachable = await checkNetworkReachable(1800);
+  if (!reachable) {
+    setFirestoreNetworkOffline(true);
+    if (!activeStationId && syncState !== 'synced') {
+      syncState = 'offline';
+      setStatus('', false);
+      renderSyncUI();
+    }
+    scheduleAutoReconnect();
+    return;
+  }
+  setFirestoreNetworkOffline(false);
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await withOfflineTimeout(getDocFromServer(doc(db, 'test', 'connection')), 4000);
   } catch (error) {
-    if (error instanceof Error && (error.message.includes('the client is offline') || error.code === 'unavailable')) {
-      const cfg = loadedFirebaseConfig;
-      if (cfg?.projectId && cfg?.apiKey) {
-        const dbId = encodeURIComponent(cfg.firestoreDatabaseId || '(default)');
-        const probeUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${dbId}/documents/test/connection?key=${encodeURIComponent(cfg.apiKey)}`;
-        try {
-          const r = await fetch(probeUrl, { method: 'GET', cache: 'no-store' });
-          if (r.status === 404 || r.status === 400) {
-            console.error('Please check your Firebase configuration.');
-            return;
-          }
-        } catch {
-          // Network cannot reach Firestore right now; stay cleanly in offline mode
-        }
-      }
+    if (isOfflineFirestoreError(error)) {
+      setFirestoreNetworkOffline(true);
       if (!activeStationId && syncState !== 'synced') {
         syncState = 'offline';
+        setStatus('', false);
         renderSyncUI();
       }
       scheduleAutoReconnect();
@@ -5500,23 +6290,38 @@ async function initCloudSync() {
       firebaseConfig = window.__ALMUNIR_FIREBASE_CONFIG__;
       saveCachedFirebaseConfig(firebaseConfig);
     } else {
-      let res = await fetch('/api/firebase-config').catch(() => null);
-      if (res && res.status === 503) {
-        firebaseConfig = readCachedFirebaseConfig();
-        if (!firebaseConfig) {
+      const fetchFast = (url, ms = 2500) => {
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const tmr = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+        return fetch(url, ctrl ? { signal: ctrl.signal } : undefined)
+          .finally(() => { if (tmr) clearTimeout(tmr); })
+          .catch(() => null);
+      };
+      const cachedCfg = readCachedFirebaseConfig();
+      if (cachedCfg?.apiKey && cachedCfg?.projectId) {
+        firebaseConfig = cachedCfg;
+        // Silently refresh cached config in background without delaying startup
+        fetchFast('/api/firebase-config', 2500).then(async (r) => {
+          if (r && r.ok) {
+            try {
+              const fresh = await r.json();
+              if (fresh?.apiKey && fresh?.projectId) saveCachedFirebaseConfig(fresh);
+            } catch {}
+          }
+        });
+      } else {
+        let res = await fetchFast('/api/firebase-config', 2500);
+        if (res && res.status === 503) {
           syncState = 'offline';
           renderSyncUI();
           return;
         }
-      } else {
         if (!res || !res.ok) {
-          res = await fetch('./firebase-config.json').catch(() => null);
+          res = await fetchFast('./firebase-config.json', 2000);
         }
         if (res && res.ok) {
           firebaseConfig = await res.json();
           saveCachedFirebaseConfig(firebaseConfig);
-        } else {
-          firebaseConfig = readCachedFirebaseConfig();
         }
       }
     }
@@ -5541,26 +6346,46 @@ async function initCloudSync() {
 
     testConnection();
 
-    onAuthStateChanged(auth, (user) => {
+    onAuthStateChanged(auth, async (user) => {
       authStateResolved = true;
       if (user) {
         handleSignedInUser(user);
       } else {
         clearAutoReconnect();
-        const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
-        clearStationListeners();
-        currentUser = null;
-        activeStationId = '';
-        userStations = [];
-        pendingInvitesDetected = [];
-        if (offlineNow && pinnedSession && !isExplicitSignOut) {
-          // Stay in pinned offline mode without kicking the collector out
+        const offlineFlag = typeof navigator !== 'undefined' && navigator.onLine === false;
+        if ((offlineFlag || syncState === 'offline') && pinnedSession && !isExplicitSignOut) {
+          clearStationListeners();
+          currentUser = null;
+          activeStationId = '';
+          userStations = [];
+          pendingInvitesDetected = [];
+          if (pinnedSession.role && !myRole) setMyRole(pinnedSession.role);
           syncState = 'offline';
+          setStatus('', false);
           renderSyncUI();
           return;
         }
         if (!isExplicitSignOut && pinnedSession) {
-          // Browser cleared token (e.g. cookies cleared); keep last identity for quick restore
+          // Verify true online reachability before expiring pinned session (lie-fi protection)
+          const reachable = await checkNetworkReachable(1800);
+          if (!reachable) {
+            clearStationListeners();
+            currentUser = null;
+            activeStationId = '';
+            userStations = [];
+            pendingInvitesDetected = [];
+            if (pinnedSession.role && !myRole) setMyRole(pinnedSession.role);
+            syncState = 'offline';
+            setStatus('', false);
+            renderSyncUI();
+            scheduleAutoReconnect();
+            return;
+          }
+          clearStationListeners();
+          currentUser = null;
+          activeStationId = '';
+          userStations = [];
+          pendingInvitesDetected = [];
           const wasCol = pinnedSession.role === 'collector';
           const label = formatUserIdentity(pinnedSession.email, pinnedSession.displayName);
           clearPinnedSession(false);
@@ -5568,6 +6393,11 @@ async function initCloudSync() {
           if (wasCol) clearCollectorLocalCache();
           setStatus(`انتهت صلاحية جلسة المتصفح للحساب (${label}). أعد تسجيل الدخول للاستئناف فوراً.`, false);
         } else {
+          clearStationListeners();
+          currentUser = null;
+          activeStationId = '';
+          userStations = [];
+          pendingInvitesDetected = [];
           setMyRole('');
         }
         syncState = 'idle';
@@ -5580,35 +6410,24 @@ async function initCloudSync() {
     if (urlStation) {
       savePendingStationParam(urlStation);
     }
-    const pendingSt = urlStation || readPendingStationParam() || PRIMARY_STATION_ID;
-    if (urlStation && !auth.currentUser && !pinnedSession) {
-      setLoginGateMessage(`سجّل الدخول بحسابك للاتصال بالمحطة «${pendingSt}».`, false, false);
-    }
-
     try {
       await getRedirectResult(auth);
     } catch (rErr) {
       const rCode = rErr?.code || '';
       if (rCode === 'auth/unauthorized-domain') {
-        reportGoogleAuthMsg('هذا النطاق غير مضاف في النطاقات المصرح بها لحساب Google في Firebase.', true, 'auth/unauthorized-domain');
+        reportGoogleAuthMsg('هذا النطاق غير مضاف في النطاقات المصرح بها في Firebase.', true, 'auth/unauthorized-domain');
       } else if (rCode === 'auth/operation-not-allowed') {
-        reportGoogleAuthMsg('خيار الدخول بحساب Google غير مفعّل في لوحة تحكم Firebase.', true, 'auth/operation-not-allowed');
-      } else if (rCode && rCode !== 'auth/no-auth-event') {
-        reportGoogleAuthMsg(rErr?.message || 'تعذر إتمام تسجيل الدخول بحساب Google.', true);
+        reportGoogleAuthMsg('خيار الدخول غير مفعّل في لوحة تحكم Firebase.', true, 'auth/operation-not-allowed');
+      } else if (rCode && rCode !== 'auth/no-auth-event' && !isOfflineFirestoreError(rErr)) {
+        reportGoogleAuthMsg(rErr?.message || 'تعذر إتمام تسجيل الدخول.', true);
       }
     }
   } catch (err) {
-    console.warn('Cloud sync init error:', err?.message || err);
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      syncState = 'offline';
-    } else if (pinnedSession) {
-      syncState = 'offline';
-      setStatus('تم الاحتفاظ بالجلسة المثبّتة محلياً — ستتم إعادة المزامنة فور استقرار الاتصال.', false);
-    } else {
-      syncState = 'error';
-      setStatus('تعذر تهيئة المزامنة السحابية حالياً. التطبيق يعمل محلياً بشكل طبيعي.', false);
-    }
+    console.warn('Cloud sync init offline/fallback:', err?.message || err);
+    syncState = 'offline';
+    setStatus('', false);
     renderSyncUI();
+    scheduleAutoReconnect();
   }
 }
 
@@ -5619,8 +6438,18 @@ function ensureInitialized() {
   return initPromise;
 }
 
-function tryReconnectIfNeeded() {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+async function tryReconnectIfNeeded() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    setFirestoreNetworkOffline(true);
+    return;
+  }
+  const reachable = await checkNetworkReachable(1800);
+  if (!reachable) {
+    setFirestoreNetworkOffline(true);
+    scheduleAutoReconnect();
+    return;
+  }
+  setFirestoreNetworkOffline(false);
   if (!auth) {
     initPromise = null;
     ensureInitialized();
@@ -5629,6 +6458,12 @@ function tryReconnectIfNeeded() {
   } else if (activeStationId) {
     flushOfflineQueue().then(() => {
       if (!isCollector()) pushLocalDiff(false);
+      if (typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync) {
+        window.AlmunirAppUpdater.checkOnSync(activeStationDoc, {
+          isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
+          autoApply: true,
+        }).catch(() => {});
+      }
     });
   } else {
     renderSyncUI();
@@ -5647,6 +6482,7 @@ if (typeof window !== 'undefined') {
   });
 
   window.addEventListener('offline', () => {
+    setFirestoreNetworkOffline(true);
     syncState = 'offline';
     renderSyncUI();
   });
@@ -5657,8 +6493,12 @@ if (typeof window !== 'undefined') {
     sendOwnerPasswordReset,
     setOwnerPassword,
     publishAppUpdate,
+    publishCurrentVersionNow,
     clearAppUpdate,
     checkAppUpdateNow,
+    getCollectorUpdateShareMessage,
+    copyCollectorUpdateMessage,
+    shareCollectorUpdateWhatsApp,
     createStaffPasswordAccount,
     copyLastCreatedCreds,
     clearLastCreatedCreds: () => {
@@ -5702,11 +6542,19 @@ if (typeof window !== 'undefined') {
     },
     openActivityLog: () => openPanel('activity'),
     setActivityQuickRange,
+    setActivitySubTab,
+    toggleActivitySort,
+    drillIntoActivityActor,
+    handleActivityBackBtn,
+    toggleActivityAdvFilters,
+    toggleActivityReportMenu,
+    closeActivityReportMenu,
     shiftActivityPeriod,
     onActivityMonthPick,
     onActivityCustomDate,
     resetActivityFilters,
     showMoreActivityRows,
+    printActivityCompactPDF,
     printActivityLog,
     exportActivityCsv,
     renderSyncUI,
