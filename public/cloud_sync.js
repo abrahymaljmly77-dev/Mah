@@ -27,8 +27,6 @@ import {
 import {
   getFirestore,
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
   memoryLocalCache,
   setLogLevel,
   enableNetwork,
@@ -54,6 +52,9 @@ const PRIMARY_STATION_ID = 'almunir_main';
 const LOCAL_ACTIVE_STATION_KEY = 'almunir_active_station_id_v1';
 const LOCAL_LAST_ROLE_KEY = 'almunir_last_role_v1';
 const LOCAL_OFFLINE_QUEUE_KEY = 'almunir_offline_queue_v1';
+const LOCAL_OFFLINE_DIRTY_KEY = 'almunir_offline_dirty_v1';
+const LOCAL_SYNCED_HASHES_KEY = 'almunir_synced_hashes_v1';
+const LOCAL_REST_AUTH_KEY = 'almunir_rest_auth_v1';
 const LOCAL_PINNED_SESSION_KEY = 'almunir_pinned_session_v1';
 const LOCAL_LAST_EMAIL_KEY = 'almunir_last_email_v1';
 const LOCAL_FIREBASE_CFG_KEY = 'almunir_firebase_cfg_v1';
@@ -79,6 +80,19 @@ export const OperationType = Object.freeze({
   WRITE: 'write',
 });
 
+const DEFAULT_FIREBASE_CONFIG = Object.freeze({
+  projectId: 'gen-lang-client-0406012233',
+  appId: '1:115441088237:web:b17c56f9136dd5fe6abee4',
+  apiKey: 'AIzaSyCGZzygC_0mDTvMmgWcpU3R741PL5yALXw',
+  authDomain: 'gen-lang-client-0406012233.firebaseapp.com',
+  firestoreDatabaseId: 'ai-studio-mah-261907b5-fa05-422e-ac9f-ae3ebe0d1a5a',
+  storageBucket: 'gen-lang-client-0406012233.firebasestorage.app',
+  messagingSenderId: '115441088237',
+  measurementId: '',
+  oAuthClientId: '115441088237-faab8jo4bag8nlqohll4sce72ft9gplt.apps.googleusercontent.com',
+  recaptchaSiteKey: '',
+});
+
 let firebaseApp = null;
 let loadedFirebaseConfig = null;
 let auth = null;
@@ -89,6 +103,7 @@ let authStateResolved = false;
 let loginGateDismissed = false;
 let unauthGateMessage = '';
 let lastCreatedShareText = '';
+let activeHandleUserSeq = 0;
 
 let currentUser = null;
 let isSigningIn = false;
@@ -97,6 +112,7 @@ let isApplyingRemote = false;
 let activeStationId = '';
 let activeStationDoc = null;
 let autoPublishedBuild = 0;
+let pendingLoginToastName = '';
 const UPD_MUTED_BUILD_KEY = 'almunir_upd_muted_build_v1';
 let pinnedSession = readPinnedSession();
 let isExplicitSignOut = false;
@@ -119,6 +135,8 @@ let reconnectAttempts = 0;
 let pushInFlight = false;
 let pushQueued = false;
 let flushInFlight = false;
+let offlineMergePushedThisConnect = false;
+let recentlyFlushedQueueCustomerIds = new Set();
 let initialLoadFlags = {};
 let remoteCollections = {
   customers: new Map(),
@@ -146,6 +164,9 @@ let statusMessage = '';
 let statusIsError = false;
 let syncState = 'idle'; // 'idle' | 'connecting' | 'syncing' | 'synced' | 'offline' | 'error'
 let firestoreNetworkDisabled = false;
+let firestorePoisoned = false;
+let firestoreNetToggleChain = Promise.resolve();
+let activeConnectSeq = 0;
 
 const $ = (id) => (typeof document !== 'undefined' ? document.getElementById(id) : null);
 
@@ -170,6 +191,10 @@ function writeCachedRole(role) {
 function normalizeGroupCode(v) {
   const s = String(v ?? '').trim();
   return ['1', '2', '3', '4'].includes(s) ? s : '';
+}
+
+function normalizeCustomerStatus(v) {
+  return String(v ?? '').trim() === 'suspended' ? 'suspended' : 'active';
 }
 
 function normalizeCollectorCode(v) {
@@ -299,6 +324,70 @@ function readCachedFirebaseConfig() {
   }
 }
 
+async function loadFirebaseConfig() {
+  if (loadedFirebaseConfig?.apiKey && loadedFirebaseConfig?.projectId) {
+    return loadedFirebaseConfig;
+  }
+  if (
+    typeof window !== 'undefined' &&
+    window.__ALMUNIR_FIREBASE_CONFIG__?.apiKey &&
+    window.__ALMUNIR_FIREBASE_CONFIG__?.projectId
+  ) {
+    loadedFirebaseConfig = window.__ALMUNIR_FIREBASE_CONFIG__;
+    saveCachedFirebaseConfig(loadedFirebaseConfig);
+    return loadedFirebaseConfig;
+  }
+  const fetchFastJson = async (url, ms = 2500) => {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const tmr = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+    try {
+      const res = await fetch(url, ctrl ? { signal: ctrl.signal, cache: 'no-store' } : { cache: 'no-store' });
+      if (!res || !res.ok) return null;
+      const data = await res.json();
+      return data?.apiKey && data?.projectId ? data : null;
+    } catch {
+      return null;
+    } finally {
+      if (tmr) clearTimeout(tmr);
+    }
+  };
+  const cachedCfg = readCachedFirebaseConfig();
+  const isOnlineHint = typeof navigator === 'undefined' || navigator.onLine !== false;
+  const isHttp = typeof location === 'undefined' || /^https?:$/i.test(location.protocol);
+  const isSinglePkg = typeof window !== 'undefined' && Boolean(window.__ALMUNIR_SINGLE_FILE__);
+  if (cachedCfg?.apiKey && cachedCfg?.projectId) {
+    loadedFirebaseConfig = cachedCfg;
+    if (isOnlineHint && isHttp && !isSinglePkg) {
+      fetchFastJson('/api/firebase-config', 2000).then((fresh) => {
+        if (fresh) {
+          loadedFirebaseConfig = fresh;
+          saveCachedFirebaseConfig(fresh);
+        }
+      });
+    }
+    return loadedFirebaseConfig;
+  }
+  if (isOnlineHint && isHttp && !isSinglePkg) {
+    const apiCfg = await fetchFastJson('/api/firebase-config', 2000);
+    if (apiCfg) {
+      loadedFirebaseConfig = apiCfg;
+      saveCachedFirebaseConfig(apiCfg);
+      return loadedFirebaseConfig;
+    }
+  }
+  if (isHttp && !isSinglePkg) {
+    const staticCfg = await fetchFastJson('./firebase-config.json', 1500);
+    if (staticCfg) {
+      loadedFirebaseConfig = staticCfg;
+      saveCachedFirebaseConfig(staticCfg);
+      return loadedFirebaseConfig;
+    }
+  }
+  loadedFirebaseConfig = { ...DEFAULT_FIREBASE_CONFIG };
+  saveCachedFirebaseConfig(loadedFirebaseConfig);
+  return loadedFirebaseConfig;
+}
+
 function savePendingStationParam(sid) {
   const clean = String(sid || '').trim();
   try {
@@ -347,11 +436,13 @@ function clearCollectorLocalCache() {
 
 async function ensureAuthPersistence() {
   if (!auth) return;
+  const raceTimeout = (p, ms = 1500) =>
+    Promise.race([Promise.resolve(p), new Promise((r) => setTimeout(r, ms))]);
   try {
-    await setPersistence(auth, indexedDBLocalPersistence);
+    await raceTimeout(setPersistence(auth, indexedDBLocalPersistence));
   } catch {
     try {
-      await setPersistence(auth, browserLocalPersistence);
+      await raceTimeout(setPersistence(auth, browserLocalPersistence));
     } catch {
       // ignore persistence fallback failure in restricted storage modes
     }
@@ -379,24 +470,6 @@ function normalizeStaffUsername(raw) {
     .toLowerCase();
 }
 
-function fallbackHexHash24(input) {
-  const bytes = new TextEncoder().encode(input);
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b1;
-  let h3 = 0x85ebca6b;
-  for (let i = 0; i < bytes.length; i += 1) {
-    const b = bytes[i];
-    h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
-    h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b) >>> 0;
-    h3 = Math.imul(h3 ^ (b ^ (i * 31)), 0xc2b2ae35) >>> 0;
-  }
-  return (
-    h1.toString(16).padStart(8, '0') +
-    h2.toString(16).padStart(8, '0') +
-    h3.toString(16).padStart(8, '0')
-  );
-}
-
 async function deriveStaffEmail(stationId, rawUsername) {
   const sid = String(stationId || PRIMARY_STATION_ID).trim();
   const norm = normalizeStaffUsername(rawUsername);
@@ -414,7 +487,7 @@ async function deriveStaffEmail(stationId, rawUsername) {
   } catch {
     hex24 = '';
   }
-  if (hex24.length !== 24) hex24 = fallbackHexHash24(payload);
+  if (hex24.length !== 24) hex24 = sha256HexSync(payload).slice(0, 24);
   return `st_${hex24}@${STAFF_EMAIL_DOMAIN}`;
 }
 
@@ -439,7 +512,7 @@ function writeLastStaffName(name) {
 function formatUserIdentity(email, displayName = '') {
   const em = String(email || '').trim().toLowerCase();
   if (isStaffEmail(em)) {
-    return displayName ? `${displayName} (دخول بكلمة سر)` : 'حساب بكلمة سر';
+    return displayName || 'موظف';
   }
   return em || displayName || '—';
 }
@@ -458,7 +531,7 @@ function openEmailProviderHelpModal() {
     `<div class="notice" style="margin-bottom:10px;line-height:1.7">
       لتشغيل حسابات <b>اسم المستخدم + كلمة السر</b> على مشروعك السحابي، فعّل خيار <b>Email/Password</b> مرة واحدة من لوحة Firebase:
     </div>
-    <ol style="margin:0 0 12px;padding-right:20px;line-height:1.9;font-size:13px;color:#0f2c44">
+    <ol style="margin:0 0 12px;padding-right:20px;line-height:1.9;font-size:13px;color:var(--title,#0f2c44)">
       <li>افتح صفحة طرق تسجيل الدخول عبر الزر أدناه (بحسابك <b>${escHtml(BOOTSTRAP_ADMIN_EMAIL)}</b>).</li>
       <li>اختر <b>Add new provider ← Email/Password</b>.</li>
       <li>فعّل الخيار الأول <b>Enable</b> ثم اضغط <b>Save</b>، وارجع هنا مباشرة.</li>
@@ -502,14 +575,672 @@ function pendingCountForStation(sid = activeStationId) {
   return q.filter((item) => !item.stationId || item.stationId === sid).length;
 }
 
+function readOfflineDirty() {
+  try {
+    const d = JSON.parse(localStorage.getItem(LOCAL_OFFLINE_DIRTY_KEY) || 'null');
+    if (d && typeof d === 'object' && d.stationId) return d;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function hasOfflineDirty(sid = activeStationId || pinnedSession?.stationId || '') {
+  const d = readOfflineDirty();
+  if (!d) return false;
+  return !sid || d.stationId === sid;
+}
+
+function markOfflineDirty(sid = activeStationId || pinnedSession?.stationId || '') {
+  const cleanSid = String(sid || '').trim();
+  if (!cleanSid || !SAFE_ID_RE.test(cleanSid)) return;
+  try {
+    localStorage.setItem(
+      LOCAL_OFFLINE_DIRTY_KEY,
+      JSON.stringify({ stationId: cleanSid, updatedAt: Date.now() })
+    );
+  } catch {
+    // ignore
+  }
+  renderPendingQueueBadge();
+}
+
+function clearOfflineDirty(sid = '') {
+  try {
+    if (!sid) {
+      localStorage.removeItem(LOCAL_OFFLINE_DIRTY_KEY);
+    } else {
+      const cur = readOfflineDirty();
+      if (cur && cur.stationId === sid) {
+        localStorage.removeItem(LOCAL_OFFLINE_DIRTY_KEY);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  renderPendingQueueBadge();
+}
+
+function readSyncedHashesBaseline(sid) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LOCAL_SYNCED_HASHES_KEY) || 'null');
+    if (raw && typeof raw === 'object' && (!sid || raw.stationId === sid)) return raw;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function writeSyncedHashesBaseline(sid) {
+  if (!sid || !SAFE_ID_RE.test(sid) || isCollector()) return;
+  try {
+    const cols = {};
+    for (const k of ['customers', 'bills', 'payments', 'accounts', 'ledger', 'energy', 'solarSystems', 'solarReadings']) {
+      const m = lastSyncedHashes[k];
+      if (m instanceof Map) {
+        const obj = {};
+        for (const [id, h] of m.entries()) obj[id] = h;
+        cols[k] = obj;
+      }
+    }
+    localStorage.setItem(
+      LOCAL_SYNCED_HASHES_KEY,
+      JSON.stringify({ stationId: sid, station: lastSyncedHashes.station || '', cols })
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function readRestAuth() {
+  try {
+    const d = JSON.parse(localStorage.getItem(LOCAL_REST_AUTH_KEY) || 'null');
+    if (d && typeof d === 'object' && d.refreshToken) return d;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function writeRestAuth(data) {
+  if (!data || !data.refreshToken) return;
+  try {
+    localStorage.setItem(
+      LOCAL_REST_AUTH_KEY,
+      JSON.stringify({
+        uid: String(data.uid || ''),
+        email: String(data.email || '').toLowerCase(),
+        refreshToken: String(data.refreshToken || ''),
+        idToken: String(data.idToken || ''),
+        expiresAt: Number(data.expiresAt) || 0,
+      })
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function clearRestAuth() {
+  try {
+    localStorage.removeItem(LOCAL_REST_AUTH_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function toFsValue(val) {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { integerValue: '0' };
+    return Number.isInteger(val) && Math.abs(val) <= 9007199254740991
+      ? { integerValue: String(val) }
+      : { doubleValue: val };
+  }
+  if (typeof val === 'string') return { stringValue: val };
+  if (Array.isArray(val)) return { arrayValue: { values: val.map((x) => toFsValue(x)) } };
+  if (typeof val === 'object') {
+    const fields = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) fields[k] = toFsValue(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+function fromFsValue(v) {
+  if (!v || typeof v !== 'object') return undefined;
+  if ('stringValue' in v) return v.stringValue;
+  if ('booleanValue' in v) return Boolean(v.booleanValue);
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('nullValue' in v) return null;
+  if ('timestampValue' in v) return v.timestampValue;
+  if ('arrayValue' in v) {
+    return Array.isArray(v.arrayValue?.values) ? v.arrayValue.values.map(fromFsValue) : [];
+  }
+  if ('mapValue' in v) return fromFsFields(v.mapValue?.fields || {});
+  return undefined;
+}
+
+function fromFsFields(fields) {
+  const out = {};
+  if (!fields || typeof fields !== 'object') return out;
+  for (const [k, v] of Object.entries(fields)) {
+    const decoded = fromFsValue(v);
+    if (decoded !== undefined) out[k] = decoded;
+  }
+  return out;
+}
+
+function toFsFields(obj) {
+  const fields = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (v === undefined) continue;
+    fields[k] = toFsValue(v);
+  }
+  return fields;
+}
+
+function makeServerTimeTransforms(tsFields = ['updatedAt']) {
+  return (tsFields || []).map((fieldPath) => ({
+    fieldPath,
+    setToServerValue: 'REQUEST_TIME',
+  }));
+}
+
+async function ensureRestIdToken(cfg) {
+  const authRec = readRestAuth();
+  if (!authRec || !authRec.refreshToken || !cfg?.apiKey) return { ok: false, reason: 'missing' };
+  if (authRec.idToken && Number(authRec.expiresAt) > Date.now() + 60000) {
+    return { ok: true, idToken: authRec.idToken, uid: authRec.uid, email: authRec.email };
+  }
+  try {
+    const res = await withOfflineTimeout(
+      fetch(`https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(cfg.apiKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(authRec.refreshToken)}`,
+      }),
+      7000
+    );
+    const data = await res.json();
+    if (!res.ok || !data?.id_token) {
+      const errMsg = String(data?.error?.message || '').toUpperCase();
+      if (
+        errMsg.includes('INVALID_REFRESH_TOKEN') ||
+        errMsg.includes('TOKEN_EXPIRED') ||
+        errMsg.includes('USER_DISABLED') ||
+        errMsg.includes('USER_NOT_FOUND')
+      ) {
+        clearRestAuth();
+        return { ok: false, reason: 'revoked' };
+      }
+      return { ok: false, reason: 'offline' };
+    }
+    const nextAuth = {
+      uid: String(data.user_id || authRec.uid || ''),
+      email: String(authRec.email || '').toLowerCase(),
+      refreshToken: String(data.refresh_token || authRec.refreshToken),
+      idToken: String(data.id_token),
+      expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+    };
+    writeRestAuth(nextAuth);
+    return { ok: true, idToken: nextAuth.idToken, uid: nextAuth.uid, email: nextAuth.email };
+  } catch {
+    return { ok: false, reason: 'offline' };
+  }
+}
+
+async function restGetDocJson(cfg, idToken, docPath) {
+  const dbId = cfg.firestoreDatabaseId || '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(dbId)}/documents/${docPath}`;
+  const res = await withOfflineTimeout(
+    fetch(url, { headers: { Authorization: `Bearer ${idToken}` } }),
+    6500
+  );
+  if (res.status === 404) return { exists: false, data: null };
+  if (res.status === 403) return { forbidden: true, data: null };
+  if (!res.ok) throw new Error(`REST ${res.status}`);
+  const j = await res.json();
+  const data = fromFsFields(j.fields || {});
+  if (!data.id && j.name) {
+    data.id = String(j.name).split('/').pop() || '';
+  }
+  return { exists: true, data };
+}
+
+async function restListColJson(cfg, idToken, colPath, eqFilter = null) {
+  const dbId = cfg.firestoreDatabaseId || '(default)';
+  const out = new Map();
+  if (eqFilter && eqFilter.field) {
+    const parts = String(colPath || '').split('/').filter(Boolean);
+    const colId = parts.pop() || '';
+    const parentPath = parts.join('/');
+    const parentUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(dbId)}/documents${parentPath ? `/${parentPath}` : ''}:runQuery`;
+    const body = {
+      structuredQuery: {
+        from: [{ collectionId: colId }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: eqFilter.field },
+            op: 'EQUAL',
+            value: toFsValue(eqFilter.value),
+          },
+        },
+      },
+    };
+    const res = await withOfflineTimeout(
+      fetch(parentUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      }),
+      9000
+    );
+    if (res.status === 404) return out;
+    if (res.status === 403) throw Object.assign(new Error('permission-denied'), { code: 'permission-denied' });
+    if (!res.ok) throw new Error(`REST runQuery ${res.status}`);
+    const rows = await res.json();
+    if (Array.isArray(rows)) {
+      for (const r of rows) {
+        const d = r && r.document;
+        if (!d || !d.name) continue;
+        const id = String(d.name).split('/').pop() || '';
+        if (!id) continue;
+        const obj = fromFsFields(d.fields || {});
+        obj.id = id;
+        out.set(id, obj);
+      }
+    }
+    return out;
+  }
+  let pageToken = '';
+  for (let p = 0; p < 25; p++) {
+    const q = pageToken
+      ? `?pageSize=300&pageToken=${encodeURIComponent(pageToken)}`
+      : '?pageSize=300';
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(dbId)}/documents/${colPath}${q}`;
+    const res = await withOfflineTimeout(
+      fetch(url, { headers: { Authorization: `Bearer ${idToken}` } }),
+      8500
+    );
+    if (res.status === 404) break;
+    if (res.status === 403) throw Object.assign(new Error('permission-denied'), { code: 'permission-denied' });
+    if (!res.ok) throw new Error(`REST list ${res.status}`);
+    const j = await res.json();
+    const docs = Array.isArray(j.documents) ? j.documents : [];
+    for (const d of docs) {
+      const id = String(d.name || '').split('/').pop() || '';
+      if (!id) continue;
+      const obj = fromFsFields(d.fields || {});
+      obj.id = id;
+      out.set(id, obj);
+    }
+    if (!j.nextPageToken) break;
+    pageToken = j.nextPageToken;
+  }
+  return out;
+}
+
+async function restCommitWrites(cfg, idToken, writes) {
+  if (!writes.length) return;
+  const dbId = cfg.firestoreDatabaseId || '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(dbId)}/documents:commit`;
+  for (let i = 0; i < writes.length; i += 60) {
+    const chunk = writes.slice(i, i + 60);
+    const res = await withOfflineTimeout(
+      fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ writes: chunk }),
+      }),
+      10000
+    );
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      const e = new Error(errBody || `REST commit ${res.status}`);
+      if (res.status === 403) e.code = 'permission-denied';
+      throw e;
+    }
+  }
+}
+
+let restFallbackSyncInFlight = false;
+async function syncViaRestFallbackIfNeeded(forcePush = false) {
+  if (restFallbackSyncInFlight) return false;
+  if (!hasValidPinnedSession()) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  const cfg = loadedFirebaseConfig || readCachedFirebaseConfig() || (await loadFirebaseConfig().catch(() => null));
+  if (!cfg?.apiKey || !cfg?.projectId) return false;
+  const tok = await ensureRestIdToken(cfg);
+  if (!tok.ok) {
+    if (tok.reason === 'revoked') {
+      await kickSuspendedOrDisabledSession('انتهت صلاحية الجلسة أو تم إيقاف الحساب. أعد تسجيل الدخول.');
+    }
+    return false;
+  }
+  const sid = pinnedSession.stationId;
+  const uid = tok.uid || pinnedSession.uid;
+  const email = (tok.email || pinnedSession.email || '').toLowerCase();
+  const isOwnerEmail = Boolean(email && email === BOOTSTRAP_ADMIN_EMAIL);
+  const dbId = cfg.firestoreDatabaseId || '(default)';
+  const docPrefix = `projects/${cfg.projectId}/databases/${dbId}/documents`;
+
+  restFallbackSyncInFlight = true;
+  syncState = 'syncing';
+  renderSyncUI();
+  try {
+    // 1. Verify member & station are active
+    const mRes = await restGetDocJson(cfg, tok.idToken, `stations/${encodeURIComponent(sid)}/members/${encodeURIComponent(uid)}`);
+    if (mRes.forbidden || (mRes.exists && mRes.data?.status === 'disabled' && !isOwnerEmail)) {
+      await kickSuspendedOrDisabledSession('تم إيقاف هذا الحساب مؤقتاً من قِبل إدارة المحطة.');
+      return false;
+    }
+    const stRes = await restGetDocJson(cfg, tok.idToken, `stations/${encodeURIComponent(sid)}`);
+    if (stRes.forbidden || (stRes.exists && stRes.data?.status === 'suspended' && !isOwnerEmail)) {
+      await kickSuspendedOrDisabledSession('تم إيقاف هذه المحطة مؤقتاً من قِبل المالك.');
+      return false;
+    }
+    if (!mRes.exists && !isOwnerEmail) {
+      await kickSuspendedOrDisabledSession('لم يعد هذا الحساب مصرحاً بالدخول لهذه المحطة.');
+      return false;
+    }
+    const role = (mRes.exists && mRes.data?.role) ? String(mRes.data.role) : pinnedSession.role;
+    setMyRole(role);
+
+    // 2. Flush pending field queue via REST
+    const queue = readOfflineQueue();
+    const mine = queue.filter((it) => !it.stationId || it.stationId === sid);
+    const doneQueueIds = new Set();
+    const flushedCids = new Set();
+    let pushedOpsCount = 0;
+
+    for (const item of mine) {
+      const writes = [];
+      if (item.action === 'reading' && item.bill) {
+        const cleanBill = sanitizeBill(item.bill, sid, uid);
+        if (cleanBill) {
+          const existing = await restGetDocJson(cfg, tok.idToken, `stations/${sid}/bills/${cleanBill.id}`).catch(() => null);
+          if (!existing?.exists) {
+            writes.push({
+              update: {
+                name: `${docPrefix}/stations/${sid}/bills/${cleanBill.id}`,
+                fields: toFsFields(cleanBill),
+              },
+              updateTransforms: makeServerTimeTransforms(['updatedAt']),
+            });
+            const cid = toSafeDocId(item.customerId || item.bill.customerId, 'c');
+            const cSnap = await restGetDocJson(cfg, tok.idToken, `stations/${sid}/customers/${cid}`).catch(() => null);
+            if (cSnap?.exists && cSnap.data) {
+              const nextBal = roundMoney((Number(cSnap.data.balance) || 0) + (Number(item.deltaBalance) || 0));
+              writes.push({
+                update: {
+                  name: `${docPrefix}/stations/${sid}/customers/${cid}`,
+                  fields: toFsFields({
+                    previousRead: clampNonNeg(item.customerPatch?.previousRead ?? cleanBill.previous),
+                    currentRead: clampNonNeg(item.customerPatch?.currentRead ?? cleanBill.current),
+                    meter: clampNonNeg(item.customerPatch?.meter ?? cleanBill.current),
+                    balance: nextBal,
+                    updatedBy: uid,
+                  }),
+                },
+                updateMask: { fieldPaths: ['previousRead', 'currentRead', 'meter', 'balance', 'updatedBy'] },
+                updateTransforms: makeServerTimeTransforms(['updatedAt']),
+              });
+            }
+          }
+        }
+      } else if (item.action === 'payment' && item.payment) {
+        const cleanPay = sanitizePayment(item.payment, sid, uid);
+        if (cleanPay) {
+          const existing = await restGetDocJson(cfg, tok.idToken, `stations/${sid}/payments/${cleanPay.id}`).catch(() => null);
+          if (!existing?.exists) {
+            writes.push({
+              update: {
+                name: `${docPrefix}/stations/${sid}/payments/${cleanPay.id}`,
+                fields: toFsFields(cleanPay),
+              },
+              updateTransforms: makeServerTimeTransforms(['updatedAt']),
+            });
+            const cid = toSafeDocId(item.customerId || item.payment.customerId, 'c');
+            const cSnap = await restGetDocJson(cfg, tok.idToken, `stations/${sid}/customers/${cid}`).catch(() => null);
+            if (cSnap?.exists && cSnap.data) {
+              const nextBal = roundMoney((Number(cSnap.data.balance) || 0) + (Number(item.deltaBalance) || 0));
+              writes.push({
+                update: {
+                  name: `${docPrefix}/stations/${sid}/customers/${cid}`,
+                  fields: toFsFields({ balance: nextBal, updatedBy: uid }),
+                },
+                updateMask: { fieldPaths: ['balance', 'updatedBy'] },
+                updateTransforms: makeServerTimeTransforms(['updatedAt']),
+              });
+            }
+          }
+        }
+      } else if (item.action === 'phone_update' && item.customerId && item.customerPatch) {
+        const cid = toSafeDocId(item.customerId, 'c');
+        writes.push({
+          update: {
+            name: `${docPrefix}/stations/${sid}/customers/${cid}`,
+            fields: toFsFields({ phone: clampRawStr(item.customerPatch.phone ?? '', 60), updatedBy: uid }),
+          },
+          updateMask: { fieldPaths: ['phone', 'updatedBy'] },
+          updateTransforms: makeServerTimeTransforms(['updatedAt']),
+        });
+      }
+      if (item.activity) {
+        const cleanAct = sanitizeActivityLog(item.activity, sid, { uid, email, displayName: pinnedSession.displayName }, role);
+        if (cleanAct) {
+          writes.push({
+            update: {
+              name: `${docPrefix}/stations/${sid}/activity/${cleanAct.id}`,
+              fields: toFsFields(cleanAct),
+            },
+            updateTransforms: makeServerTimeTransforms(['createdAt']),
+          });
+        }
+      }
+      if (writes.length) {
+        await restCommitWrites(cfg, tok.idToken, writes);
+        pushedOpsCount++;
+        if (item.customerId && (item.action === 'reading' || item.action === 'payment')) {
+          flushedCids.add(toSafeDocId(item.customerId, 'c'));
+        }
+      }
+      doneQueueIds.add(item.queueId);
+    }
+    if (doneQueueIds.size) {
+      writeOfflineQueue(readOfflineQueue().filter((it) => !doneQueueIds.has(it.queueId)));
+    }
+
+    // 3. Pull remote collections via REST
+    activeStationDoc = stRes.exists ? stRes.data : activeStationDoc;
+    const isColRole = role === 'collector';
+    const colList = isColRole
+      ? ['customers', 'bills', 'payments']
+      : ['customers', 'bills', 'payments', 'accounts', 'ledger', 'energy', 'solarSystems', 'solarReadings'];
+    const pulled = {};
+    for (const cName of colList) {
+      const filter = isColRole
+        ? (cName === 'payments' ? { field: 'updatedBy', value: uid } : { field: 'stationId', value: sid })
+        : { field: 'stationId', value: sid };
+      pulled[cName] = await restListColJson(cfg, tok.idToken, `stations/${sid}/${cName}`, filter);
+    }
+
+    // 4. For full members, merge dirty local changes with remote and push diff via REST
+    const bridge = window.almunirBackup;
+    const patch = {};
+    if (activeStationDoc) {
+      patch.settings = {
+        name: activeStationDoc.name || 'المنير',
+        rate: Number(activeStationDoc.rate) || 0,
+        debtAlertThreshold: Number(activeStationDoc.debtAlertThreshold) || 0,
+        phone: activeStationDoc.phone || '',
+        address: activeStationDoc.address || '',
+        emergencyPhone: activeStationDoc.emergencyPhone || '',
+        delegateName: activeStationDoc.delegateName || '',
+        delegatePhone: activeStationDoc.delegatePhone || '',
+        note: activeStationDoc.note || '',
+      };
+    }
+
+    const pushWrites = [];
+    const baseline = readSyncedHashesBaseline(sid);
+    const localMaps = !isColRole ? buildLocalNormalizedMaps(sid, uid) : null;
+    const localRaw = bridge?.getRawData ? bridge.getRawData() : null;
+
+    for (const cName of colList) {
+      const rCol = pulled[cName] || new Map();
+      const targetMap = new Map();
+      const srvHashes = new Map();
+      for (const [id, d] of rCol.entries()) {
+        targetMap.set(id, docToLocalByCol(cName, d));
+        const normFromSrv = sanitizeForCollection(cName, docToLocalByCol(cName, d), sid, uid, localMaps);
+        if (normFromSrv) srvHashes.set(id, stableHash(normFromSrv));
+      }
+      if (!isColRole && localMaps && (hasOfflineDirty(sid) || forcePush)) {
+        const lCol = localMaps[cName];
+        const bCol = baseline?.cols?.[cName] || null;
+        for (const [id, normDoc] of lCol.entries()) {
+          const lh = stableHash(normDoc);
+          const bh = bCol ? bCol[id] : undefined;
+          if (forcePush || !bCol || bh !== lh) {
+            if (cName === 'customers' && flushedCids.has(id) && targetMap.has(id)) {
+              const srvC = targetMap.get(id);
+              const mergedC = docToLocalCustomer(normDoc);
+              mergedC.balance = srvC.balance;
+              mergedC.previousRead = srvC.previousRead;
+              mergedC.currentRead = srvC.currentRead;
+              mergedC.meter = srvC.meter;
+              targetMap.set(id, mergedC);
+            } else {
+              targetMap.set(id, docToLocalByCol(cName, normDoc));
+              if (srvHashes.get(id) !== lh) {
+                pushWrites.push({
+                  update: {
+                    name: `${docPrefix}/stations/${sid}/${cName}/${id}`,
+                    fields: toFsFields(normDoc),
+                  },
+                  updateTransforms: makeServerTimeTransforms(['updatedAt']),
+                });
+              }
+            }
+          }
+        }
+        if (bCol && !forcePush) {
+          for (const [prevId, prevHash] of Object.entries(bCol)) {
+            if (!lCol.has(prevId) && targetMap.has(prevId) && srvHashes.get(prevId) === prevHash) {
+              targetMap.delete(prevId);
+              pushWrites.push({ delete: `${docPrefix}/stations/${sid}/${cName}/${prevId}` });
+            }
+          }
+        }
+      }
+      patch[cName] = Array.from(targetMap.values());
+      lastSyncedHashes[cName] = new Map();
+      for (const [id, item] of targetMap.entries()) {
+        const normFinal = sanitizeForCollection(cName, item, sid, uid, localMaps);
+        if (normFinal) lastSyncedHashes[cName].set(id, stableHash(normFinal));
+      }
+    }
+
+    if (!isColRole && (role === 'owner' || role === 'admin') && localMaps && (hasOfflineDirty(sid) || forcePush) && localRaw?.settings) {
+      const stHash = stableHash(localMaps.station);
+      if (forcePush || !baseline?.station || baseline.station !== stHash) {
+        patch.settings = { ...(patch.settings || {}), ...localRaw.settings };
+        pushWrites.push({
+          update: {
+            name: `${docPrefix}/stations/${sid}`,
+            fields: toFsFields(localMaps.station),
+          },
+          updateMask: { fieldPaths: Object.keys(localMaps.station) },
+          updateTransforms: makeServerTimeTransforms(['updatedAt']),
+        });
+        lastSyncedHashes.station = stHash;
+      }
+    }
+
+    if (pushWrites.length) {
+      await restCommitWrites(cfg, tok.idToken, pushWrites);
+    }
+
+    if (bridge?.applyCloudSnapshot) {
+      patch.customers = (patch.customers || []).sort((a, b) => String(b.id ?? '').localeCompare(String(a.id ?? ''), undefined, { numeric: true }));
+      patch.bills = (patch.bills || []).sort(sortByDateDescIdDesc);
+      patch.payments = (patch.payments || []).sort(sortByDateDescIdDesc);
+      if (isColRole) {
+        patch.accounts = []; patch.ledger = []; patch.energy = []; patch.solarSystems = []; patch.solarReadings = [];
+      } else {
+        patch.accounts = (patch.accounts || []).sort((a, b) => String(b.id ?? '').localeCompare(String(a.id ?? ''), undefined, { numeric: true }));
+        patch.ledger = (patch.ledger || []).sort(sortByDateDescIdDesc);
+        patch.energy = (patch.energy || []).sort(sortByDateDescIdDesc);
+        patch.solarSystems = (patch.solarSystems || []).sort((a, b) => String(a.id ?? '').localeCompare(String(b.id ?? ''), undefined, { numeric: true }));
+        patch.solarReadings = (patch.solarReadings || []).sort(sortByDateDescIdDesc);
+      }
+      isApplyingRemote = true;
+      try { bridge.applyCloudSnapshot(patch); } finally { isApplyingRemote = false; }
+    }
+
+    clearOfflineDirty(sid);
+    writeSyncedHashesBaseline(sid);
+    lastSyncAt = new Date().toLocaleTimeString('ar', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    syncState = 'synced';
+    setStatus(pushWrites.length || pushedOpsCount ? `تمت مزامنة ${pushWrites.length + pushedOpsCount} سجل مع السحابة.` : '');
+    if (pushWrites.length || pushedOpsCount) {
+      toast(`تمت مزامنة ${pushWrites.length + pushedOpsCount} عملية محلية مع السحابة`);
+    }
+    if (!isCollector() && typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync && activeStationDoc) {
+      window.AlmunirAppUpdater.checkOnSync(activeStationDoc, { isOwner: isOwnerEmail || role === 'owner', autoApply: true }).catch(() => {});
+    }
+    return true;
+  } catch (err) {
+    if (String(err?.code || '') === 'permission-denied') {
+      await kickSuspendedOrDisabledSession('تم إيقاف الحساب أو المحطة أو لم تعد مصرحاً بالدخول.');
+      return false;
+    }
+    syncState = 'offline';
+    scheduleAutoReconnect();
+    return false;
+  } finally {
+    restFallbackSyncInFlight = false;
+    renderSyncUI();
+    renderPendingQueueBadge();
+  }
+}
+
+function sanitizeForCollection(colName, raw, sid, uid, maps) {
+  switch (colName) {
+    case 'customers': return sanitizeCustomer(raw, sid, uid);
+    case 'bills': return sanitizeBill(raw, sid, uid);
+    case 'payments': return sanitizePayment(raw, sid, uid);
+    case 'accounts': return sanitizeAccount(raw, sid, uid);
+    case 'ledger': return sanitizeLedgerEntry(raw, sid, uid, null);
+    case 'energy': return sanitizeEnergyRecord(raw, sid, uid);
+    case 'solarSystems': return sanitizeSolarSystem(raw, sid, uid);
+    case 'solarReadings': return sanitizeSolarReading(raw, sid, uid, null);
+    default: return null;
+  }
+}
+
 function renderPendingQueueBadge() {
   const count = pendingCountForStation();
+  const dirty = hasOfflineDirty();
   const text = count
     ? `${count} ${count === 1 ? 'عملية' : 'عمليات'} محفوظة محلياً بانتظار الإنترنت`
-    : '';
+    : dirty
+      ? 'تعديلات محلية بانتظار المزامنة'
+      : '';
   document.querySelectorAll('[data-pending-ops]').forEach((el) => {
     el.textContent = text;
-    el.style.display = count ? 'inline-block' : 'none';
+    el.style.display = text ? 'inline-block' : 'none';
   });
 }
 
@@ -553,6 +1284,10 @@ function isCollector() {
   return myRole === 'collector';
 }
 
+function isAccountant() {
+  return myRole === 'editor';
+}
+
 function isFullMember() {
   return myRole === 'owner' || myRole === 'admin' || myRole === 'editor';
 }
@@ -565,10 +1300,31 @@ function canChangeRoles() {
   return myRole === 'owner' || isBootstrappedAdmin();
 }
 
+function canViewActivityLog() {
+  return isFullMember() || isBootstrappedAdmin();
+}
+
+function canToggleCustomerStatus() {
+  return isFullMember() || isBootstrappedAdmin();
+}
+
+function canAssignRole(targetCurrentRole = '', nextRole = '') {
+  if (targetCurrentRole === 'owner') return false;
+  if (canChangeRoles()) {
+    return !nextRole || ['admin', 'editor', 'collector'].includes(nextRole);
+  }
+  if (canManageStation()) {
+    const curOk = !targetCurrentRole || targetCurrentRole === 'collector' || targetCurrentRole === 'editor';
+    const nextOk = !nextRole || nextRole === 'collector' || nextRole === 'editor';
+    return curOk && nextOk;
+  }
+  return false;
+}
+
 function roleLabelAr(role) {
   if (role === 'owner') return 'مالك المحطة';
   if (role === 'admin') return 'مدير مشارك';
-  if (role === 'editor') return 'محاسب / مشرف عام';
+  if (role === 'editor') return 'محاسب (الحسابات والتقارير والسجل)';
   if (role === 'collector') return 'متحصّل وقارئ عدادات (محدود)';
   return 'عضو';
 }
@@ -639,22 +1395,52 @@ function withOfflineTimeout(promise, ms = 4500) {
   });
 }
 
-async function checkNetworkReachable(ms = 1800) {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
-  if (typeof location !== 'undefined' && location.protocol === 'file:') return false;
-  try {
-    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-    const tmr = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
-    const res = await fetch('/version.json?probe=' + Date.now(), {
-      method: 'GET',
-      cache: 'no-store',
-      signal: ctrl ? ctrl.signal : undefined,
-    });
-    if (tmr) clearTimeout(tmr);
-    return Boolean(res && res.ok);
-  } catch {
+let _lastNetProbeFailAt = 0;
+let _netProbeInFlight = null;
+
+async function checkNetworkReachable(ms = 2600, force = false) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    _lastNetProbeFailAt = Date.now();
     return false;
   }
+  const now = Date.now();
+  if (!force && _lastNetProbeFailAt && now - _lastNetProbeFailAt < 10000) {
+    return false;
+  }
+  if (_netProbeInFlight) return _netProbeInFlight;
+  const host = typeof location !== 'undefined' ? String(location.hostname || '').toLowerCase() : '';
+  const isLocalHost =
+    (typeof location !== 'undefined' && location.protocol === 'file:') ||
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host.endsWith('.androidplatform.net') ||
+    host.endsWith('.localhost');
+  const isSingle = typeof window !== 'undefined' && Boolean(window.__ALMUNIR_SINGLE_FILE__);
+  const remoteUrl =
+    (typeof window !== 'undefined' && window.ALMUNIR_REMOTE_VERSION_URL) ||
+    'https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/version.json';
+  const probeUrl = ((isSingle || isLocalHost) ? remoteUrl : '/version.json') + '?probe=' + now;
+  _netProbeInFlight = (async () => {
+    try {
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const tmr = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+      const res = await fetch(probeUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      if (tmr) clearTimeout(tmr);
+      const ok = Boolean(res && (res.ok || res.status === 304));
+      _lastNetProbeFailAt = ok ? 0 : Date.now();
+      return ok;
+    } catch {
+      _lastNetProbeFailAt = Date.now();
+      return false;
+    } finally {
+      _netProbeInFlight = null;
+    }
+  })();
+  return _netProbeInFlight;
 }
 
 function clearAutoReconnect() {
@@ -665,18 +1451,49 @@ function clearAutoReconnect() {
   reconnectAttempts = 0;
 }
 
+function isFirestoreInternalAssertionError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return msg.includes('internal assertion failed') || msg.includes('unexpected state');
+}
+
+function markFirestorePoisoned(err) {
+  if (firestorePoisoned) return;
+  firestorePoisoned = true;
+  clearAutoReconnect();
+  try {
+    clearStationListeners();
+  } catch {
+    // ignore
+  }
+  firestoreNetworkDisabled = true;
+  console.warn('Firestore internal state assertion intercepted; switching to REST sync:', err?.message || err);
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    syncState = 'syncing';
+    renderSyncUI();
+    syncViaRestFallbackIfNeeded(false).catch(() => {});
+  } else {
+    syncState = 'offline';
+    setStatus('', false);
+    renderSyncUI();
+  }
+}
+
 function scheduleAutoReconnect() {
   if (typeof window === 'undefined' || reconnectTimer) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-  if (reconnectAttempts >= 6) return;
-  const delayMs = Math.min(60000, Math.round(6000 * Math.pow(1.8, reconnectAttempts)));
+  const step = Math.min(reconnectAttempts, 4);
+  const delayMs = Math.min(45000, Math.round(5000 * Math.pow(1.7, step)));
   reconnectAttempts++;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (firestorePoisoned) {
+      syncViaRestFallbackIfNeeded(false).catch(() => {});
+      return;
+    }
     if (auth?.currentUser && !activeStationId) {
       handleSignedInUser(auth.currentUser);
-    } else if (activeStationId && syncState === 'offline') {
+    } else if (syncState === 'offline' || hasOfflineDirty() || pendingCountForStation() > 0) {
       tryReconnectIfNeeded();
     }
   }, delayMs);
@@ -685,15 +1502,26 @@ function scheduleAutoReconnect() {
 function setFirestoreNetworkOffline(offline) {
   if (!db) return;
   const wantOff = Boolean(offline);
+  if (firestorePoisoned && !wantOff) return;
   if (wantOff === firestoreNetworkDisabled) return;
   firestoreNetworkDisabled = wantOff;
-  try {
-    if (wantOff) {
-      disableNetwork(db).catch(() => {});
-    } else {
-      enableNetwork(db).catch(() => {});
-    }
-  } catch {}
+  firestoreNetToggleChain = firestoreNetToggleChain
+    .then(async () => {
+      if (!db) return;
+      if (firestorePoisoned && !wantOff) return;
+      try {
+        if (wantOff) {
+          await disableNetwork(db);
+        } else {
+          await enableNetwork(db);
+        }
+      } catch (err) {
+        if (isFirestoreInternalAssertionError(err)) {
+          markFirestorePoisoned(err);
+        }
+      }
+    })
+    .catch(() => {});
 }
 
 function createResilientFirestore(app, databaseId) {
@@ -701,27 +1529,15 @@ function createResilientFirestore(app, databaseId) {
   try {
     setLogLevel('silent');
   } catch {}
-  const transportOpts = {
+  const opts = {
     experimentalAutoDetectLongPolling: true,
     useFetchStreams: false,
+    localCache: memoryLocalCache(),
   };
   try {
-    const opts = {
-      ...transportOpts,
-      localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
-    };
     return dbId ? initializeFirestore(app, opts, dbId) : initializeFirestore(app, opts);
-  } catch (firstErr) {
-    const msg = String(firstErr?.message || '');
-    if (msg.includes('already been called') || msg.includes('already exists')) {
-      return dbId ? getFirestore(app, dbId) : getFirestore(app);
-    }
-    try {
-      const memOpts = { ...transportOpts, localCache: memoryLocalCache() };
-      return dbId ? initializeFirestore(app, memOpts, dbId) : initializeFirestore(app, memOpts);
-    } catch {
-      return dbId ? getFirestore(app, dbId) : getFirestore(app);
-    }
+  } catch {
+    return dbId ? getFirestore(app, dbId) : getFirestore(app);
   }
 }
 
@@ -957,6 +1773,7 @@ export function sanitizeCustomer(raw, stationId, uid) {
     meterNo: clampRawStr(raw.meterNo, 80),
     address: clampRawStr(raw.address, 240),
     group: normalizeGroupCode(raw.group),
+    status: normalizeCustomerStatus(raw.status),
     subscription: clampNonNeg(raw.subscription, 1000000000),
     previousRead: clampNonNeg(raw.previousRead),
     currentRead,
@@ -1167,6 +1984,7 @@ function docToLocalCustomer(d) {
     meterNo: d.meterNo || '',
     address: d.address || '',
     group: normalizeGroupCode(d.group),
+    status: normalizeCustomerStatus(d.status),
     subscription: Number(d.subscription) || 0,
     previousRead: Number(d.previousRead) || 0,
     currentRead: Number(d.currentRead) || 0,
@@ -1305,6 +2123,20 @@ function roundMoney(v) {
   return Math.round((Number(v) || 0) * 100) / 100;
 }
 
+function docToLocalByCol(colName, d) {
+  switch (colName) {
+    case 'customers': return docToLocalCustomer(d);
+    case 'bills': return docToLocalBill(d);
+    case 'payments': return docToLocalPayment(d);
+    case 'accounts': return docToLocalAccount(d);
+    case 'ledger': return docToLocalLedger(d);
+    case 'energy': return docToLocalEnergy(d);
+    case 'solarSystems': return docToLocalSolarSystem(d);
+    case 'solarReadings': return docToLocalSolarReading(d);
+    default: return d;
+  }
+}
+
 function applyRemoteToApp() {
   const bridge = window.almunirBackup;
   if (!bridge || typeof bridge.applyCloudSnapshot !== 'function') return;
@@ -1375,6 +2207,91 @@ function applyRemoteToApp() {
       note: activeStationDoc.note || '',
     };
   }
+
+  let accMap = null;
+  let ledMap = null;
+  let engMap = null;
+  let solSysMap = null;
+  let solReadMap = null;
+
+  if (!isCollector()) {
+    accMap = new Map();
+    for (const [id, d] of remoteCollections.accounts.entries()) accMap.set(id, docToLocalAccount(d));
+    ledMap = new Map();
+    for (const [id, d] of remoteCollections.ledger.entries()) ledMap.set(id, docToLocalLedger(d));
+    engMap = new Map();
+    for (const [id, d] of remoteCollections.energy.entries()) engMap.set(id, docToLocalEnergy(d));
+    solSysMap = new Map();
+    for (const [id, d] of remoteCollections.solarSystems.entries()) solSysMap.set(id, docToLocalSolarSystem(d));
+    solReadMap = new Map();
+    for (const [id, d] of remoteCollections.solarReadings.entries()) solReadMap.set(id, docToLocalSolarReading(d));
+  }
+
+  // Merge offline local changes made by Owner/Admin/Editor BEFORE overwriting local D!
+  let needDirtyPush = false;
+  if (!isCollector() && hasOfflineDirty(activeStationId)) {
+    const localMaps = buildLocalNormalizedMaps(activeStationId, currentUser?.uid || pinnedSession?.uid || 'u');
+    const baseline = readSyncedHashesBaseline(activeStationId);
+    const localRaw = bridge?.getRawData ? bridge.getRawData() : null;
+    if (localMaps) {
+      const uiTargetMaps = {
+        customers: custMap,
+        bills: billMap,
+        payments: payMap,
+        accounts: accMap,
+        ledger: ledMap,
+        energy: engMap,
+        solarSystems: solSysMap,
+        solarReadings: solReadMap,
+      };
+      for (const [colName, targetMap] of Object.entries(uiTargetMaps)) {
+        if (!targetMap) continue;
+        const localCol = localMaps[colName];
+        const baseCol = baseline?.cols?.[colName] || null;
+        const srvHashes = lastSyncedHashes[colName];
+        for (const [id, normDoc] of localCol.entries()) {
+          const lh = stableHash(normDoc);
+          const bh = baseCol ? baseCol[id] : undefined;
+          if (!baseCol || bh !== lh) {
+            // If this customer has a flushed or pending field operation, preserve server's atomic balance/reads
+            if (colName === 'customers' && recentlyFlushedQueueCustomerIds.has(id) && targetMap.has(id)) {
+              const srvLocal = targetMap.get(id);
+              const mergedCust = docToLocalCustomer(normDoc);
+              mergedCust.balance = srvLocal.balance;
+              mergedCust.previousRead = srvLocal.previousRead;
+              mergedCust.currentRead = srvLocal.currentRead;
+              mergedCust.meter = srvLocal.meter;
+              targetMap.set(id, mergedCust);
+              const mergedNorm = sanitizeCustomer(mergedCust, activeStationId, currentUser?.uid || pinnedSession?.uid || 'u');
+              const mh = mergedNorm ? stableHash(mergedNorm) : lh;
+              if (srvHashes?.get(id) !== mh) needDirtyPush = true;
+            } else {
+              targetMap.set(id, docToLocalByCol(colName, normDoc));
+              if (srvHashes?.get(id) !== lh) needDirtyPush = true;
+            }
+          }
+        }
+        if (baseCol) {
+          for (const [prevId, prevHash] of Object.entries(baseCol)) {
+            if (!localCol.has(prevId) && targetMap.has(prevId)) {
+              if (!srvHashes || srvHashes.get(prevId) === prevHash) {
+                targetMap.delete(prevId);
+                needDirtyPush = true;
+              }
+            }
+          }
+        }
+      }
+      if (canManageStation() && localRaw?.settings) {
+        const localStHash = stableHash(localMaps.station);
+        if (!baseline?.station || baseline.station !== localStHash) {
+          patch.settings = { ...(patch.settings || {}), ...localRaw.settings };
+          if (lastSyncedHashes.station !== localStHash) needDirtyPush = true;
+        }
+      }
+    }
+  }
+
   patch.customers = Array.from(custMap.values()).sort((a, b) =>
     String(b.id ?? '').localeCompare(String(a.id ?? ''), undefined, { numeric: true })
   );
@@ -1382,20 +2299,15 @@ function applyRemoteToApp() {
   patch.payments = Array.from(payMap.values()).sort(sortByDateDescIdDesc);
 
   if (!isCollector()) {
-    patch.accounts = Array.from(remoteCollections.accounts.values())
-      .map(docToLocalAccount)
+    patch.accounts = Array.from(accMap.values())
       .sort((a, b) => String(b.id ?? '').localeCompare(String(a.id ?? ''), undefined, { numeric: true }));
-    patch.ledger = Array.from(remoteCollections.ledger.values())
-      .map(docToLocalLedger)
+    patch.ledger = Array.from(ledMap.values())
       .sort(sortByDateDescIdDesc);
-    patch.energy = Array.from(remoteCollections.energy.values())
-      .map(docToLocalEnergy)
+    patch.energy = Array.from(engMap.values())
       .sort(sortByDateDescIdDesc);
-    patch.solarSystems = Array.from(remoteCollections.solarSystems.values())
-      .map(docToLocalSolarSystem)
+    patch.solarSystems = Array.from(solSysMap.values())
       .sort((a, b) => String(a.id ?? '').localeCompare(String(b.id ?? ''), undefined, { numeric: true }));
-    patch.solarReadings = Array.from(remoteCollections.solarReadings.values())
-      .map(docToLocalSolarReading)
+    patch.solarReadings = Array.from(solReadMap.values())
       .sort(sortByDateDescIdDesc);
   } else {
     // Never keep sensitive ledger/account/solar data on a collector device
@@ -1416,6 +2328,25 @@ function applyRemoteToApp() {
   lastSyncAt = new Date().toLocaleTimeString('ar', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   syncState = 'synced';
   renderSyncUI();
+
+  if (needDirtyPush) {
+    offlineMergePushedThisConnect = true;
+    setTimeout(() => {
+      pushLocalDiff(false);
+    }, 120);
+  } else if (!hasOfflineDirty(activeStationId)) {
+    const stillQueuedCids = new Set(
+      pending
+        .filter((op) => op.customerId && (op.action === 'reading' || op.action === 'payment'))
+        .map((op) => toSafeDocId(op.customerId, 'c'))
+    );
+    for (const cid of Array.from(recentlyFlushedQueueCustomerIds)) {
+      if (!stillQueuedCids.has(cid)) {
+        recentlyFlushedQueueCustomerIds.delete(cid);
+      }
+    }
+    writeSyncedHashesBaseline(activeStationId);
+  }
 }
 
 function clearStationListeners() {
@@ -1512,6 +2443,10 @@ function enqueueFieldOperation(entry) {
 }
 
 async function flushOfflineQueue() {
+  if (firestorePoisoned) {
+    await syncViaRestFallbackIfNeeded(false).catch(() => {});
+    return;
+  }
   if (flushInFlight || !db || !currentUser || !isAuthorizedAuthUser(currentUser) || !activeStationId || !myRole) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
@@ -1603,6 +2538,9 @@ async function flushOfflineQueue() {
         }
 
         await withOfflineTimeout(batch.commit(), 8000);
+        if (item.customerId && (item.action === 'reading' || item.action === 'payment')) {
+          recentlyFlushedQueueCustomerIds.add(toSafeDocId(item.customerId, 'c'));
+        }
         completedIds.add(item.queueId);
         uploadedCount++;
       } catch (err) {
@@ -1637,7 +2575,7 @@ async function flushOfflineQueue() {
       if (isCollector()) {
         toast(`تم رفع ${uploadedCount} ${uploadedCount === 1 ? 'عملية' : 'عمليات'} إلى المحطة بنجاح`);
       }
-      if (typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync) {
+      if (!isCollector() && typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync) {
         window.AlmunirAppUpdater.checkOnSync(activeStationDoc, {
           isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
           autoApply: true,
@@ -1826,6 +2764,10 @@ async function commitOpsChunked(ops) {
 }
 
 async function pushLocalDiff(forceAll = false) {
+  if (firestorePoisoned) {
+    await syncViaRestFallbackIfNeeded(forceAll).catch(() => {});
+    return;
+  }
   if (!db || !currentUser || !isAuthorizedAuthUser(currentUser) || !activeStationId) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     syncState = 'offline';
@@ -1851,11 +2793,37 @@ async function pushLocalDiff(forceAll = false) {
     return;
   }
 
+  // Always flush atomic field operations first so queued bills/payments/phone updates
+  // apply deltaBalance on live server docs before any full-member diff runs.
+  if (!forceAll) {
+    await flushOfflineQueue();
+  }
+
   const localMaps = buildLocalNormalizedMaps(activeStationId, currentUser.uid);
   if (!localMaps) return;
 
-  const ops = [];
   const sid = activeStationId;
+  const remainingQueue = readOfflineQueue().filter((it) => !it.stationId || it.stationId === sid);
+  const pendingQueueCustIds = new Set();
+  const pendingQueueBillIds = new Set();
+  const pendingQueuePayIds = new Set();
+  for (const op of remainingQueue) {
+    if (op.action === 'reading' && op.bill) {
+      pendingQueueBillIds.add(toSafeDocId(op.bill.id, 'b'));
+      if (op.customerId || op.bill.customerId) {
+        pendingQueueCustIds.add(toSafeDocId(op.customerId || op.bill.customerId, 'c'));
+      }
+    } else if (op.action === 'payment' && op.payment) {
+      pendingQueuePayIds.add(toSafeDocId(op.payment.id, 'p'));
+      if (op.customerId || op.payment.customerId) {
+        pendingQueueCustIds.add(toSafeDocId(op.customerId || op.payment.customerId, 'c'));
+      }
+    } else if (op.action === 'phone_update' && op.customerId) {
+      pendingQueueCustIds.add(toSafeDocId(op.customerId, 'c'));
+    }
+  }
+
+  const ops = [];
   const ts = serverTimestamp();
 
   if (canManageStation() && activeStationDoc) {
@@ -1884,13 +2852,34 @@ async function pushLocalDiff(forceAll = false) {
     const localCol = localMaps[colName];
     const prevHashes = lastSyncedHashes[colName];
     for (const [id, data] of localCol.entries()) {
-      const h = stableHash(data);
+      let writeDoc = data;
+      if (!forceAll) {
+        if (colName === 'bills' && pendingQueueBillIds.has(id)) continue;
+        if (colName === 'payments' && pendingQueuePayIds.has(id)) continue;
+        if (colName === 'customers' && pendingQueueCustIds.has(id)) continue;
+        if (colName === 'customers' && recentlyFlushedQueueCustomerIds.has(id)) {
+          const remoteRaw = remoteCollections.customers.get(id);
+          if (!remoteRaw) continue;
+          const srvDoc = sanitizeCustomer({ ...remoteRaw, id: remoteRaw.id ?? id }, sid, currentUser.uid);
+          if (!srvDoc) continue;
+          // Preserve atomic server balance/reads from the flushed queue while allowing non-balance edits (like address/name)
+          writeDoc = {
+            ...data,
+            previousRead: srvDoc.previousRead,
+            currentRead: srvDoc.currentRead,
+            meter: srvDoc.meter,
+            balance: srvDoc.balance,
+          };
+          localCol.set(id, writeDoc);
+        }
+      }
+      const h = stableHash(writeDoc);
       if (forceAll || prevHashes.get(id) !== h) {
         ops.push({
           type: 'set',
           ref: doc(db, 'stations', sid, colName, id),
           path: `stations/${sid}/${colName}/${id}`,
-          data: { ...data, updatedAt: ts },
+          data: { ...writeDoc, updatedAt: ts },
         });
       }
     }
@@ -1922,6 +2911,11 @@ async function pushLocalDiff(forceAll = false) {
 
   if (!ops.length) {
     await flushOfflineQueue();
+    if (hasOfflineDirty(sid) && !pendingQueueCustIds.size && !pendingQueueBillIds.size && !pendingQueuePayIds.size) {
+      clearOfflineDirty(sid);
+      writeSyncedHashesBaseline(sid);
+      offlineMergePushedThisConnect = false;
+    }
     if (forceAll) {
       lastSyncAt = new Date().toLocaleTimeString('ar', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       syncState = 'synced';
@@ -1948,12 +2942,22 @@ async function pushLocalDiff(forceAll = false) {
       lastSyncedHashes[colName] = nextHashes;
     }
 
+    if (!pendingQueueCustIds.size && !pendingQueueBillIds.size && !pendingQueuePayIds.size) {
+      clearOfflineDirty(sid);
+      recentlyFlushedQueueCustomerIds.clear();
+    }
+    writeSyncedHashesBaseline(sid);
     await flushOfflineQueue();
     lastSyncAt = new Date().toLocaleTimeString('ar', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     syncState = 'synced';
     setStatus(forceAll ? `تمت مزامنة ${ops.length} سجل مع السحابة بنجاح.` : '');
+    if (offlineMergePushedThisConnect) {
+      offlineMergePushedThisConnect = false;
+      toast(`تمت مزامنة ${ops.length} تعديل محلي مع السحابة بنجاح`);
+    }
   } catch (err) {
     if (isOfflineFirestoreError(err)) {
+      markOfflineDirty(sid);
       syncState = 'offline';
       setStatus('', false);
       scheduleAutoReconnect();
@@ -1970,14 +2974,40 @@ async function pushLocalDiff(forceAll = false) {
   }
 }
 
+let _offlineNotifyTimer = null;
+
 function schedulePush() {
-  if (isApplyingRemote || !activeStationId || !currentUser || !isAuthorizedAuthUser(currentUser)) return;
+  if (isApplyingRemote) return;
   if (isCollector()) {
     // Collectors push immediately via enqueueFieldOperation / flushOfflineQueue
     return;
   }
+  const sid = activeStationId || pinnedSession?.stationId || (() => {
+    try { return localStorage.getItem(LOCAL_ACTIVE_STATION_KEY) || ''; } catch { return ''; }
+  })();
+  const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
   const required = requiredCollectionsForRole();
-  if (!required.every((k) => initialLoadFlags[k])) return;
+  const readyOnline = Boolean(
+    onlineNow &&
+    activeStationId &&
+    currentUser &&
+    isAuthorizedAuthUser(currentUser) &&
+    syncState !== 'offline' &&
+    required.every((k) => initialLoadFlags[k])
+  );
+  if (!readyOnline) {
+    if (sid) {
+      if (_offlineNotifyTimer) clearTimeout(_offlineNotifyTimer);
+      _offlineNotifyTimer = setTimeout(() => {
+        _offlineNotifyTimer = null;
+        markOfflineDirty(sid);
+        renderSyncUI();
+        if (onlineNow) scheduleAutoReconnect();
+      }, 180);
+    }
+    return;
+  }
+  markOfflineDirty(sid);
   if (pushTimer) clearTimeout(pushTimer);
   pushTimer = setTimeout(() => {
     pushTimer = null;
@@ -2067,6 +3097,7 @@ async function loadOwnedStations(user) {
         userId: user.uid,
         stationId: d.id,
         stationName: clampStr(data.name, 120, 'المنير'),
+        stationStatus: data.status === 'suspended' ? 'suspended' : 'active',
         role: 'owner',
       };
     });
@@ -2076,6 +3107,78 @@ async function loadOwnedStations(user) {
     }
     return [];
   }
+}
+
+async function refreshStationsList(user = currentUser) {
+  if (!db || !user?.uid) return userStations;
+  const baseLinks = await loadUserStations(user).catch((err) => {
+    if (isOfflineFirestoreError(err)) throw err;
+    return [...userStations];
+  });
+  const merged = new Map();
+  for (const s of baseLinks) {
+    if (s?.stationId) {
+      merged.set(s.stationId, {
+        ...s,
+        stationStatus: s.stationStatus || 'active',
+      });
+    }
+  }
+  if (user.emailVerified) {
+    const owned = await loadOwnedStations(user).catch((err) => {
+      if (isOfflineFirestoreError(err)) throw err;
+      return [];
+    });
+    for (const st of owned) {
+      const prev = merged.get(st.stationId);
+      merged.set(st.stationId, {
+        ...(prev || {}),
+        ...st,
+        stationName: st.stationName || prev?.stationName || st.stationId,
+        stationStatus: st.stationStatus || 'active',
+        role: prev?.role || 'owner',
+      });
+    }
+  }
+  const list = Array.from(merged.values());
+  const isOwnerUser = isBootstrappedAdmin(user);
+  const hydrated = [];
+  for (const st of list) {
+    if (st.stationId === activeStationId && activeStationDoc) {
+      hydrated.push({
+        ...st,
+        stationName: clampStr(activeStationDoc.name, 120, st.stationName || 'المنير'),
+        stationStatus: activeStationDoc.status === 'suspended' ? 'suspended' : 'active',
+      });
+      continue;
+    }
+    try {
+      const sSnap = await withOfflineTimeout(getDoc(doc(db, 'stations', st.stationId)), 5000);
+      if (!sSnap.exists()) {
+        if (st.role !== 'collector') {
+          deleteDoc(doc(db, 'users', user.uid, 'stations', st.stationId)).catch(() => {});
+        }
+        continue;
+      }
+      const sData = sSnap.data() || {};
+      hydrated.push({
+        ...st,
+        stationName: clampStr(sData.name, 120, st.stationName || 'المنير'),
+        stationStatus: sData.status === 'suspended' ? 'suspended' : 'active',
+      });
+    } catch (err) {
+      if (isOfflineFirestoreError(err)) {
+        hydrated.push(st);
+      } else if (isOwnerUser && st.role === 'owner') {
+        hydrated.push(st);
+      }
+    }
+  }
+  userStations = hydrated.sort((a, b) =>
+    String(a.stationName || '').localeCompare(String(b.stationName || ''), 'ar')
+  );
+  renderSyncUI();
+  return userStations;
 }
 
 async function probePendingInvite(stationId, user) {
@@ -2137,15 +3240,109 @@ async function acceptInviteAtomic(invite, user) {
   }
 }
 
-async function verifyMembership(stationId, user) {
-  const timeoutMs = hasValidPinnedSession() ? 4500 : 10000;
+async function verifyMembershipRestFallback(stationId, user) {
+  const cfg = loadedFirebaseConfig || readCachedFirebaseConfig() || DEFAULT_FIREBASE_CONFIG;
+  if (!cfg?.projectId || !user || typeof user.getIdToken !== 'function') return null;
   try {
-    const mSnap = await withOfflineTimeout(getDoc(doc(db, 'stations', stationId, 'members', user.uid)), timeoutMs);
-    if (mSnap.exists()) {
-      return { status: 'ok', data: mSnap.data() };
+    const token = await user.getIdToken();
+    if (!token) return null;
+    const dbId = cfg.firestoreDatabaseId || '(default)';
+    const url =
+      `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}` +
+      `/databases/${encodeURIComponent(dbId)}/documents/stations/${encodeURIComponent(stationId)}/members/${encodeURIComponent(user.uid)}`;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const tmr = ctrl ? setTimeout(() => ctrl.abort(), 6500) : null;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: ctrl ? ctrl.signal : undefined,
+    }).finally(() => { if (tmr) clearTimeout(tmr); });
+    if (res.status === 404) {
+      if (isBootstrappedAdmin(user)) {
+        const stRes = await restGetDocJson(cfg, token, `stations/${encodeURIComponent(stationId)}`).catch(() => null);
+        if (stRes?.exists) {
+          return {
+            status: 'ok',
+            data: {
+              uid: user.uid,
+              stationId,
+              email: authEmailLower(user),
+              displayName: clampRawStr(user.displayName || authEmailLower(user).split('@')[0] || '', 120),
+              role: 'owner',
+              assignedGroup: '',
+              collectorCode: '',
+            },
+          };
+        }
+      }
+      return { status: 'missing', data: null };
+    }
+    if (res.status === 403) return { status: 'denied', data: null };
+    if (!res.ok) return null;
+    const md = await res.json();
+    const f = md?.fields || {};
+    const mData = {
+      uid: String(f.uid?.stringValue || user.uid),
+      stationId: String(f.stationId?.stringValue || stationId),
+      email: String(f.email?.stringValue || authEmailLower(user)),
+      displayName: String(f.displayName?.stringValue || user.displayName || ''),
+      role: String(f.role?.stringValue || ''),
+      assignedGroup: String(f.assignedGroup?.stringValue || ''),
+      collectorCode: String(f.collectorCode?.stringValue || ''),
+      status: String(f.status?.stringValue || 'active'),
+    };
+    if (mData.status === 'disabled' && !isBootstrappedAdmin(user)) {
+      return { status: 'disabled', data: mData };
+    }
+    if (!VALID_ROLES.has(mData.role)) {
+      return { status: 'missing', data: null };
+    }
+    return { status: 'ok', data: mData };
+  } catch {
+    return null;
+  }
+}
+
+async function verifyMembership(stationId, user) {
+  const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+  const pinnedForStation = Boolean(
+    hasValidPinnedSession() &&
+    pinnedSession.stationId === stationId &&
+    (!pinnedSession.uid || pinnedSession.uid === user.uid || pinnedSession.email === authEmailLower(user))
+  );
+  const timeoutMs = pinnedForStation ? 4000 : 5000;
+  const memberRef = doc(db, 'stations', stationId, 'members', user.uid);
+  try {
+    let mSnap = null;
+    if (onlineNow) {
+      try {
+        setFirestoreNetworkOffline(false);
+        mSnap = await withOfflineTimeout(getDocFromServer(memberRef), timeoutMs);
+      } catch (srvErr) {
+        if (String(srvErr?.code || '') === 'permission-denied') {
+          return { status: 'denied', data: null, error: srvErr };
+        }
+        const restRes = await verifyMembershipRestFallback(stationId, user);
+        if (restRes) return restRes;
+        if (!pinnedForStation) {
+          return { status: 'offline', data: null, error: srvErr };
+        }
+        mSnap = await withOfflineTimeout(getDoc(memberRef), 3500);
+      }
+    } else {
+      mSnap = await withOfflineTimeout(getDoc(memberRef), timeoutMs);
+    }
+    if (mSnap && mSnap.exists()) {
+      const mData = mSnap.data();
+      if (mData?.status === 'disabled' && !isBootstrappedAdmin(user)) {
+        return { status: 'disabled', data: mData };
+      }
+      return { status: 'ok', data: mData };
     }
     if (isBootstrappedAdmin(user)) {
-      const stSnap = await withOfflineTimeout(getDoc(doc(db, 'stations', stationId)), timeoutMs);
+      const stSnap = await withOfflineTimeout(
+        onlineNow ? getDocFromServer(doc(db, 'stations', stationId)) : getDoc(doc(db, 'stations', stationId)),
+        timeoutMs
+      );
       if (stSnap.exists()) {
         return {
           status: 'ok',
@@ -2167,19 +3364,73 @@ async function verifyMembership(stationId, user) {
     if (code === 'permission-denied') {
       return { status: 'denied', data: null, error: err };
     }
+    if (onlineNow) {
+      const restRes = await verifyMembershipRestFallback(stationId, user);
+      if (restRes) return restRes;
+    }
     return { status: 'offline', data: null, error: err };
   }
 }
 
-async function connectToStation(stationId) {
+async function kickSuspendedOrDisabledSession(message, sidToUnlink = '') {
+  activeHandleUserSeq++;
+  pendingLoginToastName = '';
+  clearStationListeners();
+  if (sidToUnlink && currentUser?.uid) {
+    try {
+      await deleteDoc(doc(db, 'users', currentUser.uid, 'stations', sidToUnlink));
+    } catch {
+      // ignore
+    }
+    userStations = userStations.filter((s) => s.stationId !== sidToUnlink);
+  }
+  const wasStaff = isStaffEmail(authEmailLower(currentUser));
+  activeStationId = '';
+  clearPinnedSession(false);
+  clearRestAuth();
+  setMyRole('');
+  clearCollectorLocalCache();
+  try {
+    localStorage.removeItem(LOCAL_ACTIVE_STATION_KEY);
+  } catch {
+    // ignore
+  }
+  if (wasStaff && auth?.currentUser) {
+    isExplicitSignOut = true;
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore
+    }
+    isExplicitSignOut = false;
+    currentUser = null;
+  }
+  syncState = 'error';
+  loginGateDismissed = false;
+  unauthGateMessage = message;
+  setStatus(message, true);
+  setLoginGateMessage(message, true);
+  renderSyncUI();
+}
+
+async function connectToStation(stationId, expectedSeq = 0) {
+  if (firestorePoisoned) {
+    syncViaRestFallbackIfNeeded(false).catch(() => {});
+    return;
+  }
   if (!db || !currentUser || !isAuthorizedAuthUser(currentUser)) return;
   if (!stationId || !SAFE_ID_RE.test(stationId)) return;
+  if (expectedSeq && expectedSeq !== activeHandleUserSeq) return;
+  const myConnectSeq = ++activeConnectSeq;
+  const connectUid = currentUser.uid;
 
   clearStationListeners();
   syncState = 'connecting';
   renderSyncUI();
 
   const check = await verifyMembership(stationId, currentUser);
+  if ((expectedSeq && expectedSeq !== activeHandleUserSeq) || myConnectSeq !== activeConnectSeq) return;
+  if (!currentUser || currentUser.uid !== connectUid || firestorePoisoned) return;
   if (check.status === 'offline') {
     // Keep pinned session & cached role intact during offline / weak network without alarms
     if (hasValidPinnedSession() && pinnedSession.role && !myRole) {
@@ -2192,35 +3443,80 @@ async function connectToStation(stationId) {
     return;
   }
 
-  const member = check.data;
-  if (!member) {
-    const wasCollector = isCollector() || pinnedSession?.role === 'collector';
-    try {
-      await deleteDoc(doc(db, 'users', currentUser.uid, 'stations', stationId));
-    } catch {
-      // ignore
-    }
-    userStations = userStations.filter((s) => s.stationId !== stationId);
-    activeStationId = '';
-    clearPinnedSession(false);
-    setMyRole('');
-    clearCollectorLocalCache();
-    try {
-      localStorage.removeItem(LOCAL_ACTIVE_STATION_KEY);
-    } catch {
-      // ignore
-    }
-    syncState = 'idle';
-    loginGateDismissed = false;
-    unauthGateMessage = 'تم إلغاء صلاحية الوصول لهذه المحطة من قبل المالك أو لم تعد متاحة.';
-    setStatus(unauthGateMessage, true);
-    renderSyncUI();
+  if (check.status === 'disabled') {
+    await kickSuspendedOrDisabledSession('تم إيقاف حسابك مؤقتاً من قِبل إدارة المحطة. تواصل مع المدير لإعادة التفعيل.');
     return;
   }
 
-  activeStationId = stationId;
+  const member = check.data;
+  if (!member) {
+    await kickSuspendedOrDisabledSession(
+      'تم إلغاء صلاحية الوصول لهذه المحطة من قبل المالك أو لم تعد متاحة.',
+      stationId
+    );
+    return;
+  }
+
   const isOwnerAccount = isBootstrappedAdmin(currentUser);
   const resolvedRole = isOwnerAccount ? 'owner' : (member.role || 'collector');
+
+  // Verify station exists and is not suspended (for non-owners) before pinning/listening
+  let preStationDoc = null;
+  try {
+    const stPreSnap = await withOfflineTimeout(
+      getDoc(doc(db, 'stations', stationId)),
+      4500
+    );
+    if (!stPreSnap.exists()) {
+      await kickSuspendedOrDisabledSession('لم تعد هذه المحطة متوفرة في السحابة.', stationId);
+      return;
+    }
+    preStationDoc = stPreSnap.data();
+  } catch (stErr) {
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      try {
+        const cfg = loadedFirebaseConfig || readCachedFirebaseConfig() || DEFAULT_FIREBASE_CONFIG;
+        const tok = await currentUser.getIdToken();
+        if (tok && cfg?.projectId) {
+          const rSt = await restGetDocJson(cfg, tok, `stations/${encodeURIComponent(stationId)}`);
+          if (rSt.exists && rSt.data) preStationDoc = rSt.data;
+          else if (rSt.exists === false) {
+            await kickSuspendedOrDisabledSession('لم تعد هذه المحطة متوفرة في السحابة.', stationId);
+            return;
+          }
+        }
+      } catch {
+        // fallback below
+      }
+    }
+    if (!preStationDoc && isOfflineFirestoreError(stErr)) {
+      if (hasValidPinnedSession() && pinnedSession.role && !myRole) {
+        setMyRole(pinnedSession.role);
+      }
+      syncState = 'offline';
+      setStatus('', false);
+      renderSyncUI();
+      scheduleAutoReconnect();
+      return;
+    }
+  }
+
+  if ((expectedSeq && expectedSeq !== activeHandleUserSeq) || myConnectSeq !== activeConnectSeq) return;
+  if (!currentUser || currentUser.uid !== connectUid || firestorePoisoned) return;
+
+  if (preStationDoc?.status === 'suspended' && !isOwnerAccount && resolvedRole !== 'owner') {
+    const stLabel = clampStr(preStationDoc.name, 120, stationId);
+    await kickSuspendedOrDisabledSession(
+      `تم إيقاف محطة «${stLabel}» مؤقتاً من قِبل المالك. تواصل مع الإدارة لإعادة التفعيل.`
+    );
+    return;
+  }
+
+  if (preStationDoc) {
+    activeStationDoc = preStationDoc;
+  }
+
+  activeStationId = stationId;
   myAssignedGroup = isOwnerAccount ? '' : normalizeGroupCode(member.assignedGroup);
   myCollectorCode = isOwnerAccount ? '' : normalizeCollectorCode(member.collectorCode);
   setMyRole(resolvedRole);
@@ -2230,6 +3526,10 @@ async function connectToStation(stationId) {
     // ignore
   }
   const existingLink = userStations.find((s) => s.stationId === stationId);
+  if (existingLink && preStationDoc) {
+    existingLink.stationName = clampStr(preStationDoc.name, 120, existingLink.stationName || 'المنير');
+    existingLink.stationStatus = preStationDoc.status === 'suspended' ? 'suspended' : 'active';
+  }
   const cleanDisplayName = clampRawStr(
     member.displayName || currentUser.displayName || (isStaffEmail(authEmailLower(currentUser)) ? readLastStaffName() : authEmailLower(currentUser).split('@')[0]) || '',
     120
@@ -2250,32 +3550,45 @@ async function connectToStation(stationId) {
       ? pinnedSession.pinnedAt
       : new Date().toISOString(),
   });
+  loginGateDismissed = true;
+  setLoginGateMessage('', false, false);
+  renderSyncUI();
+  if (pendingLoginToastName) {
+    const wName = pendingLoginToastName;
+    pendingLoginToastName = '';
+    toast(`مرحباً ${wName} — تم تثبيت تسجيل الدخول بنجاح`);
+  }
   savePendingStationParam('');
-  upsertUserProfile(currentUser, stationId).catch(() => {});
+  withOfflineTimeout(upsertUserProfile(currentUser, stationId), 4500).catch(() => {});
 
   const linkEntry = userStations.find((s) => s.stationId === stationId);
   if (!linkEntry) {
     try {
-      const stSnap = await getDoc(doc(db, 'stations', stationId));
-      const stName = clampStr(stSnap.data()?.name, 120, 'المنير');
-      await setDoc(doc(db, 'users', currentUser.uid, 'stations', stationId), {
-        userId: currentUser.uid,
-        stationId,
-        stationName: stName,
-        role: myRole,
-        joinedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      await loadUserStations(currentUser);
+      const stName = clampStr(preStationDoc?.name, 120, 'المنير');
+      await withOfflineTimeout(
+        setDoc(doc(db, 'users', currentUser.uid, 'stations', stationId), {
+          userId: currentUser.uid,
+          stationId,
+          stationName: stName,
+          role: myRole,
+          joinedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        4500
+      );
+      await withOfflineTimeout(refreshStationsList(currentUser), 4500).catch(() => {});
     } catch {
-      // ignore
+      // ignore timeout/WebChannel hiccup
     }
   } else if (linkEntry.role !== myRole) {
     try {
-      await updateDoc(doc(db, 'users', currentUser.uid, 'stations', stationId), {
-        role: myRole,
-        updatedAt: serverTimestamp(),
-      });
+      await withOfflineTimeout(
+        updateDoc(doc(db, 'users', currentUser.uid, 'stations', stationId), {
+          role: myRole,
+          updatedAt: serverTimestamp(),
+        }),
+        4500
+      );
       linkEntry.role = myRole;
     } catch {
       // ignore
@@ -2284,6 +3597,8 @@ async function connectToStation(stationId) {
 
   // First flush any offline field operations recorded before reconnect!
   await flushOfflineQueue();
+  if ((expectedSeq && expectedSeq !== activeHandleUserSeq) || myConnectSeq !== activeConnectSeq) return;
+  if (!currentUser || currentUser.uid !== connectUid || firestorePoisoned) return;
 
   const sid = stationId;
   const uid = currentUser.uid;
@@ -2308,6 +3623,15 @@ async function connectToStation(stationId) {
           return;
         }
         activeStationDoc = snap.data();
+        const stRow = userStations.find((s) => s.stationId === sid);
+        if (stRow) {
+          stRow.stationName = clampStr(activeStationDoc?.name, 120, stRow.stationName || 'المنير');
+          stRow.stationStatus = activeStationDoc?.status === 'suspended' ? 'suspended' : 'active';
+        }
+        if (activeStationDoc?.status === 'suspended' && !isBootstrappedAdmin(currentUser) && myRole !== 'owner') {
+          kickSuspendedOrDisabledSession('تم إيقاف هذه المحطة مؤقتاً من قِبل المالك. تواصل مع الإدارة لإعادة التفعيل.');
+          return;
+        }
         if (pinnedSession && pinnedSession.stationId === sid && activeStationDoc?.name) {
           writePinnedSession({
             ...pinnedSession,
@@ -2320,12 +3644,12 @@ async function connectToStation(stationId) {
         initialLoadFlags.station = true;
         applyRemoteToApp();
         renderSyncUI();
-        if (typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync) {
+        if (!isCollector() && typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync) {
           window.AlmunirAppUpdater.checkOnSync(activeStationDoc, {
             isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
             autoApply: true,
           }).catch(() => {});
-        } else if (typeof window !== 'undefined' && window.AlmunirAppUpdater?.evaluateCloudUpdate) {
+        } else if (!isCollector() && typeof window !== 'undefined' && window.AlmunirAppUpdater?.evaluateCloudUpdate) {
           window.AlmunirAppUpdater.evaluateCloudUpdate(activeStationDoc, {
             isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
           });
@@ -2335,6 +3659,10 @@ async function connectToStation(stationId) {
         }
       },
       (err) => {
+        if (isFirestoreInternalAssertionError(err)) {
+          markFirestorePoisoned(err);
+          return;
+        }
         if (isOfflineFirestoreError(err)) {
           syncState = 'offline';
           setStatus('', false);
@@ -2383,6 +3711,10 @@ async function connectToStation(stationId) {
           applyRemoteToApp();
         },
         (err) => {
+          if (isFirestoreInternalAssertionError(err)) {
+            markFirestorePoisoned(err);
+            return;
+          }
           if (isOfflineFirestoreError(err)) {
             syncState = 'offline';
             setStatus('', false);
@@ -2407,21 +3739,20 @@ async function connectToStation(stationId) {
       onSnapshot(
         doc(db, 'stations', sid, 'members', uid),
         (snap) => {
-          if (!snap.exists()) {
-            clearStationListeners();
-            activeStationId = '';
-            clearPinnedSession(false);
-            setMyRole('');
-            clearCollectorLocalCache();
-            syncState = 'idle';
-            setStatus('تمت إزالة حسابك من هذه المحطة من قبل الإدارة.', true);
+          if (!snap.exists() || snap.data()?.status === 'disabled') {
+            const msg = snap.exists()
+              ? 'تم إيقاف حسابك مؤقتاً من قِبل إدارة المحطة. تواصل مع المدير لإعادة التفعيل.'
+              : 'تمت إزالة حسابك من هذه المحطة من قبل الإدارة.';
+            kickSuspendedOrDisabledSession(msg);
             return;
           }
           const d = snap.data();
           membersList = [{ id: snap.id, ...d }];
           if (d.role && d.role !== myRole) {
-            // Promoted or changed role — reconnect to load matching listeners!
-            connectToStation(sid);
+            // Promoted or changed role — defer reconnect outside onSnapshot stack
+            setTimeout(() => {
+              connectToStation(sid, activeHandleUserSeq);
+            }, 0);
             return;
           }
           const nextGrp = normalizeGroupCode(d.assignedGroup);
@@ -2441,6 +3772,10 @@ async function connectToStation(stationId) {
           renderSyncUI();
         },
         (err) => {
+          if (isFirestoreInternalAssertionError(err)) {
+            markFirestorePoisoned(err);
+            return;
+          }
           if (isOfflineFirestoreError(err)) {
             syncState = 'offline';
             scheduleAutoReconnect();
@@ -2471,17 +3806,11 @@ async function connectToStation(stationId) {
             });
           membersList = list;
           const me = list.find((m) => m.uid === currentUser?.uid);
-          if (!me && !isBootstrappedAdmin()) {
-            clearStationListeners();
-            activeStationId = '';
-            clearPinnedSession(false);
-            setMyRole('');
-            clearCollectorLocalCache();
-            syncState = 'idle';
-            loginGateDismissed = false;
-            unauthGateMessage = 'تمت إزالة حسابك من هذه المحطة من قبل المالك.';
-            setStatus(unauthGateMessage, true);
-            renderSyncUI();
+          if ((!me || me.status === 'disabled') && !isBootstrappedAdmin()) {
+            const msg = me?.status === 'disabled'
+              ? 'تم إيقاف حسابك مؤقتاً من قِبل إدارة المحطة. تواصل مع المدير لإعادة التفعيل.'
+              : 'تمت إزالة حسابك من هذه المحطة من قبل المالك.';
+            kickSuspendedOrDisabledSession(msg);
             return;
           }
           if (me) {
@@ -2502,9 +3831,11 @@ async function connectToStation(stationId) {
           if (me) {
             const effectiveRole = isBootstrappedAdmin() ? 'owner' : me.role;
             if (effectiveRole && effectiveRole !== myRole) {
-              // If demoted to collector, reconnect cleanly to drop privileged listeners
+              // If demoted to collector, defer reconnect outside onSnapshot stack
               if (effectiveRole === 'collector') {
-                connectToStation(sid);
+                setTimeout(() => {
+                  connectToStation(sid, activeHandleUserSeq);
+                }, 0);
                 return;
               }
               setMyRole(effectiveRole);
@@ -2519,6 +3850,10 @@ async function connectToStation(stationId) {
           if (typeof window.AlmunirOwnerReports?.render === 'function') window.AlmunirOwnerReports.render();
         },
         (err) => {
+          if (isFirestoreInternalAssertionError(err)) {
+            markFirestorePoisoned(err);
+            return;
+          }
           if (isOfflineFirestoreError(err)) {
             syncState = 'offline';
             scheduleAutoReconnect();
@@ -2553,30 +3888,42 @@ function attachAdminListenersIfAllowed(sid) {
   seenActivityIds = new Set();
   activityInitialLoaded = false;
 
-  if (!canManageStation() || !sid) {
+  if (!sid || (!canManageStation() && !canViewActivityLog())) {
     renderActivityUI();
     renderSyncUI();
     return;
   }
 
-  invitesUnsub = onSnapshot(
-    collection(db, 'stations', sid, 'invites'),
-    (snap) => {
-      invitesList = snap.docs
-        .map((d) => ({ inviteId: d.id, ...d.data() }))
-        .filter((inv) => inv.status === 'pending')
-        .sort((a, b) => String(a.email || '').localeCompare(String(b.email || '')));
-      renderSyncUI();
-    },
-    (err) => {
-      if (isOfflineFirestoreError(err)) return;
-      try {
-        handleFirestoreError(err, OperationType.LIST, `stations/${sid}/invites`);
-      } catch {
-        // logged
+  if (canManageStation()) {
+    invitesUnsub = onSnapshot(
+      collection(db, 'stations', sid, 'invites'),
+      (snap) => {
+        invitesList = snap.docs
+          .map((d) => ({ inviteId: d.id, ...d.data() }))
+          .filter((inv) => inv.status === 'pending')
+          .sort((a, b) => String(a.email || '').localeCompare(String(b.email || '')));
+        renderSyncUI();
+      },
+      (err) => {
+        if (isFirestoreInternalAssertionError(err)) {
+          markFirestorePoisoned(err);
+          return;
+        }
+        if (isOfflineFirestoreError(err)) return;
+        try {
+          handleFirestoreError(err, OperationType.LIST, `stations/${sid}/invites`);
+        } catch {
+          // logged
+        }
       }
-    }
-  );
+    );
+  }
+
+  if (!canViewActivityLog()) {
+    renderActivityUI();
+    renderSyncUI();
+    return;
+  }
 
   const actQ = query(collection(db, 'stations', sid, 'activity'), where('stationId', '==', sid));
   activityUnsub = onSnapshot(
@@ -2615,6 +3962,10 @@ function attachAdminListenersIfAllowed(sid) {
       renderActivityUI();
     },
     (err) => {
+      if (isFirestoreInternalAssertionError(err)) {
+        markFirestorePoisoned(err);
+        return;
+      }
       if (isOfflineFirestoreError(err)) return;
       try {
         handleFirestoreError(err, OperationType.LIST, `stations/${sid}/activity`);
@@ -2649,13 +4000,15 @@ function clearStationParamFromUrl() {
 }
 
 async function handleSignedInUser(user) {
+  const handleSeq = ++activeHandleUserSeq;
   currentUser = user;
   const staffAccount = isStaffEmail(user.email);
   if (!isAuthorizedAuthUser(user)) {
     syncState = 'error';
     loginGateDismissed = false;
-    unauthGateMessage = 'بريد هذا الحساب غير مؤكد. استخدم حساباً موثّقاً أو حساب كلمة السر المعتمد من المالك.';
+    unauthGateMessage = 'بريد هذا الحساب غير مؤكد. استخدم حساباً مفعّلاً أو تواصل مع إدارة المحطة.';
     setStatus(unauthGateMessage, true);
+    setLoginGateMessage(unauthGateMessage, true, false);
     renderSyncUI();
     return;
   }
@@ -2673,17 +4026,29 @@ async function handleSignedInUser(user) {
     }
   }
 
-  const netTimeoutMs = hasPinnedForUser ? 4500 : 12000;
+  const netTimeoutMs = hasPinnedForUser ? 4000 : 5500;
   syncState = 'connecting';
   pendingInvitesDetected = [];
   setStatus(hasPinnedForUser ? '' : 'جارٍ التحقق من الصلاحيات وربط المحطة…', false);
 
   try {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false && hasPinnedForUser) {
-      syncState = 'offline';
-      setStatus('', false);
-      renderSyncUI();
-      return;
+    if (hasPinnedForUser) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setFirestoreNetworkOffline(true);
+        syncState = 'offline';
+        setStatus('', false);
+        renderSyncUI();
+        return;
+      }
+      const reachable = await checkNetworkReachable(2200);
+      if (!reachable) {
+        setFirestoreNetworkOffline(true);
+        syncState = 'offline';
+        setStatus('', false);
+        renderSyncUI();
+        scheduleAutoReconnect();
+        return;
+      }
     }
 
     const urlStation = getStationParamFromUrl() || readPendingStationParam();
@@ -2698,68 +4063,75 @@ async function handleSignedInUser(user) {
 
     if (staffAccount) {
       // Staff password accounts: verify direct admin-granted membership BEFORE writing users/{uid}
+      let linkedIds = [];
+      try {
+        const linked = await withOfflineTimeout(loadUserStations(user), 3500);
+        linkedIds = (linked || []).map((s) => s.stationId).filter(Boolean);
+      } catch {
+        // ignore if first login or WebChannel slow
+      }
+      if (handleSeq !== activeHandleUserSeq) return;
       const staffCandidates = [
         urlStation,
         pinnedForUser,
         localSavedId,
+        ...linkedIds,
         PRIMARY_STATION_ID,
       ].filter((id, idx, arr) => id && SAFE_ID_RE.test(id) && arr.indexOf(id) === idx);
 
       let matchedStation = '';
       let sawOffline = false;
+      let sawDisabled = false;
       for (const sid of staffCandidates) {
+        if (handleSeq !== activeHandleUserSeq) return;
         const res = await verifyMembership(sid, user);
         if (res.status === 'ok' && res.data) {
           matchedStation = sid;
           break;
         }
+        if (res.status === 'disabled') sawDisabled = true;
         if (res.status === 'offline') sawOffline = true;
       }
+      if (handleSeq !== activeHandleUserSeq) return;
 
       if (matchedStation) {
-        try {
-          await withOfflineTimeout(loadUserStations(user), netTimeoutMs);
-        } catch {
-          // first login — link doc will be created inside connectToStation
-        }
         if (urlStation && matchedStation === urlStation) clearStationParamFromUrl();
         setStatus('');
-        loginGateDismissed = true;
-        await connectToStation(matchedStation);
+        await connectToStation(matchedStation, handleSeq);
         return;
       }
 
-      if (sawOffline && hasPinnedForUser) {
-        syncState = 'offline';
-        setStatus('', false);
+      if (sawOffline && !sawDisabled) {
+        pendingLoginToastName = '';
+        if (hasPinnedForUser) {
+          syncState = 'offline';
+          setStatus('', false);
+          renderSyncUI();
+          scheduleAutoReconnect();
+          return;
+        }
+        syncState = 'error';
+        isSigningIn = false;
+        const offMsg = 'تعذر الاتصال بالخادم للتحقق من الصلاحية. تحقق من الإنترنت وأعد المحاولة.';
+        setStatus(offMsg, true);
+        setLoginGateMessage(offMsg, true, false);
         renderSyncUI();
-        scheduleAutoReconnect();
         return;
       }
 
-      // Membership was revoked or never granted by the station manager
-      const wasCol = pinnedSession?.role === 'collector' || isCollector();
-      isExplicitSignOut = true;
-      clearPinnedSession(false);
-      setMyRole('');
-      if (wasCol) clearCollectorLocalCache();
-      try {
-        await signOut(auth);
-      } catch {
-        // ignore
-      }
-      isExplicitSignOut = false;
-      syncState = 'error';
-      const revokedMsg = 'هذا الحساب غير مفعّل أو تم إلغاء صلاحيته من قِبل مدير المحطة.';
-      setStatus(revokedMsg, true);
-      setLoginGateMessage(revokedMsg, true);
-      loginGateDismissed = false;
-      renderSyncUI();
+      // Membership was disabled, revoked, or never granted by the station manager
+      pendingLoginToastName = '';
+      const revokedMsg = sawDisabled
+        ? 'تم إيقاف حسابك مؤقتاً من قِبل إدارة المحطة. تواصل مع المدير لإعادة التفعيل.'
+        : 'هذا الحساب غير مفعّل في هذه المحطة أو تم إلغاء صلاحيته من قِبل مدير المحطة.';
+      await kickSuspendedOrDisabledSession(revokedMsg);
       return;
     }
 
     const profileActiveId = await withOfflineTimeout(upsertUserProfile(user), netTimeoutMs);
-    await withOfflineTimeout(loadUserStations(user), netTimeoutMs);
+    if (handleSeq !== activeHandleUserSeq) return;
+    await withOfflineTimeout(refreshStationsList(user), netTimeoutMs);
+    if (handleSeq !== activeHandleUserSeq) return;
 
     const candidates = new Set();
     if (urlStation) candidates.add(urlStation);
@@ -2768,14 +4140,16 @@ async function handleSignedInUser(user) {
 
     let autoJoinedStationId = '';
     for (const sid of candidates) {
+      if (handleSeq !== activeHandleUserSeq) return;
       const alreadyMember = userStations.some((s) => s.stationId === sid);
       if (alreadyMember) continue;
       const inv = await withOfflineTimeout(probePendingInvite(sid, user), netTimeoutMs).catch(() => null);
+      if (handleSeq !== activeHandleUserSeq) return;
       if (inv) {
         try {
           await withOfflineTimeout(acceptInviteAtomic(inv, user), netTimeoutMs);
           autoJoinedStationId = sid;
-          await withOfflineTimeout(loadUserStations(user), netTimeoutMs);
+          await withOfflineTimeout(refreshStationsList(user), netTimeoutMs);
           toast(`تم قبول الدعوة وتثبيت الدخول لمحطة «${inv.stationName || sid}» (${roleShortAr(inv.role)})`);
         } catch (accErr) {
           pendingInvitesDetected.push(inv);
@@ -2783,24 +4157,12 @@ async function handleSignedInUser(user) {
         }
       }
     }
-
-    if (user.emailVerified && userStations.length === 0) {
-      const ownedStations = await withOfflineTimeout(loadOwnedStations(user), netTimeoutMs);
-      if (ownedStations.length) {
-        for (const st of ownedStations) {
-          if (!userStations.some((s) => s.stationId === st.stationId)) {
-            userStations.push(st);
-          }
-        }
-        userStations.sort((a, b) =>
-          String(a.stationName || '').localeCompare(String(b.stationName || ''), 'ar')
-        );
-      }
-    }
+    if (handleSeq !== activeHandleUserSeq) return;
 
     let primaryCheckStatus = '';
     if (isBootstrappedAdmin(user) && !userStations.some((s) => s.stationId === PRIMARY_STATION_ID)) {
       const m = await verifyMembership(PRIMARY_STATION_ID, user);
+      if (handleSeq !== activeHandleUserSeq) return;
       primaryCheckStatus = m.status;
       if (m.status === 'ok' && m.data) autoJoinedStationId = PRIMARY_STATION_ID;
       if (m.status === 'offline' && hasPinnedForUser) {
@@ -2812,21 +4174,30 @@ async function handleSignedInUser(user) {
       }
     }
 
+    const isOwnerLogin = isBootstrappedAdmin(user);
     const pickOrder = [
       autoJoinedStationId,
       urlStation,
       pinnedForUser,
       profileActiveId,
       localSavedId,
-      userStations[0]?.stationId || '',
+      (userStations.find((s) => s.stationStatus !== 'suspended') || userStations[0])?.stationId || '',
     ].filter(Boolean);
 
     let chosen = '';
     for (const id of pickOrder) {
-      if (userStations.some((s) => s.stationId === id) || id === autoJoinedStationId) {
+      const stEntry = userStations.find((s) => s.stationId === id);
+      if (stEntry && (isOwnerLogin || stEntry.stationStatus !== 'suspended')) {
         chosen = id;
         break;
       }
+      if (id === autoJoinedStationId) {
+        chosen = id;
+        break;
+      }
+    }
+    if (!chosen && userStations.length > 0 && isOwnerLogin) {
+      chosen = userStations[0].stationId;
     }
 
     const wasGateOpen = $('unifiedLoginGate')?.style.display === 'flex';
@@ -2837,8 +4208,10 @@ async function handleSignedInUser(user) {
       setLoginGateMessage('', false, false);
       setGoogleAuthHelp('');
       loginGateDismissed = true;
-      await connectToStation(chosen);
-      if (wasGateOpen && isBootstrappedAdmin(user)) {
+      await connectToStation(chosen, handleSeq);
+      if (handleSeq !== activeHandleUserSeq) return;
+      if (wasGateOpen && isBootstrappedAdmin(user) && activeStationId === chosen) {
+        pendingLoginToastName = '';
         toast('مرحباً — تم تسجيل الدخول بصلاحية المالك ومزامنة المحطة');
       }
     } else if (
@@ -2920,25 +4293,25 @@ function buildGoogleErrorHelpHtml(code) {
     const copyBtn = host
       ? `<button type="button" class="small secondary" onclick="if(window.copyQuickText)copyQuickText('${safeHost}','النطاق');else navigator.clipboard?.writeText('${safeHost}')">نسخ النطاق</button>`
       : '';
-    return `<div style="background:#fff8eb;border:1px solid #f0c36d;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.7;color:#5c3d00">
+    return `<div class="notice is-warn" style="padding:8px 10px;font-size:12px;margin:0">
       <div>أضف النطاق <b class="num" dir="ltr">${safeHost}</b> إلى <b>Authorized domains</b> في إعدادات Firebase ثم أعد المحاولة:</div>
       <div class="actions" style="margin-top:6px;gap:6px">
         ${copyBtn}
-        <a href="${FIREBASE_AUTH_DOMAINS_URL}" target="_blank" rel="noopener noreferrer" class="btn-like small" style="background:#0f2c44;color:#fff">فتح إعدادات النطاقات (Firebase)</a>
+        <a href="${FIREBASE_AUTH_DOMAINS_URL}" target="_blank" rel="noopener noreferrer" class="btn-like small">فتح إعدادات النطاقات (Firebase)</a>
       </div>
     </div>`;
   }
   if (code === 'auth/operation-not-allowed') {
-    return `<div style="background:#fff8eb;border:1px solid #f0c36d;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.7;color:#5c3d00">
+    return `<div class="notice is-warn" style="padding:8px 10px;font-size:12px;margin:0">
       <div>مزوّد الدخول غير مفعّل في مشروع Firebase. فعّله من لوحة التحكم ثم أعد المحاولة:</div>
       <div class="actions" style="margin-top:6px">
-        <a href="${FIREBASE_AUTH_PROVIDERS_URL}" target="_blank" rel="noopener noreferrer" class="btn-like small" style="background:#0f2c44;color:#fff">فتح الإعدادات</a>
+        <a href="${FIREBASE_AUTH_PROVIDERS_URL}" target="_blank" rel="noopener noreferrer" class="btn-like small">فتح الإعدادات</a>
       </div>
     </div>`;
   }
   if (code === 'auth/webview-disallowed') {
     const shareUrl = 'https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main';
-    return `<div style="background:#f4f8fb;border:1px solid #b6c6d6;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.7;color:#1e3a52">
+    return `<div class="notice is-info" style="padding:8px 10px;font-size:12px;margin:0">
       <div>استخدم الدخول باسم المستخدم وكلمة المرور أو افتح الرابط في المتصفح:</div>
       <div class="actions" style="margin-top:6px">
         <a href="${shareUrl}" target="_blank" rel="noopener noreferrer" class="btn-like small good">فتح في المتصفح</a>
@@ -2949,7 +4322,7 @@ function buildGoogleErrorHelpHtml(code) {
     const curUrl = typeof location !== 'undefined' && /^https?:$/i.test(location.protocol)
       ? location.href
       : 'https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main';
-    return `<div style="background:#f4f8fb;border:1px solid #b6c6d6;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.7;color:#1e3a52">
+    return `<div class="notice is-info" style="padding:8px 10px;font-size:12px;margin:0">
       <div>المتصفح منع النافذة المنبثقة داخل المعاينة. افتح التطبيق في تبويب مستقل:</div>
       <div class="actions" style="margin-top:6px">
         <a href="${escHtml(curUrl)}" target="_blank" rel="noopener noreferrer" class="btn-like small good">فتح في تبويب جديد</a>
@@ -3068,6 +4441,7 @@ function hasValidPinnedSession() {
 function isAccessGranted() {
   const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
   const pinnedOk = hasValidPinnedSession() && !isExplicitSignOut;
+  const hasRestToken = Boolean(readRestAuth()?.refreshToken);
   if (currentUser) {
     if (isAuthorizedAuthUser(currentUser) && activeStationId && VALID_ROLES.has(myRole)) {
       return true;
@@ -3075,17 +4449,27 @@ function isAccessGranted() {
     if (
       pinnedOk &&
       (!pinnedSession.uid || pinnedSession.uid === currentUser.uid || pinnedSession.email === authEmailLower(currentUser)) &&
-      (syncState === 'connecting' || syncState === 'offline' || syncState === 'error' || offlineNow)
+      (offlineNow || ['connecting', 'syncing', 'synced', 'offline', 'error'].includes(syncState))
     ) {
       return true;
     }
     return false;
   }
   if (!authStateResolved && pinnedOk) return true;
-  if (pinnedOk && (offlineNow || syncState === 'offline' || syncState === 'error' || syncState === 'connecting')) {
+  if (pinnedOk && (offlineNow || hasRestToken || ['offline', 'error', 'connecting', 'syncing', 'synced'].includes(syncState))) {
     return true;
   }
   return false;
+}
+
+function canShowGoogleSignInUi() {
+  if (typeof location === 'undefined') return false;
+  if (!/^https?:$/i.test(location.protocol)) return false;
+  if (typeof window !== 'undefined' && (window.__ALMUNIR_SINGLE_FILE__ || window.AndroidApp)) return false;
+  if (isAndroidWebView()) return false;
+  const h = String(location.hostname || '').toLowerCase();
+  if (h.endsWith('.androidplatform.net') || h.endsWith('.localhost')) return false;
+  return true;
 }
 
 function renderUnifiedLoginGate() {
@@ -3100,35 +4484,12 @@ function renderUnifiedLoginGate() {
   gate.style.display = unlocked ? 'none' : 'flex';
   if (unlocked) return;
 
-  const pendingSt = getStationParamFromUrl() || readPendingStationParam() || PRIMARY_STATION_ID;
-  const stBadge = $('lgStationCode');
-  if (stBadge) stBadge.textContent = pendingSt;
-
   const formBox = $('lgFormBox');
-  const unauthBox = $('lgUnauthorizedBox');
-  const showUnauth = Boolean(currentUser && !activeStationId && syncState !== 'connecting');
+  if (formBox) formBox.style.display = 'block';
 
-  if (formBox) formBox.style.display = showUnauth ? 'none' : 'block';
-  if (unauthBox) unauthBox.style.display = showUnauth ? 'block' : 'none';
-
-  if (showUnauth) {
-    const emailEl = $('lgUnauthEmail');
-    if (emailEl) emailEl.textContent = authEmailLower(currentUser) || '';
-    const msgEl = $('lgUnauthMsg');
-    if (msgEl) {
-      msgEl.textContent =
-        unauthGateMessage ||
-        'لا يحق لهذا الحساب استخدام التطبيق إلا بعد إضافته وتفعيله من قِبل مالك المحطة.';
-    }
-    const joinWrap = $('lgUnauthJoinWrap');
-    if (joinWrap) joinWrap.style.display = isAuthorizedAuthUser(currentUser) ? 'flex' : 'none';
-    const joinIn = $('lgJoinStationInput');
-    if (joinIn && !joinIn.value) joinIn.value = pendingSt;
-    return;
+  if (currentUser && !activeStationId && syncState !== 'connecting' && unauthGateMessage) {
+    setLoginGateMessage(unauthGateMessage, true, false);
   }
-
-  const wvHint = $('lgWebViewHint');
-  if (wvHint) wvHint.style.display = 'none';
 
   const uIn = $('lgStaffUser');
   if (uIn && !uIn.value) {
@@ -3164,27 +4525,207 @@ function dismissLoginGate() {
   }
 }
 
+function parseStationIdInput(raw) {
+  const v = String(raw || '').trim();
+  if (!v) return '';
+  if (SAFE_ID_RE.test(v)) return v;
+  try {
+    const u = new URL(v);
+    const q = String(u.searchParams.get('station') || '').trim();
+    if (SAFE_ID_RE.test(q)) return q;
+  } catch {
+    const m = v.match(/[?&]station=([a-zA-Z0-9_-]{1,128})/);
+    if (m && SAFE_ID_RE.test(m[1])) return m[1];
+  }
+  return '';
+}
+
+async function performRestPasswordLogin(restCfg, rawUser, rawPass, sid, isGate, passInput, allowPrimaryFallback = false) {
+  const isEmailInput = rawUser.includes('@');
+  const tryLoginForSid = async (targetSid) => {
+    const loginEmail = isEmailInput
+      ? rawUser.replace(/\s+/g, '').toLowerCase()
+      : await deriveStaffEmail(targetSid, rawUser);
+    const r = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(restCfg.apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: loginEmail, password: rawPass, returnSecureToken: true }),
+      }
+    );
+    const d = await r.json();
+    return { r, d, loginEmail, targetSid };
+  };
+
+  let attempt = await tryLoginForSid(sid);
+  if (
+    (!attempt.r.ok || !attempt.d?.idToken || !attempt.d?.localId) &&
+    allowPrimaryFallback &&
+    !isEmailInput &&
+    sid !== PRIMARY_STATION_ID
+  ) {
+    const ecFirst = String(attempt.d?.error?.message || '').toUpperCase();
+    if (ecFirst.includes('INVALID_LOGIN_CREDENTIALS') || ecFirst.includes('INVALID_PASSWORD') || ecFirst.includes('EMAIL_NOT_FOUND')) {
+      const fb = await tryLoginForSid(PRIMARY_STATION_ID);
+      if (fb.r.ok && fb.d?.idToken && fb.d?.localId) {
+        attempt = fb;
+        sid = PRIMARY_STATION_ID;
+      }
+    }
+  }
+
+  const { r, d, loginEmail } = attempt;
+  if (!r.ok || !d.idToken || !d.localId) {
+    const ec = String(d?.error?.message || '').toUpperCase();
+    const errObj = new Error(ec || 'auth/invalid-credential');
+    if (ec.includes('INVALID_LOGIN_CREDENTIALS') || ec.includes('INVALID_PASSWORD') || ec.includes('EMAIL_NOT_FOUND') || ec.includes('INVALID_EMAIL')) {
+      errObj.code = 'auth/invalid-credential';
+    } else if (ec.includes('TOO_MANY_ATTEMPTS')) {
+      errObj.code = 'auth/too-many-requests';
+    } else if (ec.includes('OPERATION_NOT_ALLOWED')) {
+      errObj.code = 'auth/operation-not-allowed';
+    }
+    throw errObj;
+  }
+
+  writeLastStaffName(rawUser);
+  const idToken = d.idToken;
+  const uid = d.localId;
+  const lr = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(restCfg.apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken }),
+    }
+  );
+  const ld = await lr.json();
+  const uInfo = ld?.users?.[0] || {};
+  const cleanEmail = String(uInfo.email || loginEmail).toLowerCase();
+  const verified = Boolean(uInfo.emailVerified);
+  let role = '';
+  let grp = '';
+  let code = '';
+  let disp = String(uInfo.displayName || rawUser || '').slice(0, 120);
+  let stationName = 'المنير';
+  if (verified && cleanEmail === BOOTSTRAP_ADMIN_EMAIL) {
+    role = 'owner';
+  } else if (verified || isStaffEmail(cleanEmail)) {
+    const dbId = restCfg.firestoreDatabaseId || '(default)';
+    const mr = await fetch(
+      `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(restCfg.projectId)}/databases/${encodeURIComponent(dbId)}/documents/stations/${encodeURIComponent(sid)}/members/${encodeURIComponent(uid)}`,
+      { headers: { Authorization: `Bearer ${idToken}` } }
+    );
+    if (mr.ok) {
+      const md = await mr.json();
+      const f = md?.fields || {};
+      if (String(f.status?.stringValue || 'active') === 'disabled') {
+        throw new Error('تم إيقاف حسابك مؤقتاً من قِبل إدارة المحطة.');
+      }
+      role = String(f.role?.stringValue || '');
+      grp = String(f.assignedGroup?.stringValue || '');
+      code = String(f.collectorCode?.stringValue || '');
+      if (f.displayName?.stringValue) disp = f.displayName.stringValue;
+    } else if (mr.status === 403) {
+      throw new Error('تم إيقاف الحساب أو المحطة أو لم تعد مصرحاً بالدخول.');
+    }
+    if (role && role !== 'owner') {
+      const sr = await fetch(
+        `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(restCfg.projectId)}/databases/${encodeURIComponent(dbId)}/documents/stations/${encodeURIComponent(sid)}`,
+        { headers: { Authorization: `Bearer ${idToken}` } }
+      );
+      if (sr.status === 403) {
+        throw new Error('تم إيقاف هذه المحطة مؤقتاً من قِبل المالك.');
+      }
+      if (sr.ok) {
+        const sd = await sr.json();
+        const sf = sd?.fields || {};
+        if (sf.name?.stringValue) stationName = sf.name.stringValue;
+        if (String(sf.status?.stringValue || 'active') === 'suspended') {
+          throw new Error('تم إيقاف هذه المحطة مؤقتاً من قِبل المالك.');
+        }
+      }
+    }
+  } else if (!verified && cleanEmail === BOOTSTRAP_ADMIN_EMAIL) {
+    throw new Error('بريد المالك غير مؤكد بعد. تواصل مع إدارة المحطة لتأكيده.');
+  }
+  if (!role) {
+    throw new Error('هذا الحساب غير مفعّل في هذه المحطة أو تم إلغاء صلاحيته من قِبل مدير المحطة.');
+  }
+  if (role !== 'owner' && role !== 'admin' && role !== 'editor' && role !== 'collector') {
+    throw new Error('هذا الحساب غير مصرح له باستخدام التطبيق.');
+  }
+  activeHandleUserSeq++;
+  isExplicitSignOut = false;
+  unauthGateMessage = '';
+  pendingLoginToastName = '';
+  if (currentUser && currentUser.uid !== uid) {
+    currentUser = null;
+  }
+  writeRestAuth({
+    uid,
+    email: cleanEmail,
+    refreshToken: d.refreshToken || '',
+    idToken,
+    expiresAt: Date.now() + (Number(d.expiresIn) || 3600) * 1000,
+  });
+  writePinnedSession({
+    uid,
+    email: cleanEmail,
+    displayName: disp || (role === 'owner' ? 'المالك' : rawUser),
+    stationId: sid,
+    stationName,
+    role,
+    assignedGroup: role === 'owner' ? '' : grp,
+    collectorCode: role === 'owner' ? '' : code,
+  });
+  try {
+    localStorage.setItem(LOCAL_ACTIVE_STATION_KEY, sid);
+  } catch {
+    // ignore
+  }
+  setMyRole(role);
+  if (passInput) passInput.value = '';
+  setLoginGateMessage('', false, false);
+  loginGateDismissed = true;
+  syncState = 'syncing';
+  toast(role === 'owner' ? 'مرحباً — تم تسجيل الدخول بصلاحية المالك' : `مرحباً ${disp || rawUser} — تم تثبيت تسجيل الدخول بنجاح`);
+  renderSyncUI();
+  syncViaRestFallbackIfNeeded(false).catch(() => {});
+}
+
 async function signInWithPassword(source = 'panel') {
   if (isSigningIn) return;
   const isGate = source === 'gate';
   const userInput = $(isGate ? 'lgStaffUser' : 'csStaffUser');
   const passInput = $(isGate ? 'lgStaffPass' : 'csStaffPass');
+  const stInput = isGate ? $('lgStationInput') : null;
   const rawUser = String(userInput?.value || '').trim();
   const rawPass = String(passInput?.value || '');
-  const sid =
+  const typedSid = parseStationIdInput(stInput?.value || '');
+  if (stInput?.value && !typedSid) {
+    const msg = 'رمز أو رابط المحطة المدخل غير صالح. اتركه فارغاً للمحطة الرئيسية أو الصق رابط المحطة الصحيح.';
+    if (isGate) setLoginGateMessage(msg, true);
+    else setStatus(msg, true);
+    stInput.focus();
+    return;
+  }
+  let sid =
+    typedSid ||
     getStationParamFromUrl() ||
     readPendingStationParam() ||
     PRIMARY_STATION_ID;
 
   if (!rawUser) {
-    const msg = 'أدخل اسم المستخدم أو الرمز (مثل: المتحصل رقم 1 أو المحاسب).';
+    const msg = 'أدخل الاسم أو البريد الإلكتروني.';
     if (isGate) setLoginGateMessage(msg, true);
     else setStatus(msg, true);
     userInput?.focus();
     return;
   }
   if (rawPass.length < 6) {
-    const msg = 'أدخل كلمة السر (6 أحرف أو أرقام على الأقل).';
+    const msg = 'أدخل كلمة المرور (6 أحرف أو أرقام على الأقل).';
     if (isGate) setLoginGateMessage(msg, true);
     else setStatus(msg, true);
     passInput?.focus();
@@ -3198,32 +4739,115 @@ async function signInWithPassword(source = 'panel') {
   }
 
   savePendingStationParam(sid);
-  await ensureInitialized();
+  if (stInput && typedSid) {
+    const stBadge = $('lgStationCode');
+    if (stBadge) stBadge.textContent = typedSid;
+  }
   if (!auth) {
-    const msg = 'تعذر تهيئة خدمة تسجيل الدخول. تحقق من الإنترنت وأعد المحاولة.';
-    if (isGate) setLoginGateMessage(msg, true);
-    else setStatus(msg, true);
+    initPromise = null;
+    await ensureInitialized();
+  }
+  if (db) {
+    setFirestoreNetworkOffline(false);
+  }
+
+  const restCfg =
+    loadedFirebaseConfig ||
+    (typeof window !== 'undefined' && window.__ALMUNIR_FIREBASE_CONFIG__) ||
+    readCachedFirebaseConfig() ||
+    (await loadFirebaseConfig().catch(() => null)) ||
+    DEFAULT_FIREBASE_CONFIG;
+
+  const allowPrimaryFallback = !typedSid && !getStationParamFromUrl();
+
+  if (!auth) {
+    isSigningIn = true;
+    renderSyncUI();
+    const busyMsg = 'جارٍ التحقق من الاسم وكلمة المرور وتثبيت الجلسة…';
+    if (isGate) setLoginGateMessage(busyMsg, false, false);
+    else setStatus(busyMsg, false);
+    try {
+      await performRestPasswordLogin(restCfg, rawUser, rawPass, sid, isGate, passInput, allowPrimaryFallback);
+    } catch (restErr) {
+      const code = String(restErr?.code || '');
+      if (code === 'auth/invalid-credential') {
+        const msg = 'الاسم أو كلمة المرور غير صحيحة. تأكد منهما من إدارة المحطة.';
+        if (isGate) setLoginGateMessage(msg, true, false);
+        else setStatus(msg, true);
+      } else if (code === 'auth/operation-not-allowed') {
+        const msg = 'الدخول بكلمة السر غير مفعّل بعد في مشروع Firebase.';
+        if (isGate) setLoginGateMessage(msg, true, true);
+        else setStatus(msg, true);
+      } else if (code === 'auth/too-many-requests') {
+        const msg = 'محاولات دخول كثيرة متتالية. انتظر دقيقتين ثم أعد المحاولة.';
+        if (isGate) setLoginGateMessage(msg, true, false);
+        else setStatus(msg, true);
+      } else {
+        const msg = restErr?.message || 'تعذر الاتصال بالخادم. تحقق من الإنترنت وأعد المحاولة.';
+        if (isGate) setLoginGateMessage(msg, true, false);
+        else setStatus(msg, true);
+      }
+    } finally {
+      isSigningIn = false;
+      renderSyncUI();
+    }
     return;
   }
 
   await ensureAuthPersistence();
+  if (db) {
+    setFirestoreNetworkOffline(false);
+  }
   isSigningIn = true;
   renderSyncUI();
-  const busyMsg = 'جارٍ التحقق من اسم المستخدم وكلمة السر وتثبيت الجلسة…';
+  const busyMsg = 'جارٍ التحقق من الاسم وكلمة المرور وتثبيت الجلسة…';
   if (isGate) setLoginGateMessage(busyMsg, false, false);
   else setStatus(busyMsg, false);
 
   try {
-    const loginEmail = rawUser.includes('@')
-      ? rawUser.toLowerCase()
+    const isEmailInput = rawUser.includes('@');
+    let loginEmail = isEmailInput
+      ? rawUser.replace(/\s+/g, '').toLowerCase()
       : await deriveStaffEmail(sid, rawUser);
     writeLastStaffName(rawUser);
-    await signInWithEmailAndPassword(auth, loginEmail, rawPass);
+    pendingLoginToastName = rawUser;
+    let cred = null;
+    try {
+      cred = await signInWithEmailAndPassword(auth, loginEmail, rawPass);
+    } catch (firstErr) {
+      const fc = String(firstErr?.code || '');
+      if (
+        allowPrimaryFallback &&
+        !isEmailInput &&
+        sid !== PRIMARY_STATION_ID &&
+        (fc === 'auth/invalid-credential' || fc === 'auth/wrong-password' || fc === 'auth/user-not-found')
+      ) {
+        const fallbackEmail = await deriveStaffEmail(PRIMARY_STATION_ID, rawUser);
+        cred = await signInWithEmailAndPassword(auth, fallbackEmail, rawPass);
+        sid = PRIMARY_STATION_ID;
+        savePendingStationParam(PRIMARY_STATION_ID);
+        loginEmail = fallbackEmail;
+      } else if (fc === 'auth/network-request-failed' || fc === 'auth/internal-error') {
+        pendingLoginToastName = '';
+        await performRestPasswordLogin(restCfg, rawUser, rawPass, sid, isGate, passInput, allowPrimaryFallback);
+        return;
+      } else {
+        throw firstErr;
+      }
+    }
+    if (cred?.user?.refreshToken) {
+      writeRestAuth({
+        uid: cred.user.uid,
+        email: authEmailLower(cred.user) || loginEmail,
+        refreshToken: cred.user.refreshToken,
+        idToken: '',
+        expiresAt: 0,
+      });
+    }
     if (passInput) passInput.value = '';
-    setLoginGateMessage('', false, false);
-    loginGateDismissed = true;
-    toast(`مرحباً ${rawUser} — تم تثبيت تسجيل الدخول بنجاح`);
+    if (isGate) setLoginGateMessage('تم التحقق من الحساب — جارٍ ربط المحطة…', false, false);
   } catch (err) {
+    pendingLoginToastName = '';
     const code = String(err?.code || '');
     if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
       const msg = 'الدخول بكلمة السر غير مفعّل بعد في مشروع Firebase. اطلب من مدير المحطة تفعيل Email/Password مرة واحدة.';
@@ -3238,10 +4862,7 @@ async function signInWithPassword(source = 'panel') {
       code === 'auth/user-not-found' ||
       code === 'auth/invalid-email'
     ) {
-      const isOwnerEmailTry = rawUser.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL;
-      const msg = isOwnerEmailTry
-        ? 'كلمة السر غير صحيحة أو لم تُعيَّن كلمة سر لبريد المالك بعد. اضغط «تعيين / نسيت كلمة سر المالك» بالأسفل لتعيينها عبر بريدك.'
-        : 'البريد/اسم المستخدم أو كلمة السر غير صحيحة. تأكد منهما من مالك المحطة.';
+      const msg = 'الاسم أو كلمة المرور غير صحيحة. تأكد منهما من إدارة المحطة.';
       if (isGate) setLoginGateMessage(msg, true, false);
       else setStatus(msg, true);
     } else if (code === 'auth/too-many-requests') {
@@ -3271,26 +4892,43 @@ async function sendOwnerPasswordReset(explicitEmail = '') {
     setStatus(msg, true);
     return;
   }
-  const typed = String(explicitEmail || $('lgStaffUser')?.value || '').trim().toLowerCase();
+  const typed = String(explicitEmail || $('lgStaffUser')?.value || '').replace(/\s+/g, '').trim().toLowerCase();
   const targetEmail =
     typed && typed.includes('@') && typed.includes('.') && !isStaffEmail(typed)
       ? typed
       : BOOTSTRAP_ADMIN_EMAIL;
 
   await ensureInitialized();
-  if (!auth) {
-    const msg = 'تعذر تهيئة خدمة Firebase. تحقق من الإنترنت وأعد المحاولة.';
-    setLoginGateMessage(msg, true, false);
-    setStatus(msg, true);
-    return;
-  }
+  const cfg = loadedFirebaseConfig || readCachedFirebaseConfig() || DEFAULT_FIREBASE_CONFIG;
 
   isBusy = true;
   const waitMsg = `جارٍ إرسال رابط تعيين كلمة السر إلى ${targetEmail}…`;
   setLoginGateMessage(waitMsg, false, false);
   setStatus(waitMsg, false);
   try {
-    await sendPasswordResetEmail(auth, targetEmail);
+    if (auth) {
+      await sendPasswordResetEmail(auth, targetEmail);
+    } else if (cfg?.apiKey) {
+      const r = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(cfg.apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestType: 'PASSWORD_RESET', email: targetEmail }),
+        }
+      );
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        const ec = String(d?.error?.message || '').toUpperCase();
+        const e = new Error(ec || 'reset-failed');
+        if (ec.includes('OPERATION_NOT_ALLOWED')) e.code = 'auth/operation-not-allowed';
+        else if (ec.includes('EMAIL_NOT_FOUND') || ec.includes('USER_NOT_FOUND')) e.code = 'auth/user-not-found';
+        else if (ec.includes('TOO_MANY_ATTEMPTS')) e.code = 'auth/too-many-requests';
+        throw e;
+      }
+    } else {
+      throw new Error('تعذر تهيئة خدمة تسجيل الدخول.');
+    }
     const okMsg = `تم إرسال رابط تعيين/استعادة كلمة السر إلى ${targetEmail}. افتح بريدك (وتفقّد الرسائل غير المرغوب فيها) لتعيين كلمة السر، ثم سجّل الدخول بها هنا أو داخل تطبيق APK.`;
     setLoginGateMessage(okMsg, false, false);
     setStatus(okMsg, false);
@@ -3304,7 +4942,7 @@ async function sendOwnerPasswordReset(explicitEmail = '') {
       setLoginGateMessage(msg, true, true);
       setStatus(msg, true);
     } else if (code === 'auth/user-not-found') {
-      const msg = `لم يُنشأ حساب للبريد ${targetEmail} بعد.`;
+      const msg = `لم يُنشأ حساب للبريد ${targetEmail} بعد. استخدم «الدخول بحساب Google» من المتصفح أول مرة لتفعيله.`;
       setLoginGateMessage(msg, true, false);
       setStatus(msg, true);
     } else if (code === 'auth/too-many-requests') {
@@ -3420,22 +5058,24 @@ async function autoPublishLatestVersionIfOwner() {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
   if (!isBootstrappedAdmin(currentUser) && myRole !== 'owner') return false;
 
-  const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.6').trim();
-  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 42), 10);
+  const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.35').trim();
+  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 72), 10);
   const pubBuild = Number(activeStationDoc.appLatestBuild) || 0;
+  const isLegacyStale = pubBuild > 0 && pubBuild <= 64;
 
   if (!curVer || curVer.length > 32 || !/^[0-9a-zA-Z._\-]+$/.test(curVer)) return false;
   if (!Number.isInteger(curBuild) || curBuild < 1 || curBuild > 1000000) return false;
   if (curBuild <= pubBuild) return false;
   if (autoPublishedBuild === curBuild) return false;
-  if (getMutedAutoPublishBuild() === curBuild) return false;
+  if (!isLegacyStale && getMutedAutoPublishBuild() === curBuild) return false;
+  if (isLegacyStale) setMutedAutoPublishBuild(0);
 
   const updUrl = resolveBroadcastUpdateUrl(activeStationDoc.appUpdateUrl);
   if (!updUrl || updUrl.length > 500 || !/^https:\/\/[^\s<>"']+$/.test(updUrl)) return false;
 
   const defaultNotes = clampRawStr(
     window.ALMUNIR_APP_NOTES ||
-      'إزالة أزرار التثبيت والمزامنة ورمز المحطة للمتحصلين، إتاحة تعديل هاتف المشتركين، دمج التحصيل وتقارير المتحصلين بالإجماليات، وتقسيم دفتر الحسابات إلى دائن ومدين.',
+      'تحديث صلاحية المحاسب بمنحه تقارير التحصيل والقراءات والسجل المباشر مع حماية إعدادات المحطة والبيانات.',
     400
   );
 
@@ -3469,8 +5109,8 @@ async function publishCurrentVersionNow() {
     setStatus('نشر تحديثات التطبيق متاح للمالك فقط.', true);
     return;
   }
-  const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.6').trim();
-  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 42), 10);
+  const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.35').trim();
+  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 72), 10);
   const typedUrl = String($('csUpdUrl')?.value || '').trim();
   const updUrl = resolveBroadcastUpdateUrl(typedUrl || activeStationDoc?.appUpdateUrl);
   const typedNotes = clampRawStr($('csUpdNotes')?.value || '', 400);
@@ -3478,7 +5118,7 @@ async function publishCurrentVersionNow() {
     typedNotes ||
     clampRawStr(
       window.ALMUNIR_APP_NOTES ||
-        'إزالة أزرار التثبيت والمزامنة ورمز المحطة للمتحصلين، إتاحة تعديل هاتف المشتركين، دمج التحصيل وتقارير المتحصلين بالإجماليات، وتقسيم دفتر الحسابات إلى دائن ومدين.',
+        'تحديث صلاحية المحاسب بمنحه تقارير التحصيل والقراءات والسجل المباشر مع حماية إعدادات المحطة والبيانات.',
       400
     );
   const mandatory = Boolean($('csUpdMandatory')?.checked);
@@ -3517,7 +5157,7 @@ async function publishCurrentVersionNow() {
 
 function getCollectorUpdateShareMessage() {
   const stName = String(activeStationDoc?.name || 'محطة المنير').trim();
-  const curVer = String(activeStationDoc?.appLatestVersion || window.ALMUNIR_APP_VERSION || '2.15.6').trim();
+  const curVer = String(activeStationDoc?.appLatestVersion || window.ALMUNIR_APP_VERSION || '2.15.35').trim();
   const updUrl = resolveBroadcastUpdateUrl(
     $('csUpdUrl')?.value || activeStationDoc?.appUpdateUrl || $('csActiveUpdateLinkInput')?.value
   );
@@ -3642,7 +5282,7 @@ async function clearAppUpdate() {
     setStatus('إيقاف إشعار التحديث متاح للمالك فقط.', true);
     return;
   }
-  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 42), 10) || 42;
+  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 72), 10) || 72;
   autoPublishedBuild = curBuild;
   setMutedAutoPublishBuild(curBuild);
   isBusy = true;
@@ -3674,6 +5314,7 @@ async function clearAppUpdate() {
 }
 
 async function checkAppUpdateNow() {
+  if (isCollector()) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     toast('اتصل بالإنترنت أولاً للتحقق من وجود تحديث');
     return;
@@ -3701,7 +5342,7 @@ async function checkAppUpdateNow() {
   if (!foundCloud && window.AlmunirAppUpdater?.checkWebVersion) {
     const foundWeb = await window.AlmunirAppUpdater.checkWebVersion(true, { onSync: true, autoApply: false });
     if (!foundWeb) {
-      const curVer = window.ALMUNIR_APP_VERSION || '2.15.6';
+      const curVer = window.ALMUNIR_APP_VERSION || '2.15.35';
       toast(`تطبيقك محدّث على آخر إصدار (${curVer})`);
     }
   }
@@ -3733,7 +5374,7 @@ async function copyLastCreatedCreds() {
 async function createStaffPasswordAccount() {
   if (isBusy || !db || !activeStationId || !canManageStation()) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    setStatus('يلزم الاتصال بالإنترنت لإنشاء حساب موظف جديد.', true);
+    setStatus('يلزم الاتصال بالإنترنت لإنشاء أو إعادة تفعيل حساب موظف.', true);
     return;
   }
   const nameIn = $('csNewStaffName');
@@ -3757,6 +5398,82 @@ async function createStaffPasswordAccount() {
     setStatus('اختر صلاحية صحيحة.', true);
     return;
   }
+
+  const staffEmail = await deriveStaffEmail(activeStationId, displayName);
+  if (!STAFF_EMAIL_RE.test(staffEmail)) {
+    setStatus('تعذر توليد معرّف صالح لهذا الاسم.', true);
+    return;
+  }
+  const normAcc = (v) =>
+    typeof window !== 'undefined' && typeof window.normSearch === 'function'
+      ? window.normSearch(v)
+      : String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const targetNameKey = normAcc(displayName);
+  const existingDup = membersList.find(
+    (m) =>
+      String(m.email || '').toLowerCase() === staffEmail ||
+      (targetNameKey && normAcc(m.displayName || '') === targetNameKey)
+  );
+
+  // If this staff account exists as disabled in the roster, reactivate it directly!
+  if (existingDup && existingDup.status === 'disabled') {
+    const codeDup = collectorCode
+      ? membersList.find(
+          (m) => m.uid !== existingDup.uid && m.status !== 'disabled' && normalizeCollectorCode(m.collectorCode) === collectorCode
+        ) || invitesList.find((inv) => normalizeCollectorCode(inv.collectorCode) === collectorCode)
+      : null;
+    if (codeDup) {
+      const dupLabel = codeDup.displayName || codeDup.email || 'حساب آخر';
+      setStatus(`لا يمكن تكرار رمز السند «${collectorCode}»؛ مستخدم مسبقاً لدى (${dupLabel}).`, true);
+      if (typeof window.appNotice === 'function') {
+        window.appNotice(`رمز السند «${collectorCode}» مستخدم مسبقاً لدى «${dupLabel}». اختر حرفين مختلفين.`, 'رمز مكرر');
+      }
+      return;
+    }
+    const ok = await reactivateMember(existingDup.uid, canAssignRole(existingDup.role, role) ? role : '', assignedGroup, collectorCode, displayName);
+    if (ok) {
+      if (nameIn) nameIn.value = '';
+      if (passIn) passIn.value = '';
+      if (codeIn) { codeIn.value = ''; codeIn.dataset.manual = ''; }
+      if (groupIn) groupIn.value = '';
+      const fixedLink = getFixedStationLink(activeStationId);
+      const stName = activeStationDoc?.name || 'المنير';
+      const finalRole = canAssignRole(existingDup.role, role) ? role : (existingDup.role || 'collector');
+      const shareText = [
+        `تمت إعادة تفعيل الحساب — ${stName}`,
+        `الرابط الثابت: ${fixedLink}`,
+        `اسم المستخدم: ${displayName}`,
+        `كلمة السر: (نفس كلمة السر السابقة للموظف)`,
+        `الصلاحية: ${roleShortAr(finalRole)}`,
+        collectorCode ? `رمز المحصّل في السندات: ${collectorCode}` : '',
+        finalRole === 'collector' ? `المجموعة المخصصة: ${groupLabelAr(assignedGroup)}` : '',
+      ].filter(Boolean).join('\n');
+      lastCreatedShareText = shareText;
+      if (typeof window.openModal === 'function') {
+        window.openModal(
+          'تمت إعادة تفعيل الحساب بنجاح',
+          `<div class="notice" style="margin-bottom:10px">
+            تمت إعادة تفعيل حساب <b>${escHtml(displayName)}</b> المسجل مسبقاً بنجاح بصلاحية <b>${escHtml(roleLabelAr(finalRole))}</b>. يدخل الموظف بنفس كلمة سره السابقة.
+          </div>
+          <textarea id="csCreatedCredsBox" readonly rows="6" style="width:100%;font-family:inherit;font-size:13px;line-height:1.7;padding:10px;border:1px solid var(--input-line,#cbd5e1);border-radius:8px;background:var(--surface-soft,#f8fafc);color:var(--ink,#0f2c44);margin-bottom:10px">${escHtml(shareText)}</textarea>
+          <div class="actions" style="flex-wrap:wrap">
+            <button type="button" class="good" onclick="AlmunirCloudSync.copyLastCreatedCreds()">نسخ البيانات للواتساب</button>
+            <button type="button" class="secondary" onclick="AlmunirCloudSync.clearLastCreatedCreds();closeModal()">تم وإغلاق</button>
+          </div>`
+        );
+      }
+    }
+    return;
+  }
+
+  if (existingDup) {
+    setStatus(`لا يمكن قبول حسابين بنفس المعلومات: يوجد بالفعل حساب نشط باسم «${existingDup.displayName || displayName}».`, true);
+    if (typeof window.appNotice === 'function') {
+      window.appNotice(`يوجد بالفعل حساب نشط مسجل بنفس الاسم «${existingDup.displayName || displayName}». يمكنك إيقافه أو اختيار اسم مختلف.`, 'حساب مكرر');
+    }
+    return;
+  }
+
   if (password.length < 6 || password.length > 128) {
     setStatus('كلمة السر يجب أن تكون 6 أحرف أو أرقام على الأقل.', true);
     passIn?.focus();
@@ -3768,72 +5485,90 @@ async function createStaffPasswordAccount() {
     return;
   }
 
+  const codeDup = collectorCode
+    ? membersList.find((m) => m.status !== 'disabled' && normalizeCollectorCode(m.collectorCode) === collectorCode) ||
+      invitesList.find((inv) => normalizeCollectorCode(inv.collectorCode) === collectorCode)
+    : null;
+  if (codeDup) {
+    const dupLabel = codeDup.displayName || codeDup.email || 'حساب آخر';
+    setStatus(`لا يمكن قبول حسابين بنفس المعلومات: رمز السند «${collectorCode}» مستخدم مسبقاً لدى (${dupLabel}).`, true);
+    if (typeof window.appNotice === 'function') {
+      window.appNotice(`رمز السند «${collectorCode}» مستخدم مسبقاً لدى «${dupLabel}». اختر حرفين مختلفين.`, 'رمز مكرر');
+    }
+    return;
+  }
+
   isBusy = true;
   renderSyncUI();
   setStatus(`جارٍ إنشاء حساب «${displayName}» وتحديد صلاحيته (${roleShortAr(role)})…`);
 
   let secondaryApp = null;
   let newUid = '';
+  let wasRecovered = false;
   try {
-    const staffEmail = await deriveStaffEmail(activeStationId, displayName);
-    if (!STAFF_EMAIL_RE.test(staffEmail)) {
-      throw new Error('تعذر توليد معرّف صالح لهذا الاسم.');
-    }
-    const normAcc = (v) =>
-      typeof window !== 'undefined' && typeof window.normSearch === 'function'
-        ? window.normSearch(v)
-        : String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
-    const targetNameKey = normAcc(displayName);
-    const existingDup = membersList.find(
-      (m) =>
-        String(m.email || '').toLowerCase() === staffEmail ||
-        (targetNameKey && normAcc(m.displayName || '') === targetNameKey)
-    );
-    if (existingDup) {
-      setStatus(`لا يمكن قبول حسابين بنفس المعلومات: يوجد بالفعل حساب باسم «${existingDup.displayName || displayName}».`, true);
-      if (typeof window.appNotice === 'function') {
-        window.appNotice(`يوجد بالفعل حساب مسجل بنفس الاسم «${existingDup.displayName || displayName}». يرجى اختيار اسم مختلف.`, 'حساب مكرر');
-      }
-      return;
-    }
-    const codeDup = collectorCode
-      ? membersList.find((m) => normalizeCollectorCode(m.collectorCode) === collectorCode) ||
-        invitesList.find((inv) => normalizeCollectorCode(inv.collectorCode) === collectorCode)
-      : null;
-    if (codeDup) {
-      const dupLabel = codeDup.displayName || codeDup.email || 'حساب آخر';
-      setStatus(`لا يمكن قبول حسابين بنفس المعلومات: رمز السند «${collectorCode}» مستخدم مسبقاً لدى (${dupLabel}).`, true);
-      if (typeof window.appNotice === 'function') {
-        window.appNotice(`رمز السند «${collectorCode}» مستخدم مسبقاً لدى «${dupLabel}». اختر حرفين مختلفين.`, 'رمز مكرر');
-      }
-      return;
-    }
-
     secondaryApp = initializeApp(cfg, `almunir-staff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
     const secondaryAuth = getAuth(secondaryApp);
     await setPersistence(secondaryAuth, inMemoryPersistence);
-    const cred = await createUserWithEmailAndPassword(secondaryAuth, staffEmail, password);
-    newUid = cred.user.uid;
-    await updateProfile(cred.user, { displayName }).catch(() => {});
-    await signOut(secondaryAuth).catch(() => {});
+    try {
+      const cred = await createUserWithEmailAndPassword(secondaryAuth, staffEmail, password);
+      newUid = cred.user.uid;
+      await updateProfile(cred.user, { displayName }).catch(() => {});
+      await signOut(secondaryAuth).catch(() => {});
+    } catch (authCreateErr) {
+      const ac = String(authCreateErr?.code || '');
+      if (ac === 'auth/email-already-in-use') {
+        // Recover and reactivate a previously removed staff account using their existing password
+        try {
+          const recCred = await signInWithEmailAndPassword(secondaryAuth, staffEmail, password);
+          newUid = recCred.user.uid;
+          wasRecovered = true;
+          await updateProfile(recCred.user, { displayName }).catch(() => {});
+          await signOut(secondaryAuth).catch(() => {});
+        } catch {
+          throw authCreateErr;
+        }
+      } else {
+        throw authCreateErr;
+      }
+    }
 
     const ts = serverTimestamp();
-    await setDoc(doc(db, 'stations', activeStationId, 'members', newUid), {
-      uid: newUid,
-      stationId: activeStationId,
-      email: staffEmail,
-      displayName,
-      role,
-      assignedGroup,
-      collectorCode,
-      addedBy: currentUser.uid,
-      createdAt: ts,
-      updatedAt: ts,
-    });
+    const memberRef = doc(db, 'stations', activeStationId, 'members', newUid);
+    const existingMemberSnap = wasRecovered ? await getDoc(memberRef).catch(() => null) : null;
+    if (existingMemberSnap && existingMemberSnap.exists()) {
+      const exData = existingMemberSnap.data() || {};
+      const updFields = {
+        displayName,
+        assignedGroup,
+        collectorCode,
+        status: 'active',
+        disabledAt: '',
+        updatedAt: ts,
+      };
+      if (canAssignRole(exData.role, role)) {
+        updFields.role = role;
+      }
+      await updateDoc(memberRef, updFields);
+    } else {
+      await setDoc(memberRef, {
+        uid: newUid,
+        stationId: activeStationId,
+        email: staffEmail,
+        displayName,
+        role,
+        assignedGroup,
+        collectorCode,
+        status: 'active',
+        disabledAt: '',
+        addedBy: currentUser.uid,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+    }
 
     if (nameIn) nameIn.value = '';
     if (passIn) passIn.value = '';
-    if (codeIn) codeIn.value = '';
+    if (codeIn) { codeIn.value = ''; codeIn.dataset.manual = ''; }
     if (groupIn) groupIn.value = '';
 
     const fixedLink = getFixedStationLink(activeStationId);
@@ -3850,16 +5585,17 @@ async function createStaffPasswordAccount() {
     ].filter(Boolean).join('\n');
     lastCreatedShareText = shareText;
 
-    setStatus(`تم إنشاء حساب «${displayName}» بصلاحية «${roleLabelAr(role)}»${collectorCode ? ` (رمز: ${collectorCode})` : ''} بنجاح.`);
-    toast(`تم إنشاء حساب ${displayName}`);
+    const okVerb = wasRecovered ? 'تمت إعادة تفعيل حساب' : 'تم إنشاء حساب';
+    setStatus(`${okVerb} «${displayName}» بصلاحية «${roleLabelAr(role)}»${collectorCode ? ` (رمز: ${collectorCode})` : ''} بنجاح.`);
+    toast(`${okVerb} ${displayName}`);
 
     if (typeof window.openModal === 'function') {
       window.openModal(
-        'تم إنشاء حساب الدخول بكلمة السر',
+        wasRecovered ? 'تمت إعادة تفعيل الحساب المسجل مسبقاً' : 'تم إنشاء حساب الدخول بكلمة السر',
         `<div class="notice" style="margin-bottom:10px">
-          احفظ أو أرسل هذه البيانات الآن — <b>كلمة السر لا تُخزَّن بشكل مكشوف</b> داخل قاعدة البيانات لحماية المحطة.
+          ${wasRecovered ? 'تم ربط وإعادة تفعيل الحساب المسجل مسبقاً بنجاح.' : 'احفظ أو أرسل هذه البيانات الآن — <b>كلمة السر لا تُخزَّن بشكل مكشوف</b> داخل قاعدة البيانات لحماية المحطة.'}
         </div>
-        <textarea id="csCreatedCredsBox" readonly rows="6" style="width:100%;font-family:inherit;font-size:13px;line-height:1.7;padding:10px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;color:#0f2c44;margin-bottom:10px">${escHtml(shareText)}</textarea>
+        <textarea id="csCreatedCredsBox" readonly rows="6" style="width:100%;font-family:inherit;font-size:13px;line-height:1.7;padding:10px;border:1px solid var(--input-line,#cbd5e1);border-radius:8px;background:var(--surface-soft,#f8fafc);color:var(--ink,#0f2c44);margin-bottom:10px">${escHtml(shareText)}</textarea>
         <div class="actions" style="flex-wrap:wrap">
           <button type="button" class="good" onclick="AlmunirCloudSync.copyLastCreatedCreds()">نسخ البيانات للواتساب</button>
           <button type="button" class="secondary" onclick="AlmunirCloudSync.clearLastCreatedCreds();closeModal()">تم الحفظ وإغلاق</button>
@@ -3873,7 +5609,7 @@ async function createStaffPasswordAccount() {
       openEmailProviderHelpModal();
     } else if (code === 'auth/email-already-in-use') {
       setStatus(
-        `الاسم «${displayName}» مستخدم مسبقاً (ربما لحساب محذوف سابقاً). استخدم اسماً أو رقماً جديداً مثل: «${displayName} جديد» أو رمزاً آخر.`,
+        `الحساب «${displayName}» مسجل مسبقاً بكلمة سر مختلفة. لإعادة تفعيله بنفس الاسم أدخل كلمة سره السابقة نفسها، أو أضف رقماً/اسماً جديداً (مثل: «${displayName} 2»).`,
         true
       );
     } else if (code === 'auth/weak-password') {
@@ -3891,10 +5627,14 @@ async function createStaffPasswordAccount() {
 }
 
 async function performSignOutNow() {
+  activeHandleUserSeq++;
+  pendingLoginToastName = '';
   isExplicitSignOut = true;
   clearStationListeners();
   activeStationId = '';
   clearPinnedSession(false);
+  clearRestAuth();
+  clearOfflineDirty();
   setMyRole('');
   clearCollectorLocalCache();
   userStations = [];
@@ -3904,6 +5644,10 @@ async function performSignOutNow() {
   syncState = 'idle';
   try {
     localStorage.removeItem(LOCAL_ACTIVE_STATION_KEY);
+    localStorage.removeItem(LOCAL_SYNCED_HASHES_KEY);
+    if (!getStationParamFromUrl()) {
+      localStorage.removeItem(LOCAL_PENDING_STATION_KEY);
+    }
   } catch {
     // ignore
   }
@@ -3920,13 +5664,17 @@ async function performSignOutNow() {
 }
 
 async function handleSignOut(force = false) {
-  if (!activeStationId) {
+  if (!activeStationId && !hasValidPinnedSession()) {
     await performSignOutNow();
     return;
   }
-  const pending = pendingCountForStation();
-  if (pending > 0) {
-    const msg = `توجد ${pending} عملية (قراءة/تحصيل) محفوظة على هذا الجهاز ولم تُرفع للسحابة بعد. اتصل بالإنترنت واضغط «مزامنة الآن» أولاً قبل تسجيل الخروج حتى لا تفقد البيانات.`;
+  const sidCheck = activeStationId || pinnedSession?.stationId || '';
+  const pending = pendingCountForStation(sidCheck);
+  const dirty = hasOfflineDirty(sidCheck);
+  if (pending > 0 || dirty) {
+    const msg = pending > 0
+      ? `توجد ${pending} عملية (قراءة/تحصيل) محفوظة على هذا الجهاز ولم تُرفع للسحابة بعد. اتصل بالإنترنت واضغط «مزامنة الآن» أولاً قبل تسجيل الخروج حتى لا تفقد البيانات.`
+      : 'توجد تعديلات محلية لم تُزامَن مع السحابة بعد. اتصل بالإنترنت واضغط «مزامنة الآن» أولاً قبل تسجيل الخروج.';
     setStatus(msg, true);
     if (typeof window.appNotice === 'function') {
       window.appNotice(msg, 'لا يمكن تسجيل الخروج قبل المزامنة');
@@ -3944,10 +5692,10 @@ async function handleSignOut(force = false) {
   if (col) {
     window.openModal(
       'تسجيل الخروج من حساب المحصّل المثبّت',
-      `<div class="notice" style="background:#fef3c7;border-color:#f59e0b;color:#78350f;margin-bottom:10px">
+      `<div class="notice is-warn" style="margin-bottom:10px">
          <b>تنبيه:</b> تسجيل الدخول مثبّت على هذا الهاتف لحساب المحصّل <b class="num">${escHtml(emailLabel)}</b> الممنوح من إدارة المحطة لتسهيل الدخول التلقائي والمزامنة اليومية.
        </div>
-       <label style="display:flex;align-items:center;gap:8px;margin:10px 0 14px;font-weight:600;color:#0f2c44">
+       <label style="display:flex;align-items:center;gap:8px;margin:10px 0 14px;font-weight:600;color:var(--title,#0f2c44)">
          <input id="csSignOutConfirmCb" type="checkbox" style="width:auto" onchange="const b=document.getElementById('csSignOutRunBtn');if(b)b.disabled=!this.checked;">
          <span>أؤكد رغبتي في تسجيل الخروج وفك تثبيت الجلسة مؤقتاً على هذا الهاتف</span>
        </label>
@@ -3966,7 +5714,56 @@ async function handleSignOut(force = false) {
   }
 }
 
-async function createStationWorkspace(usePrimary = false) {
+function openNewStationModal() {
+  if (!currentUser || !currentUser.emailVerified || !isBootstrappedAdmin(currentUser)) {
+    setStatus('إضافة محطة جديدة متاح لحساب المالك فقط.', true);
+    return;
+  }
+  if (typeof window.openModal !== 'function') {
+    createStationWorkspace(false, { copyLocalData: false });
+    return;
+  }
+  const bridge = window.almunirBackup;
+  const raw = bridge?.getRawData ? bridge.getRawData() : { settings: {} };
+  const defRate = Number(raw?.settings?.rate ?? 0) || 0;
+  const nextNum = (userStations?.length || 0) + 1;
+  const defName = `محطة المنير ${nextNum}`;
+  window.openModal(
+    'إنشاء محطة جديدة',
+    `<form onsubmit="event.preventDefault();AlmunirCloudSync.createCustomStation()">
+      <label for="csNewStName">اسم المحطة الجديدة</label>
+      <input id="csNewStName" type="text" required maxlength="120" value="${escHtml(defName)}" placeholder="مثال: محطة المنير - الفرع 2">
+      <label for="csNewStRate">تعرفة الكيلوواط</label>
+      <input id="csNewStRate" type="number" min="0" step="any" value="${escHtml(defRate)}">
+      <label style="display:flex;align-items:center;gap:8px;margin:12px 0;font-weight:600;color:var(--title,#0f2c44);cursor:pointer">
+        <input id="csNewStCopyData" type="checkbox" style="width:auto">
+        <span>نسخ البيانات الحالية (المشتركين والفواتير والحسابات) إلى المحطة الجديدة</span>
+      </label>
+      <p class="muted" style="margin:0 0 12px;font-size:11.5px">بشكل افتراضي تبدأ المحطة الجديدة فارغة وجاهزة لإدخال مشتركيها وفواتيرها بشكل مستقل.</p>
+      <div class="actions">
+        <button type="submit" class="good" style="flex:1">إنشاء المحطة وتفعيلها</button>
+        <button type="button" class="secondary" onclick="closeModal()">إلغاء</button>
+      </div>
+    </form>`
+  );
+}
+
+async function createCustomStation() {
+  const nameEl = $('csNewStName');
+  const rateEl = $('csNewStRate');
+  const copyEl = $('csNewStCopyData');
+  const name = clampStr(nameEl?.value, 120);
+  if (!name) {
+    nameEl?.focus();
+    return;
+  }
+  const rate = Math.max(0, Number(rateEl?.value) || 0);
+  const copyLocalData = Boolean(copyEl?.checked);
+  if (typeof window.closeModal === 'function') window.closeModal();
+  await createStationWorkspace(false, { name, rate, copyLocalData });
+}
+
+async function createStationWorkspace(usePrimary = false, customOpts = null) {
   if (isBusy || !db || !currentUser || !currentUser.emailVerified) return;
   if (!isBootstrappedAdmin(currentUser)) {
     setStatus('إضافة أو إنشاء محطة جديدة متاح لإدارة المحطة فقط.', true);
@@ -3977,7 +5774,8 @@ async function createStationWorkspace(usePrimary = false) {
   }
   isBusy = true;
   syncState = 'syncing';
-  setStatus('جارٍ إنشاء مساحة المحطة السحابية ورفع البيانات الحالية…');
+  const copyLocalData = customOpts ? Boolean(customOpts.copyLocalData) : true;
+  setStatus(copyLocalData ? 'جارٍ إنشاء مساحة المحطة السحابية ورفع البيانات الحالية…' : 'جارٍ إنشاء المحطة الجديدة…');
 
   try {
     const bridge = window.almunirBackup;
@@ -3992,7 +5790,7 @@ async function createStationWorkspace(usePrimary = false) {
     if (usePrimary) {
       const existingSnap = await getDoc(doc(db, 'stations', sid));
       if (existingSnap.exists()) {
-        await loadUserStations(currentUser);
+        await refreshStationsList(currentUser);
         await connectToStation(sid);
         setStatus('تم ربط المحطة الرئيسية بصلاحية المالك ومزامنة بياناتها بنجاح.');
         toast('مرحباً — تم تسجيل الدخول بصلاحية المالك ومزامنة المحطة');
@@ -4000,7 +5798,14 @@ async function createStationWorkspace(usePrimary = false) {
       }
     }
 
-    const stFields = sanitizeStationUpdate(raw.settings || {}, currentUser.uid);
+    const baseSettings = copyLocalData
+      ? raw.settings || {}
+      : { ...(raw.settings || {}), name: customOpts?.name || 'محطة جديدة', rate: customOpts?.rate ?? raw.settings?.rate ?? 0 };
+    const stFields = sanitizeStationUpdate(baseSettings, currentUser.uid);
+    if (customOpts?.name) stFields.name = clampStr(customOpts.name, 120, 'المنير');
+    if (customOpts?.rate !== undefined && Number.isFinite(Number(customOpts.rate))) {
+      stFields.rate = clampNonNeg(customOpts.rate, 10000000);
+    }
     const ts = serverTimestamp();
 
     const batch = writeBatch(db);
@@ -4008,6 +5813,7 @@ async function createStationWorkspace(usePrimary = false) {
       stationId: sid,
       ownerId: currentUser.uid,
       ownerEmail: email,
+      status: 'active',
       ...stFields,
       createdAt: ts,
       updatedAt: ts,
@@ -4018,6 +5824,8 @@ async function createStationWorkspace(usePrimary = false) {
       email,
       displayName,
       role: 'owner',
+      status: 'active',
+      disabledAt: '',
       addedBy: currentUser.uid,
       createdAt: ts,
       updatedAt: ts,
@@ -4037,42 +5845,249 @@ async function createStationWorkspace(usePrimary = false) {
       handleFirestoreError(err, OperationType.CREATE, `stations/${sid}`);
     }
 
-    const localMaps = buildLocalNormalizedMaps(sid, currentUser.uid);
     const ops = [];
-    if (localMaps) {
-      const colNames = [
-        'customers',
-        'bills',
-        'payments',
-        'accounts',
-        'ledger',
-        'energy',
-        'solarSystems',
-        'solarReadings',
-      ];
-      for (const colName of colNames) {
-        for (const [id, data] of localMaps[colName].entries()) {
-          ops.push({
-            type: 'set',
-            ref: doc(db, 'stations', sid, colName, id),
-            path: `stations/${sid}/${colName}/${id}`,
-            data: { ...data, updatedAt: serverTimestamp() },
-          });
+    if (copyLocalData) {
+      const localMaps = buildLocalNormalizedMaps(sid, currentUser.uid);
+      if (localMaps) {
+        const colNames = [
+          'customers',
+          'bills',
+          'payments',
+          'accounts',
+          'ledger',
+          'energy',
+          'solarSystems',
+          'solarReadings',
+        ];
+        for (const colName of colNames) {
+          for (const [id, data] of localMaps[colName].entries()) {
+            ops.push({
+              type: 'set',
+              ref: doc(db, 'stations', sid, colName, id),
+              path: `stations/${sid}/${colName}/${id}`,
+              data: { ...data, updatedAt: serverTimestamp() },
+            });
+          }
         }
       }
-    }
-    if (ops.length) {
-      setStatus(`تم إنشاء المحطة. جارٍ رفع ${ops.length} سجل محلي إلى السحابة…`);
-      await commitOpsChunked(ops);
+      if (ops.length) {
+        setStatus(`تم إنشاء المحطة. جارٍ رفع ${ops.length} سجل محلي إلى السحابة…`);
+        await commitOpsChunked(ops);
+      }
+    } else {
+      clearCollectorLocalCache();
     }
 
-    await loadUserStations(currentUser);
+    await refreshStationsList(currentUser);
     await connectToStation(sid);
-    setStatus(`تم تفعيل المزامنة السحابية بنجاح${ops.length ? ` ورفع ${ops.length} سجل` : ''}.`);
-    toast('تم تفعيل المزامنة السحابية للمحطة بنجاح');
+    setStatus(`تم إنشاء محطة «${stFields.name}» بنجاح${ops.length ? ` ورفع ${ops.length} سجل` : ''}.`);
+    toast(`تم إنشاء محطة «${stFields.name}»`);
   } catch (err) {
     syncState = 'error';
     setStatus(friendlyErrorAr(err), true);
+  } finally {
+    isBusy = false;
+    renderSyncUI();
+  }
+}
+
+async function toggleStationStatus(sid, nextStatus) {
+  if (isBusy || !db || !currentUser || !isBootstrappedAdmin(currentUser)) return;
+  if (!sid || !SAFE_ID_RE.test(sid) || !['active', 'suspended'].includes(nextStatus)) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    setStatus('يلزم الاتصال بالإنترنت لتغيير حالة المحطة.', true);
+    return;
+  }
+  const stItem = userStations.find((s) => s.stationId === sid);
+  const stName = stItem?.stationName || (sid === activeStationId ? activeStationDoc?.name : sid) || sid;
+
+  const run = async () => {
+    isBusy = true;
+    setStatus(nextStatus === 'suspended' ? `جارٍ إيقاف محطة «${stName}» مؤقتاً…` : `جارٍ إعادة تفعيل محطة «${stName}»…`);
+    try {
+      await updateDoc(doc(db, 'stations', sid), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+        updatedBy: currentUser.uid,
+      });
+      if (sid === activeStationId && activeStationDoc) {
+        activeStationDoc.status = nextStatus;
+      }
+      if (stItem) stItem.stationStatus = nextStatus;
+      await refreshStationsList(currentUser);
+      const msg =
+        nextStatus === 'suspended'
+          ? `تم إيقاف محطة «${stName}» مؤقتاً — تم منع دخول جميع الموظفين والمتحصّلين عليها.`
+          : `تمت إعادة تفعيل محطة «${stName}» بنجاح.`;
+      setStatus(msg);
+      toast(nextStatus === 'suspended' ? `تم إيقاف «${stName}» مؤقتاً` : `تم تفعيل «${stName}»`);
+    } catch (err) {
+      setStatus(friendlyErrorAr(err), true);
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, `stations/${sid}`);
+      } catch {
+        // logged
+      }
+    } finally {
+      isBusy = false;
+      renderSyncUI();
+    }
+  };
+
+  if (nextStatus === 'suspended' && typeof window.appConfirm === 'function') {
+    window.appConfirm(
+      `توقيف محطة «${stName}» مؤقتاً؟ سيتم إيقاف دخول وعمل جميع الموظفين والمتحصّلين والمدراء المشاركين عليها فوراً حتى تعيد تفعيلها.`,
+      run,
+      'توقيف محطة مؤقتاً',
+      true
+    );
+  } else {
+    await run();
+  }
+}
+
+async function deleteStation(sid, stationLabel = '') {
+  if (isBusy || !db || !currentUser || !isBootstrappedAdmin(currentUser)) return;
+  if (!sid || !SAFE_ID_RE.test(sid)) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    setStatus('يلزم الاتصال بالإنترنت لحذف المحطة.', true);
+    return;
+  }
+  const stItem = userStations.find((s) => s.stationId === sid);
+  const stName = stationLabel || stItem?.stationName || (sid === activeStationId ? activeStationDoc?.name : sid) || sid;
+
+  if (typeof window.openModal !== 'function') {
+    await executeDeleteStation(sid, stName);
+    return;
+  }
+  window.openModal(
+    'حذف محطة نهائياً',
+    `<div class="notice is-danger" style="margin-bottom:10px;line-height:1.7">
+      <b>تحذير هام:</b> سيتم حذف محطة <b>«${escHtml(stName)}»</b> (<span class="num">${escHtml(sid)}</span>) نهائياً مع كافة المشتركين والفواتير والسندات والدفاتر والطاقة وفريق العمل التابعين لها، ولا يمكن التراجع عن ذلك.
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;margin:10px 0 14px;font-weight:700;color:var(--red,#991b1b);cursor:pointer">
+      <input id="csDelStationCb" type="checkbox" style="width:auto" onchange="const b=document.getElementById('csDelStationConfirmBtn');if(b)b.disabled=!this.checked;">
+      <span>أؤكد رغبتي في حذف هذه المحطة وكافة بياناتها نهائياً</span>
+    </label>
+    <div class="actions">
+      <button id="csDelStationConfirmBtn" type="button" class="danger" disabled onclick="closeModal();AlmunirCloudSync.executeDeleteStation('${escHtml(sid)}','${escHtml(stName).replace(/'/g, '&#39;')}')">حذف المحطة نهائياً</button>
+      <button type="button" class="secondary" onclick="closeModal()">تراجع</button>
+    </div>`
+  );
+}
+
+async function executeDeleteStation(sid, stationLabel = '') {
+  if (isBusy || !db || !currentUser || !isBootstrappedAdmin(currentUser)) return;
+  if (!sid || !SAFE_ID_RE.test(sid)) return;
+  const stName = stationLabel || sid;
+  const wasActive = sid === activeStationId;
+
+  isBusy = true;
+  if (wasActive) clearStationListeners();
+  setStatus(`جارٍ حذف محطة «${stName}» وتنظيف بياناتها من السحابة…`);
+  try {
+    // Unlock any locked monthly solar readings first so Firestore allows deletion
+    try {
+      const srSnap = await getDocs(collection(db, 'stations', sid, 'solarReadings'));
+      const unlockOps = [];
+      srSnap.forEach((d) => {
+        if (d.data()?.locked === true) {
+          unlockOps.push({
+            type: 'update',
+            ref: doc(db, 'stations', sid, 'solarReadings', d.id),
+            path: `stations/${sid}/solarReadings/${d.id}`,
+            data: {
+              locked: false,
+              lockedAt: '',
+              updatedAt: serverTimestamp(),
+              updatedBy: currentUser.uid,
+            },
+          });
+        }
+      });
+      if (unlockOps.length) await commitOpsChunked(unlockOps);
+    } catch {
+      // ignore if empty
+    }
+
+    const delCols = [
+      'customers',
+      'bills',
+      'payments',
+      'accounts',
+      'ledger',
+      'energy',
+      'solarSystems',
+      'solarReadings',
+      'invites',
+    ];
+    const delOps = [];
+    for (const colName of delCols) {
+      try {
+        const snap = await getDocs(collection(db, 'stations', sid, colName));
+        snap.forEach((d) => {
+          delOps.push({
+            type: 'delete',
+            ref: doc(db, 'stations', sid, colName, d.id),
+            path: `stations/${sid}/${colName}/${d.id}`,
+          });
+        });
+      } catch {
+        // ignore missing subcollection
+      }
+    }
+    try {
+      const memSnap = await getDocs(collection(db, 'stations', sid, 'members'));
+      memSnap.forEach((d) => {
+        if (d.data()?.role !== 'owner') {
+          delOps.push({
+            type: 'delete',
+            ref: doc(db, 'stations', sid, 'members', d.id),
+            path: `stations/${sid}/members/${d.id}`,
+          });
+        }
+      });
+    } catch {
+      // ignore
+    }
+    if (delOps.length) {
+      await commitOpsChunked(delOps);
+    }
+
+    await deleteDoc(doc(db, 'users', currentUser.uid, 'stations', sid)).catch(() => {});
+    await deleteDoc(doc(db, 'stations', sid));
+
+    if (wasActive) {
+      activeStationId = '';
+      clearPinnedSession(false);
+      setMyRole('');
+      clearCollectorLocalCache();
+      try {
+        localStorage.removeItem(LOCAL_ACTIVE_STATION_KEY);
+      } catch {
+        // ignore
+      }
+      await upsertUserProfile(currentUser, '').catch(() => {});
+    }
+
+    await refreshStationsList(currentUser);
+    if (wasActive) {
+      const nextSt = userStations.find((s) => s.stationId !== sid);
+      if (nextSt) {
+        await connectToStation(nextSt.stationId);
+      } else {
+        syncState = 'idle';
+      }
+    }
+    setStatus(`تم حذف محطة «${stName}» نهائياً بنجاح.`);
+    toast(`تم حذف محطة «${stName}»`);
+  } catch (err) {
+    setStatus(friendlyErrorAr(err), true);
+    try {
+      handleFirestoreError(err, OperationType.DELETE, `stations/${sid}`);
+    } catch {
+      // logged
+    }
   } finally {
     isBusy = false;
     renderSyncUI();
@@ -4298,8 +6313,15 @@ async function revokeInvite(inviteId, emailLabel = '') {
 }
 
 async function updateMemberRole(memberUid, nextRole) {
-  if (isBusy || !db || !activeStationId || !canChangeRoles()) return;
+  if (isBusy || !db || !activeStationId) return;
   if (!['admin', 'editor', 'collector'].includes(nextRole)) return;
+  const target = membersList.find((m) => m.uid === memberUid);
+  if (!target || target.uid === currentUser?.uid) return;
+  if (!canAssignRole(target.role, nextRole)) {
+    setStatus('صلاحيتك لا تسمح بتعديل هذا الدور.', true);
+    renderSyncUI();
+    return;
+  }
   isBusy = true;
   const path = `stations/${activeStationId}/members/${memberUid}`;
   try {
@@ -4307,7 +6329,7 @@ async function updateMemberRole(memberUid, nextRole) {
       role: nextRole,
       updatedAt: serverTimestamp(),
     });
-    setStatus(`تم تحديث الصلاحية إلى «${roleLabelAr(nextRole)}».`);
+    setStatus(`تم تحديث صلاحية «${target.displayName || target.email || 'العضو'}» إلى «${roleLabelAr(nextRole)}».`);
     toast(`تم تحديث الصلاحية: ${roleShortAr(nextRole)}`);
   } catch (err) {
     setStatus(friendlyErrorAr(err), true);
@@ -4333,7 +6355,7 @@ async function updateMemberAssignment(memberUid, nextGroup, nextCode) {
 
   if (collectorCode) {
     const dup =
-      membersList.find((m) => m.uid !== memberUid && normalizeCollectorCode(m.collectorCode) === collectorCode) ||
+      membersList.find((m) => m.uid !== memberUid && m.status !== 'disabled' && normalizeCollectorCode(m.collectorCode) === collectorCode) ||
       invitesList.find((inv) => normalizeCollectorCode(inv.collectorCode) === collectorCode);
     if (dup) {
       const dupLabel = dup.displayName || dup.email || 'حساب آخر';
@@ -4374,6 +6396,109 @@ async function updateMemberAssignment(memberUid, nextGroup, nextCode) {
   }
 }
 
+async function disableMember(memberUid, label = '') {
+  if (isBusy || !db || !activeStationId || !canManageStation()) return;
+  const target = membersList.find((m) => m.uid === memberUid);
+  if (!target || target.role === 'owner' || memberUid === currentUser?.uid) return;
+  const who = label || target.displayName || target.email || 'الحساب';
+
+  const run = async () => {
+    isBusy = true;
+    const path = `stations/${activeStationId}/members/${memberUid}`;
+    try {
+      await updateDoc(doc(db, 'stations', activeStationId, 'members', memberUid), {
+        status: 'disabled',
+        disabledAt: new Date().toISOString().slice(0, 19) + 'Z',
+        updatedAt: serverTimestamp(),
+      });
+      setStatus(`تم إيقاف حساب «${who}» مؤقتاً. يمكنك إعادة تفعيله في أي وقت من قائمة الموقوفين.`);
+      toast(`تم إيقاف «${who}» مؤقتاً`);
+    } catch (err) {
+      setStatus(friendlyErrorAr(err), true);
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      } catch {
+        // logged
+      }
+    } finally {
+      isBusy = false;
+      renderSyncUI();
+    }
+  };
+
+  if (typeof window.appConfirm === 'function') {
+    window.appConfirm(
+      `إيقاف حساب «${who}» مؤقتاً؟ سيتم منعه من الدخول والمزامنة فوراً مع إمكانية إعادة تفعيله لاحقاً بضغطة زر.`,
+      run,
+      'إيقاف حساب مؤقتاً',
+      true
+    );
+  } else {
+    await run();
+  }
+}
+
+async function reactivateMember(memberUid, nextRole = '', nextGroup = null, nextCode = null, nextDisplayName = null) {
+  if (isBusy || !db || !activeStationId || !canManageStation()) return false;
+  const target = membersList.find((m) => m.uid === memberUid);
+  if (!target || target.role === 'owner') return false;
+
+  const upd = {
+    status: 'active',
+    disabledAt: '',
+    updatedAt: serverTimestamp(),
+  };
+  if (nextRole && ['admin', 'editor', 'collector'].includes(nextRole) && canAssignRole(target.role, nextRole)) {
+    upd.role = nextRole;
+  }
+  if (nextGroup !== null) {
+    upd.assignedGroup = normalizeGroupCode(nextGroup);
+  }
+  if (nextDisplayName !== null && String(nextDisplayName).trim().length >= 2) {
+    upd.displayName = clampRawStr(String(nextDisplayName).trim(), 120);
+  }
+
+  let candidateCode = nextCode !== null ? normalizeCollectorCode(nextCode) : normalizeCollectorCode(target.collectorCode);
+  if (candidateCode) {
+    const codeConflict =
+      membersList.find((m) => m.uid !== memberUid && m.status !== 'disabled' && normalizeCollectorCode(m.collectorCode) === candidateCode) ||
+      invitesList.find((inv) => normalizeCollectorCode(inv.collectorCode) === candidateCode);
+    if (codeConflict) {
+      if (nextCode !== null) {
+        const dupLabel = codeConflict.displayName || codeConflict.email || 'حساب آخر';
+        setStatus(`رمز السند «${candidateCode}» مستخدم مسبقاً لدى (${dupLabel}).`, true);
+        return false;
+      }
+      // Clear conflicting legacy code on 1-click reactivation so reactivation never blocks
+      candidateCode = '';
+    }
+  }
+  if (nextCode !== null || candidateCode !== normalizeCollectorCode(target.collectorCode)) {
+    upd.collectorCode = candidateCode;
+  }
+
+  isBusy = true;
+  const path = `stations/${activeStationId}/members/${memberUid}`;
+  try {
+    await updateDoc(doc(db, 'stations', activeStationId, 'members', memberUid), upd);
+    const who = upd.displayName || target.displayName || target.email || 'الحساب';
+    setStatus(`تمت إعادة تفعيل حساب «${who}» بنجاح — يمكنه الدخول الآن.`);
+    toast(`تمت إعادة تفعيل «${who}»`);
+    return true;
+  } catch (err) {
+    setStatus(friendlyErrorAr(err), true);
+    try {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    } catch {
+      // logged
+    }
+    return false;
+  } finally {
+    isBusy = false;
+    renderSyncUI();
+  }
+}
+
 async function removeMember(memberUid, emailLabel = '') {
   if (isBusy || !db || !activeStationId) return;
   const isSelf = memberUid === currentUser?.uid;
@@ -4388,7 +6513,7 @@ async function removeMember(memberUid, emailLabel = '') {
 
   const msg = isSelf
     ? 'هل تريد مغادرة هذه المحطة المشتركة؟'
-    : `إزالة الحساب ${emailLabel || ''} من المحطة فوراً؟ لن يتمكن من الدخول أو إرسال قراءات وتحصيلات بعد ذلك.`;
+    : `حذف حساب «${emailLabel || ''}» نهائياً من المحطة؟ (للتوقيف المؤقت مع إمكانية الإرجاع بضغطة زر استخدم زر «توقيف»).`;
 
   const run = async () => {
     isBusy = true;
@@ -4405,12 +6530,12 @@ async function removeMember(memberUid, emailLabel = '') {
         clearStationListeners();
         activeStationId = '';
         setMyRole('');
-        await loadUserStations(currentUser);
+        await refreshStationsList(currentUser);
         syncState = 'idle';
         setStatus('تمت مغادرة المحطة المشتركة.');
       } else {
-        setStatus(`تم إلغاء صلاحية ${emailLabel || 'الحساب'} فوراً.`);
-        toast('تمت إزالة الحساب من المحطة');
+        setStatus(`تم حذف «${emailLabel || 'الحساب'}» من المحطة نهائياً.`);
+        toast('تم حذف الحساب من المحطة');
       }
     } catch (err) {
       setStatus(friendlyErrorAr(err), true);
@@ -4426,7 +6551,7 @@ async function removeMember(memberUid, emailLabel = '') {
   };
 
   if (typeof window.appConfirm === 'function') {
-    window.appConfirm(msg, run, isSelf ? 'مغادرة المحطة' : 'إزالة حساب', true);
+    window.appConfirm(msg, run, isSelf ? 'مغادرة المحطة' : 'حذف حساب نهائياً', true);
   } else {
     run();
   }
@@ -4480,7 +6605,21 @@ async function shareJoinLink() {
 
 async function pushAllLocalNow() {
   if (!activeStationId || !currentUser) {
-    setStatus('سجّل الدخول واربط محطة أولاً.', true);
+    if (hasValidPinnedSession() && readRestAuth()?.refreshToken) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setStatus('الوضع المحلي نشط — تعديلاتك محفوظة على الجهاز وستُرفع تلقائياً فور توفر الإنترنت.', false);
+        toast('محفوظ محلياً — سيتم الرفع فور عودة الإنترنت');
+        return;
+      }
+      const ok = await syncViaRestFallbackIfNeeded(true);
+      if (ok) return;
+    }
+    setStatus(
+      typeof navigator !== 'undefined' && navigator.onLine === false
+        ? 'الوضع المحلي نشط — تعديلاتك محفوظة محلياً وستُرفع تلقائياً عند الاتصال بالإنترنت.'
+        : 'سجّل الدخول واربط محطة أولاً.',
+      typeof navigator === 'undefined' || navigator.onLine !== false
+    );
     return;
   }
   await pushLocalDiff(true);
@@ -4495,7 +6634,7 @@ async function pushAllLocalNow() {
     } catch {
       // ignore fetch issue and check web/cached version
     }
-    if (window.AlmunirAppUpdater?.checkOnSync) {
+    if (!isCollector() && window.AlmunirAppUpdater?.checkOnSync) {
       await window.AlmunirAppUpdater.checkOnSync(activeStationDoc, {
         isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
         manual: true,
@@ -5073,7 +7212,7 @@ function buildActivityActorRows(events) {
 
 function printActivityCompactPDF(mode = 'payments') {
   closeActivityReportMenu();
-  if (!canManageStation()) return;
+  if (!canViewActivityLog()) return;
   const view = buildFilteredActivityView();
   if (!window.AlmunirPDF?.buildTableReportHTML) {
     toast('وحدة الطباعة غير متاحة حالياً');
@@ -5249,7 +7388,7 @@ function formatEventTime(ev, timeOnly = false) {
 
 function printActivityLog() {
   closeActivityReportMenu();
-  if (!canManageStation()) return;
+  if (!canViewActivityLog()) return;
   const view = buildFilteredActivityView();
   if (!window.AlmunirPDF?.buildTableReportHTML) {
     toast('وحدة الطباعة غير متاحة حالياً');
@@ -5300,7 +7439,7 @@ function printActivityLog() {
 
 function exportActivityCsv() {
   closeActivityReportMenu();
-  if (!canManageStation()) return;
+  if (!canViewActivityLog()) return;
   const view = buildFilteredActivityView();
   if (!view.filtered.length) {
     toast('لا توجد عمليات لتصديرها ضمن التصفية الحالية');
@@ -5413,7 +7552,7 @@ function renderActivityFeedTable(events, view, listEl, drillTitle = '') {
     ? `<div class="actions" style="justify-content:center;padding:10px 8px;align-items:center"><span class="muted" style="font-size:11.5px">معروض ${actNumAr(visible.length)} من ${actNumAr(events.length)} عملية</span><button type="button" class="small secondary" onclick="AlmunirCloudSync.showMoreActivityRows(false)">عرض ${actNumAr(Math.min(ACT_PAGE_STEP, remaining))} إضافية</button><button type="button" class="small secondary" onclick="AlmunirCloudSync.showMoreActivityRows(true)">عرض الكل (${actNumAr(events.length)})</button></div>`
     : '';
 
-  listEl.innerHTML = `${drillBar}<div class="tablewrap"><table>
+  listEl.innerHTML = `${drillBar}<div class="tablewrap ruled-table"><table>
     <thead><tr><th>${groupByDayOn ? 'الساعة' : 'الوقت'}</th><th>المستخدم</th><th>العملية</th><th>المشترك</th><th>المرجع</th><th>المبلغ</th><th>التفاصيل</th></tr></thead>
     <tbody>${rowParts.join('')}</tbody>
   </table></div>${moreHtml}`;
@@ -5421,21 +7560,18 @@ function renderActivityFeedTable(events, view, listEl, drillTitle = '') {
 
 function renderActivityUI() {
   bindActivityMenuDismiss();
-  const isAdmin = Boolean(currentUser && activeStationId && canManageStation());
+  const canViewAct = Boolean(currentUser && activeStationId && canViewActivityLog());
   const tabBtn = document.querySelector('.settings-tabs button[data-settab="activity"]');
   const secEl = $('cloudActivitySection');
-  if (tabBtn) tabBtn.style.display = isAdmin ? '' : 'none';
-  if (secEl && !isAdmin) secEl.style.display = 'none';
+  if (tabBtn) tabBtn.style.display = canViewAct ? '' : 'none';
+  if (secEl && !canViewAct) secEl.style.display = 'none';
 
   const liveBtn = $('ownerActivityQuickBtn');
   if (liveBtn) {
-    liveBtn.style.display = isAdmin ? '' : 'none';
-    liveBtn.textContent = activityList.length
-      ? `السجل المباشر (${actNumAr(activityList.length)})`
-      : 'السجل المباشر';
+    liveBtn.style.display = 'none';
   }
 
-  if (!isAdmin) return;
+  if (!canViewAct) return;
 
   // Populate actor filter options preserving selection
   const actorSel = $('csActActorFilter');
@@ -5698,9 +7834,11 @@ function renderHeaderButton() {
   }
   btn.style.display = '';
   const online = typeof navigator === 'undefined' || navigator.onLine !== false;
-  const pending = pendingCountForStation(activeStationId || pinnedSession?.stationId || '');
+  const sidBtn = activeStationId || pinnedSession?.stationId || '';
+  const pending = pendingCountForStation(sidBtn);
+  const dirty = hasOfflineDirty(sidBtn);
   if (!online || syncState === 'offline') {
-    btn.textContent = pending ? `محلي (${pending} معلّقة)` : 'محلي';
+    btn.textContent = pending ? `محلي (${pending} معلّقة)` : dirty ? 'محلي (بانتظار الشبكة)' : 'محلي';
     btn.dataset.state = 'offline';
   } else if (currentUser && activeStationId) {
     if (syncState === 'syncing' || syncState === 'connecting') {
@@ -5709,12 +7847,15 @@ function renderHeaderButton() {
     } else if (syncState === 'error') {
       btn.textContent = 'تنبيه مزامنة';
       btn.dataset.state = 'error';
+    } else if (pending || dirty) {
+      btn.textContent = 'جارٍ المزامنة…';
+      btn.dataset.state = 'syncing';
     } else {
       btn.textContent = 'متصل · مزامنة';
       btn.dataset.state = 'synced';
     }
   } else if (pinnedSession && pinnedSession.stationId) {
-    btn.textContent = pending ? `محلي (${pending} معلّقة)` : 'محلي';
+    btn.textContent = pending ? `محلي (${pending} معلّقة)` : dirty ? 'محلي (بانتظار الشبكة)' : 'محلي';
     btn.dataset.state = 'syncing';
   } else if (currentUser) {
     btn.textContent = 'اختر محطة';
@@ -5801,6 +7942,13 @@ function renderSyncUI() {
   if (noStationEl) noStationEl.style.display = isSignedIn && !isConnected ? 'block' : 'none';
   if (connectedEl) connectedEl.style.display = isConnected ? 'block' : 'none';
 
+  const csGoogleWrap = $('csGoogleWrap');
+  if (csGoogleWrap) {
+    const showG = canShowGoogleSignInUi();
+    csGoogleWrap.style.display = showG ? 'block' : 'none';
+    csGoogleWrap.setAttribute('aria-hidden', showG ? 'false' : 'true');
+  }
+
   const lastHintBox = $('csLastAccountHint');
   const lastEmail = readLastEmail();
   if (lastHintBox) {
@@ -5875,6 +8023,12 @@ function renderSyncUI() {
     const colModeNow = isCollector() || pinnedSession?.role === 'collector';
     const stCodeItem = $('csStationCodeItem');
     if (stCodeItem) stCodeItem.style.display = colModeNow ? 'none' : '';
+    const chkUpdBtn = $('csCheckUpdateBtn');
+    if (chkUpdBtn) chkUpdBtn.style.display = colModeNow ? 'none' : '';
+    const updBar = $('csActiveUpdateBar');
+    if (updBar) updBar.style.display = colModeNow ? 'none' : '';
+    const updOpenBtn = $('csActiveUpdateOpenBtn');
+    if (updOpenBtn) updOpenBtn.style.display = colModeNow ? 'none' : '';
     const updLinkIn = $('csActiveUpdateLinkInput');
     if (updLinkIn) updLinkIn.style.display = colModeNow ? 'none' : '';
     const updCopyBtn = $('csActiveUpdateCopyBtn');
@@ -5903,13 +8057,74 @@ function renderSyncUI() {
       b.style.display = canManageStation() && currentUser && activeStationId ? '' : 'none';
     });
 
+    const stBanner = $('csStationSuspendedBanner');
+    if (stBanner) {
+      stBanner.style.display =
+        isOwnerAdmin && activeStationDoc?.status === 'suspended' ? 'flex' : 'none';
+    }
+
+    const stationsManageBox = $('csStationsManageBox');
+    const stationsCountBadge = $('csStationsCountBadge');
+    const stationsListEl = $('csStationsList');
+    if (stationsManageBox) {
+      stationsManageBox.style.display = isOwnerAdmin ? 'block' : 'none';
+      if (isOwnerAdmin && stationsListEl) {
+        const listSt = userStations.length
+          ? userStations
+          : activeStationId
+          ? [{
+              stationId: activeStationId,
+              stationName: shownStationName,
+              stationStatus: activeStationDoc?.status === 'suspended' ? 'suspended' : 'active',
+              role: 'owner',
+            }]
+          : [];
+        if (stationsCountBadge) {
+          stationsCountBadge.textContent = `${listSt.length} محطة`;
+        }
+        stationsListEl.innerHTML = listSt
+          .map((st) => {
+            const isCur = st.stationId === activeStationId;
+            const isSusp = st.stationStatus === 'suspended';
+            const badgeHtml = isSusp
+              ? `<span class="status-pill" style="color:var(--red,#b42318);font-size:11px">موقفة مؤقتاً</span>`
+              : `<span class="status-pill" style="color:var(--green,#0f7653);font-size:11px">مفعّلة</span>`;
+            const curChip = isCur
+              ? `<span class="code-chip" style="background:var(--surface-head,#e8f1f6);color:var(--title,#0f2c44);border:1px solid var(--line,#d7e2ec);padding:2px 6px;border-radius:6px;font-size:11px">الحالية</span>`
+              : '';
+            const btns = [];
+            if (!isCur) {
+              btns.push(
+                `<button type="button" class="small secondary" data-cs-st-switch="${escHtml(st.stationId)}">فتح</button>`
+              );
+            }
+            btns.push(
+              isSusp
+                ? `<button type="button" class="small good" data-cs-st-toggle="${escHtml(st.stationId)}" data-next="active">إعادة تفعيل</button>`
+                : `<button type="button" class="small warn" data-cs-st-toggle="${escHtml(st.stationId)}" data-next="suspended">توقيف</button>`
+            );
+            btns.push(
+              `<button type="button" class="small danger" data-cs-st-delete="${escHtml(st.stationId)}" data-st-name="${escHtml(st.stationName || st.stationId)}">حذف</button>`
+            );
+            return `<div class="rowline cs-station-row" style="align-items:center;flex-wrap:wrap;gap:8px;padding:8px 10px;border:1px solid ${isSusp ? 'var(--red,#fca5a5)' : 'var(--line,#d7e2ec)'};border-radius:9px;margin-top:6px;background:${isSusp ? 'var(--surface-soft,#fef2f2)' : 'var(--surface,#fff)'}">
+              <div>
+                <b>${escHtml(st.stationName || st.stationId)}</b> ${curChip} ${badgeHtml}
+                <div class="muted num" style="font-size:11px">${escHtml(st.stationId)}</div>
+              </div>
+              <div class="actions" style="gap:5px">${btns.join('')}</div>
+            </div>`;
+          })
+          .join('');
+      }
+    }
+
     if (switcherWrap && switcherSel) {
       if (!isCollector() && userStations.length > 1) {
         switcherWrap.style.display = 'block';
         switcherSel.innerHTML = userStations
           .map(
             (s) =>
-              `<option value="${escHtml(s.stationId)}" ${s.stationId === activeStationId ? 'selected' : ''}>${escHtml(s.stationName || s.stationId)} (${escHtml(roleShortAr(s.role))})</option>`
+              `<option value="${escHtml(s.stationId)}" ${s.stationId === activeStationId ? 'selected' : ''}>${escHtml(s.stationName || s.stationId)}${s.stationStatus === 'suspended' ? ' [موقفة]' : ''} (${escHtml(roleShortAr(s.role))})</option>`
           )
           .join('');
       } else {
@@ -5923,7 +8138,7 @@ function renderSyncUI() {
 
     const ownerPassBox = $('csOwnerPassBox');
     if (ownerPassBox) {
-      const showOwnerPass = Boolean(currentUser && activeStationId && isBootstrappedAdmin(currentUser));
+      const showOwnerPass = Boolean(!colModeNow && currentUser && activeStationId && isBootstrappedAdmin(currentUser));
       ownerPassBox.style.display = showOwnerPass ? 'block' : 'none';
       if (showOwnerPass) {
         const hasPass =
@@ -5932,7 +8147,7 @@ function renderSyncUI() {
         const stLbl = $('csOwnerPassStatus');
         if (stLbl) {
           stLbl.textContent = hasPass ? 'مفعّلة ✓' : 'غير معيّنة';
-          stLbl.style.color = hasPass ? '#0f7653' : '#b45309';
+          stLbl.style.color = hasPass ? 'var(--green,#0f7653)' : 'var(--amber,#b45309)';
         }
       }
     }
@@ -5952,28 +8167,32 @@ function renderSyncUI() {
     if (appUpdBox) {
       appUpdBox.style.display = isOwnerNow ? 'block' : 'none';
       if (isOwnerNow && activeStationDoc) {
-        const pubBuild = Number(activeStationDoc.appLatestBuild) || 0;
-        const pubVer = String(activeStationDoc.appLatestVersion || '').trim();
+        const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.35').trim();
+        const curBuild = Number(window.ALMUNIR_APP_BUILD) || 72;
+        const rawPubBuild = Number(activeStationDoc.appLatestBuild) || 0;
+        const rawPubVer = String(activeStationDoc.appLatestVersion || '').trim();
+        const isStaleRemote = rawPubBuild > 0 && rawPubBuild < curBuild;
+        const pubBuild = isStaleRemote ? 0 : rawPubBuild;
+        const pubVer = isStaleRemote ? '' : rawPubVer;
         const badgeEl = $('csAppUpdateStatus');
         if (badgeEl) {
           badgeEl.textContent =
             pubBuild > 0 && pubVer
               ? `منشور: v${pubVer} (${pubBuild})${activeStationDoc.appUpdateMandatory ? ' · إلزامي' : ''}`
-              : `الحالي: v${window.ALMUNIR_APP_VERSION || '2.15.6'}`;
-          badgeEl.style.color = pubBuild > 0 && pubVer ? '#0f7653' : '#486174';
+              : `الحالي: v${curVer} (${curBuild})`;
+          badgeEl.style.color = pubBuild > 0 && pubVer ? 'var(--green,#0f7653)' : 'var(--muted,#486174)';
         }
         const hydrateKey = `${activeStationId}:${pubBuild}:${pubVer}:${activeStationDoc.appUpdatePublishedAt || ''}`;
         if (appUpdBox.dataset.hydratedSid !== hydrateKey) {
           const activeEl = document.activeElement;
           const editingInside = activeEl && appUpdBox.contains(activeEl);
           if (!editingInside) {
-            const curBuild = Number(window.ALMUNIR_APP_BUILD) || 42;
             const defaultUrl = window.AlmunirAppUpdater?.getDefaultUpdateUrl?.() || window.ALMUNIR_DEFAULT_UPDATE_URL || '';
-            if ($('csUpdVer')) $('csUpdVer').value = pubVer || window.ALMUNIR_APP_VERSION || '2.15.6';
+            if ($('csUpdVer')) $('csUpdVer').value = pubVer || curVer;
             if ($('csUpdBuild')) $('csUpdBuild').value = String(pubBuild > 0 ? pubBuild : curBuild);
             if ($('csUpdUrl')) $('csUpdUrl').value = String(activeStationDoc.appUpdateUrl || defaultUrl);
-            if ($('csUpdNotes')) $('csUpdNotes').value = String(activeStationDoc.appUpdateNotes || '');
-            if ($('csUpdMandatory')) $('csUpdMandatory').checked = Boolean(activeStationDoc.appUpdateMandatory);
+            if ($('csUpdNotes')) $('csUpdNotes').value = isStaleRemote ? '' : String(activeStationDoc.appUpdateNotes || '');
+            if ($('csUpdMandatory')) $('csUpdMandatory').checked = isStaleRemote ? false : Boolean(activeStationDoc.appUpdateMandatory);
             appUpdBox.dataset.hydratedSid = hydrateKey;
           }
         }
@@ -6016,14 +8235,32 @@ function renderSyncUI() {
       }
     }
 
+    const disabledWrap = $('csDisabledMembersWrap');
+    const disabledListEl = $('csDisabledMembersList');
+    const disabledCountEl = $('csDisabledCountBadge');
+
+    const accPermsNotice = $('csAccountantPermsNotice');
+    if (accPermsNotice) {
+      accPermsNotice.style.display = shownRole === 'editor' ? 'block' : 'none';
+    }
+
     if (membersEl && !isCollector()) {
+      const allowManage = canManageStation();
+      const allowFullRoleChange = canChangeRoles();
+      const filterQ = String($('csMembersSearch')?.value || '').trim().toLowerCase();
+      const matchesFilter = (m) =>
+        !filterQ ||
+        `${m.displayName || ''} ${m.email || ''} ${m.collectorCode || ''} ${roleLabelAr(m.role)}`.toLowerCase().includes(filterQ);
+
+      const activeMembers = membersList.filter((m) => m.status !== 'disabled');
+      const disabledMembers = membersList.filter((m) => m.status === 'disabled');
+
       const cntBadge = $('csMembersCountBadge');
-      if (cntBadge) cntBadge.textContent = `${membersList.length} مستخدم`;
+      if (cntBadge) cntBadge.textContent = `${activeMembers.length} نشط`;
+
       if (!membersList.length) {
         membersEl.innerHTML = '<p class="muted">جارٍ تحميل مستخدمي التطبيق…</p>';
       } else {
-        const allowManage = canManageStation();
-        const allowRoleChange = canChangeRoles();
         const lastActByUid = new Map();
         for (const ev of (activityList || [])) {
           const uid = String(ev.actorUid || '');
@@ -6041,16 +8278,13 @@ function renderSyncUI() {
             return '';
           }
         };
-        const filterQ = String($('csMembersSearch')?.value || '').trim().toLowerCase();
-        const visibleMembers = filterQ
-          ? membersList.filter((m) =>
-              `${m.displayName || ''} ${m.email || ''} ${m.collectorCode || ''} ${roleLabelAr(m.role)}`.toLowerCase().includes(filterQ)
-            )
-          : membersList;
-        if (!visibleMembers.length) {
-          membersEl.innerHTML = '<p class="muted" style="margin:6px 0">لا يوجد مستخدم مطابق للبحث.</p>';
+        const visibleActive = activeMembers.filter(matchesFilter);
+        if (!visibleActive.length) {
+          membersEl.innerHTML = filterQ
+            ? '<p class="muted" style="margin:6px 0">لا يوجد مستخدم نشط مطابق للبحث.</p>'
+            : '<p class="muted" style="margin:6px 0">لا يوجد مستخدمون نشطون حالياً.</p>';
         } else {
-          membersEl.innerHTML = visibleMembers
+          membersEl.innerHTML = visibleActive
             .map((m) => {
               const isMe = m.uid === currentUser?.uid;
               const isOwner = m.role === 'owner';
@@ -6083,22 +8317,25 @@ function renderSyncUI() {
                   `<button type="button" class="small secondary" data-cs-save-assign="${escHtml(m.uid)}" title="حفظ الرمز والمجموعة">حفظ</button>`
                 );
               }
-              if (allowRoleChange && !isOwner && !isMe) {
+              if (!isMe && canAssignRole(m.role, m.role === 'editor' ? 'collector' : 'editor')) {
                 controls.push(
                   `<select class="small" style="width:auto;min-width:128px;padding:4px 6px;font-size:11.5px" data-cs-role-select="${escHtml(m.uid)}" aria-label="تغيير الصلاحية">
                     <option value="collector" ${m.role === 'collector' ? 'selected' : ''}>متحصّل</option>
-                    <option value="editor" ${m.role === 'editor' ? 'selected' : ''}>محاسب / مشرف</option>
-                    <option value="admin" ${m.role === 'admin' ? 'selected' : ''}>مدير مشارك</option>
+                    <option value="editor" ${m.role === 'editor' ? 'selected' : ''}>محاسب</option>
+                    ${allowFullRoleChange ? `<option value="admin" ${m.role === 'admin' ? 'selected' : ''}>مدير مشارك</option>` : ''}
                   </select>`
                 );
               }
               if (allowManage && !isOwner && !isMe) {
                 controls.push(
-                  `<button type="button" class="small danger" data-cs-remove-uid="${escHtml(m.uid)}" data-cs-email="${escHtml(labelForConfirm)}">إزالة</button>`
+                  `<button type="button" class="small warn" data-cs-disable-uid="${escHtml(m.uid)}" data-cs-email="${escHtml(labelForConfirm)}">توقيف</button>`
+                );
+                controls.push(
+                  `<button type="button" class="small danger" data-cs-remove-uid="${escHtml(m.uid)}" data-cs-email="${escHtml(labelForConfirm)}">حذف</button>`
                 );
               }
               const subIdentity = isStaff
-                ? `<span style="color:#0f7653;font-weight:600">حساب بكلمة سر</span>`
+                ? `<span style="color:var(--green,#0f7653);font-weight:600">حساب موظف</span>`
                 : `<span class="num">${escHtml(m.email)}</span>`;
               const lastAct = lastActByUid.get(String(m.uid));
               const joined = fmtTs(m.createdAt);
@@ -6112,7 +8349,7 @@ function renderSyncUI() {
                   ? `<span class="grp-chip ${mGrp ? `g-${mGrp}` : ''}">${escHtml(groupLabelAr(mGrp))}</span>`
                   : '',
               ].filter(Boolean).join(' ');
-              return `<div class="rowline cs-member-row" style="align-items:center;flex-wrap:wrap;gap:8px;padding:8px 10px;border:1px solid #d7e2ec;border-radius:9px;margin-top:6px;background:#fff">
+              return `<div class="rowline cs-member-row" style="align-items:center;flex-wrap:wrap;gap:8px;padding:8px 10px;border:1px solid var(--line,#d7e2ec);border-radius:9px;margin-top:6px;background:var(--surface,#fff)">
                 <div>
                   <b>${escHtml(m.displayName || m.email)}${isMe ? ' (أنت)' : ''}</b> ${badges}
                   <div class="muted" style="font-size:11px">${subIdentity} · ${escHtml(roleLabelAr(m.role))}${metaExtra ? ` · ${escHtml(metaExtra)}` : ''}</div>
@@ -6123,20 +8360,59 @@ function renderSyncUI() {
             .join('');
         }
       }
+
+      if (disabledWrap && disabledListEl) {
+        const visibleDisabled = disabledMembers.filter(matchesFilter);
+        if (allowManage && disabledMembers.length > 0) {
+          disabledWrap.style.display = 'block';
+          if (disabledCountEl) disabledCountEl.textContent = `${disabledMembers.length} موقوف`;
+          disabledListEl.innerHTML = visibleDisabled.length
+            ? visibleDisabled
+                .map((m) => {
+                  const isStaff = isStaffEmail(m.email);
+                  const labelForConfirm = isStaff ? (m.displayName || 'حساب موظف') : m.email;
+                  const disDate = m.disabledAt ? (() => {
+                    try { return new Date(m.disabledAt).toLocaleDateString('ar'); } catch { return ''; }
+                  })() : '';
+                  const roleOpts = canAssignRole(m.role, 'editor')
+                    ? `<select class="small" style="width:auto;min-width:118px;padding:4px 6px;font-size:11.5px" data-cs-reactivate-role="${escHtml(m.uid)}" aria-label="الصلاحية عند التفعيل">
+                        <option value="collector" ${m.role === 'collector' ? 'selected' : ''}>متحصّل</option>
+                        <option value="editor" ${m.role === 'editor' ? 'selected' : ''}>محاسب</option>
+                        ${allowFullRoleChange ? `<option value="admin" ${m.role === 'admin' ? 'selected' : ''}>مدير مشارك</option>` : ''}
+                      </select>`
+                    : '';
+                  return `<div class="rowline cs-member-row" style="align-items:center;flex-wrap:wrap;gap:8px;padding:8px 10px;border:1px solid var(--amber,#fed7aa);border-radius:9px;margin-top:6px;background:var(--surface-soft,#fffaf0)">
+                    <div>
+                      <b>${escHtml(m.displayName || m.email)}</b> <span class="status-pill" style="font-size:11px;color:var(--amber,#9a3412)">موقوف</span>
+                      <div class="muted" style="font-size:11px">${escHtml(roleLabelAr(m.role))}${disDate ? ` · أُوقف: ${escHtml(disDate)}` : ''}</div>
+                    </div>
+                    <div class="actions" style="align-items:center;gap:5px">
+                      ${roleOpts}
+                      <button type="button" class="small good" data-cs-reactivate-uid="${escHtml(m.uid)}">إعادة تفعيل</button>
+                      <button type="button" class="small danger" data-cs-purge-uid="${escHtml(m.uid)}" data-cs-email="${escHtml(labelForConfirm)}">حذف نهائي</button>
+                    </div>
+                  </div>`;
+                })
+                .join('')
+            : '<p class="muted" style="margin:6px 0">لا يوجد موظفون موقوفون مطابقون للبحث.</p>';
+        } else {
+          disabledWrap.style.display = 'none';
+          disabledListEl.innerHTML = '';
+        }
+      }
     }
   }
 }
 
 // ── Startup Connection Validation ──
 async function testConnection() {
-  if (!db) return;
+  if (!db || firestorePoisoned) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     setFirestoreNetworkOffline(true);
     return;
   }
-  const reachable = await checkNetworkReachable(1800);
+  const reachable = await checkNetworkReachable(3200);
   if (!reachable) {
-    setFirestoreNetworkOffline(true);
     if (!activeStationId && syncState !== 'synced') {
       syncState = 'offline';
       setStatus('', false);
@@ -6147,9 +8423,13 @@ async function testConnection() {
   }
   setFirestoreNetworkOffline(false);
   try {
-    await withOfflineTimeout(getDocFromServer(doc(db, 'test', 'connection')), 4000);
+    await withOfflineTimeout(getDocFromServer(doc(db, 'test', 'connection')), 8000);
   } catch (error) {
-    if (isOfflineFirestoreError(error)) {
+    if (isFirestoreInternalAssertionError(error)) {
+      markFirestorePoisoned(error);
+      return;
+    }
+    if (isOfflineFirestoreError(error) && typeof navigator !== 'undefined' && navigator.onLine === false) {
       setFirestoreNetworkOffline(true);
       if (!activeStationId && syncState !== 'synced') {
         syncState = 'offline';
@@ -6182,6 +8462,51 @@ function bindEvents() {
         removeMember(
           remBtn.getAttribute('data-cs-remove-uid') || '',
           remBtn.getAttribute('data-cs-email') || ''
+        );
+        return;
+      }
+      const disBtn = target.closest('[data-cs-disable-uid]');
+      if (disBtn) {
+        disableMember(
+          disBtn.getAttribute('data-cs-disable-uid') || '',
+          disBtn.getAttribute('data-cs-email') || ''
+        );
+        return;
+      }
+      const reactBtn = target.closest('[data-cs-reactivate-uid]');
+      if (reactBtn) {
+        const uid = reactBtn.getAttribute('data-cs-reactivate-uid') || '';
+        const row = reactBtn.closest('.rowline');
+        const roleSel = row?.querySelector(`[data-cs-reactivate-role="${CSS.escape(uid)}"]`);
+        reactivateMember(uid, roleSel ? roleSel.value : '');
+        return;
+      }
+      const purgeBtn = target.closest('[data-cs-purge-uid]');
+      if (purgeBtn) {
+        removeMember(
+          purgeBtn.getAttribute('data-cs-purge-uid') || '',
+          purgeBtn.getAttribute('data-cs-email') || ''
+        );
+        return;
+      }
+      const stSwitchBtn = target.closest('[data-cs-st-switch]');
+      if (stSwitchBtn) {
+        switchStation(stSwitchBtn.getAttribute('data-cs-st-switch') || '');
+        return;
+      }
+      const stToggleBtn = target.closest('[data-cs-st-toggle]');
+      if (stToggleBtn) {
+        toggleStationStatus(
+          stToggleBtn.getAttribute('data-cs-st-toggle') || '',
+          stToggleBtn.getAttribute('data-next') || 'suspended'
+        );
+        return;
+      }
+      const stDelBtn = target.closest('[data-cs-st-delete]');
+      if (stDelBtn) {
+        deleteStation(
+          stDelBtn.getAttribute('data-cs-st-delete') || '',
+          stDelBtn.getAttribute('data-st-name') || ''
         );
         return;
       }
@@ -6274,64 +8599,14 @@ async function initCloudSync() {
   renderSyncUI();
   renderActivityUI();
 
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    syncState = 'offline';
-    renderSyncUI();
-    return;
-  }
+  const isOnlineHint = typeof navigator === 'undefined' || navigator.onLine !== false;
 
   try {
-    let firebaseConfig = null;
-    if (
-      typeof window !== 'undefined' &&
-      window.__ALMUNIR_FIREBASE_CONFIG__?.apiKey &&
-      window.__ALMUNIR_FIREBASE_CONFIG__?.projectId
-    ) {
-      firebaseConfig = window.__ALMUNIR_FIREBASE_CONFIG__;
-      saveCachedFirebaseConfig(firebaseConfig);
-    } else {
-      const fetchFast = (url, ms = 2500) => {
-        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-        const tmr = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
-        return fetch(url, ctrl ? { signal: ctrl.signal } : undefined)
-          .finally(() => { if (tmr) clearTimeout(tmr); })
-          .catch(() => null);
-      };
-      const cachedCfg = readCachedFirebaseConfig();
-      if (cachedCfg?.apiKey && cachedCfg?.projectId) {
-        firebaseConfig = cachedCfg;
-        // Silently refresh cached config in background without delaying startup
-        fetchFast('/api/firebase-config', 2500).then(async (r) => {
-          if (r && r.ok) {
-            try {
-              const fresh = await r.json();
-              if (fresh?.apiKey && fresh?.projectId) saveCachedFirebaseConfig(fresh);
-            } catch {}
-          }
-        });
-      } else {
-        let res = await fetchFast('/api/firebase-config', 2500);
-        if (res && res.status === 503) {
-          syncState = 'offline';
-          renderSyncUI();
-          return;
-        }
-        if (!res || !res.ok) {
-          res = await fetchFast('./firebase-config.json', 2000);
-        }
-        if (res && res.ok) {
-          firebaseConfig = await res.json();
-          saveCachedFirebaseConfig(firebaseConfig);
-        }
-      }
-    }
+    const firebaseConfig = await loadFirebaseConfig();
     if (!firebaseConfig?.apiKey || !firebaseConfig?.projectId) {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        syncState = 'offline';
-        renderSyncUI();
-        return;
-      }
-      throw new Error('تعذر تحميل إعدادات الاتصال السحابي');
+      syncState = 'offline';
+      renderSyncUI();
+      return;
     }
 
     loadedFirebaseConfig = firebaseConfig;
@@ -6344,11 +8619,26 @@ async function initCloudSync() {
     googleProvider.addScope('email');
     googleProvider.addScope('profile');
 
-    testConnection();
+    if (!isOnlineHint) {
+      setFirestoreNetworkOffline(true);
+      syncState = 'offline';
+      renderSyncUI();
+    } else {
+      testConnection();
+    }
 
     onAuthStateChanged(auth, async (user) => {
       authStateResolved = true;
       if (user) {
+        if (user.refreshToken) {
+          writeRestAuth({
+            uid: user.uid,
+            email: authEmailLower(user),
+            refreshToken: user.refreshToken,
+            idToken: '',
+            expiresAt: 0,
+          });
+        }
         handleSignedInUser(user);
       } else {
         clearAutoReconnect();
@@ -6366,8 +8656,8 @@ async function initCloudSync() {
           return;
         }
         if (!isExplicitSignOut && pinnedSession) {
-          // Verify true online reachability before expiring pinned session (lie-fi protection)
-          const reachable = await checkNetworkReachable(1800);
+          const restTokenData = readRestAuth();
+          const reachable = await checkNetworkReachable(3800);
           if (!reachable) {
             clearStationListeners();
             currentUser = null;
@@ -6379,6 +8669,21 @@ async function initCloudSync() {
             setStatus('', false);
             renderSyncUI();
             scheduleAutoReconnect();
+            return;
+          }
+          if (restTokenData?.refreshToken) {
+            // Preserve local REST session & sync immediately online when user logged in via REST or after update
+            clearStationListeners();
+            currentUser = null;
+            activeStationId = '';
+            userStations = [];
+            pendingInvitesDetected = [];
+            unauthGateMessage = '';
+            loginGateDismissed = true;
+            syncState = 'syncing';
+            if (pinnedSession.role && !myRole) setMyRole(pinnedSession.role);
+            renderSyncUI();
+            syncViaRestFallbackIfNeeded(false).catch(() => {});
             return;
           }
           clearStationListeners();
@@ -6410,16 +8715,18 @@ async function initCloudSync() {
     if (urlStation) {
       savePendingStationParam(urlStation);
     }
-    try {
-      await getRedirectResult(auth);
-    } catch (rErr) {
-      const rCode = rErr?.code || '';
-      if (rCode === 'auth/unauthorized-domain') {
-        reportGoogleAuthMsg('هذا النطاق غير مضاف في النطاقات المصرح بها في Firebase.', true, 'auth/unauthorized-domain');
-      } else if (rCode === 'auth/operation-not-allowed') {
-        reportGoogleAuthMsg('خيار الدخول غير مفعّل في لوحة تحكم Firebase.', true, 'auth/operation-not-allowed');
-      } else if (rCode && rCode !== 'auth/no-auth-event' && !isOfflineFirestoreError(rErr)) {
-        reportGoogleAuthMsg(rErr?.message || 'تعذر إتمام تسجيل الدخول.', true);
+    if (isOnlineHint) {
+      try {
+        await getRedirectResult(auth);
+      } catch (rErr) {
+        const rCode = rErr?.code || '';
+        if (rCode === 'auth/unauthorized-domain') {
+          reportGoogleAuthMsg('هذا النطاق غير مضاف في النطاقات المصرح بها في Firebase.', true, 'auth/unauthorized-domain');
+        } else if (rCode === 'auth/operation-not-allowed') {
+          reportGoogleAuthMsg('خيار الدخول غير مفعّل في لوحة تحكم Firebase.', true, 'auth/operation-not-allowed');
+        } else if (rCode && rCode !== 'auth/no-auth-event' && !isOfflineFirestoreError(rErr)) {
+          reportGoogleAuthMsg(rErr?.message || 'تعذر إتمام تسجيل الدخول.', true);
+        }
       }
     }
   } catch (err) {
@@ -6432,51 +8739,80 @@ async function initCloudSync() {
 }
 
 function ensureInitialized() {
+  if (auth && db) return initPromise || Promise.resolve();
   if (!initPromise) {
-    initPromise = initCloudSync();
+    initPromise = initCloudSync().finally(() => {
+      if (!auth) initPromise = null;
+    });
   }
   return initPromise;
 }
 
 async function tryReconnectIfNeeded() {
+  if (isSigningIn || isBusy) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     setFirestoreNetworkOffline(true);
     return;
   }
-  const reachable = await checkNetworkReachable(1800);
+  const reachable = await checkNetworkReachable(4200);
   if (!reachable) {
-    setFirestoreNetworkOffline(true);
+    syncState = 'offline';
+    renderSyncUI();
     scheduleAutoReconnect();
+    return;
+  }
+  if (firestorePoisoned) {
+    if (hasValidPinnedSession() && readRestAuth()?.refreshToken) {
+      await syncViaRestFallbackIfNeeded(false);
+    }
     return;
   }
   setFirestoreNetworkOffline(false);
   if (!auth) {
     initPromise = null;
     ensureInitialized();
-  } else if (auth.currentUser && !activeStationId) {
+  } else if (auth.currentUser && !activeStationId && !unauthGateMessage) {
     handleSignedInUser(auth.currentUser);
+  } else if (!auth.currentUser && hasValidPinnedSession() && readRestAuth()?.refreshToken) {
+    await syncViaRestFallbackIfNeeded(false);
   } else if (activeStationId) {
-    flushOfflineQueue().then(() => {
-      if (!isCollector()) pushLocalDiff(false);
-      if (typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync) {
-        window.AlmunirAppUpdater.checkOnSync(activeStationDoc, {
-          isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
-          autoApply: true,
-        }).catch(() => {});
-      }
-    });
+    await flushOfflineQueue();
+    if (!isCollector()) await pushLocalDiff(false);
+    if (!isCollector() && typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync) {
+      window.AlmunirAppUpdater.checkOnSync(activeStationDoc, {
+        isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
+        autoApply: true,
+      }).catch(() => {});
+    }
   } else {
     renderSyncUI();
   }
 }
 
 if (typeof window !== 'undefined') {
+  window.addEventListener('error', (ev) => {
+    const err = ev?.error || ev?.message;
+    if (err && isFirestoreInternalAssertionError(err)) {
+      ev.preventDefault?.();
+      markFirestorePoisoned(err);
+    }
+  });
+
+  window.addEventListener('unhandledrejection', (ev) => {
+    const reason = ev?.reason;
+    if (reason && isFirestoreInternalAssertionError(reason)) {
+      ev.preventDefault?.();
+      markFirestorePoisoned(reason);
+    }
+  });
+
   window.addEventListener('online', () => {
+    _lastNetProbeFailAt = 0;
     tryReconnectIfNeeded();
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
+    if (document.visibilityState === 'visible' && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       tryReconnectIfNeeded();
     }
   });
@@ -6513,13 +8849,21 @@ if (typeof window !== 'undefined') {
     signOut: () => handleSignOut(false),
     confirmSignOutNow: () => performSignOutNow(),
     createPrimaryStation: () => createStationWorkspace(true),
-    createNewStation: () => createStationWorkspace(false),
+    createNewStation: () => openNewStationModal(),
+    openNewStationModal,
+    createCustomStation,
+    refreshStationsList,
+    toggleStationStatus,
+    deleteStation,
+    executeDeleteStation,
     joinStationById,
     switchStation,
     inviteEmail,
     revokeInvite,
     updateMemberRole,
     updateMemberAssignment,
+    disableMember,
+    reactivateMember,
     removeMember,
     leaveStation: () => {
       if (currentUser?.uid) removeMember(currentUser.uid, currentUser.email || '');
@@ -6576,7 +8920,12 @@ if (typeof window !== 'undefined') {
         collectorCode: normalizeCollectorCode(m.collectorCode),
       })),
     isCollector,
+    isAccountant,
+    isFullMember,
     canManageStation,
+    canViewActivityLog,
+    canToggleCustomerStatus,
+    canAssignRole,
     getUserDisplayName: () =>
       pinnedSession?.displayName ||
       currentUser?.displayName ||

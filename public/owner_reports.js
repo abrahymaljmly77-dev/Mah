@@ -265,11 +265,14 @@
     return (clean + 'MN').slice(0, 2);
   }
 
-  function tableHtml(headers, rows, footerRow) {
+  function tableHtml(headers, rows, footerRow, rowAttrFn) {
     const foot = footerRow
       ? `<tfoot><tr>${footerRow.map((c) => `<td>${c}</td>`).join('')}</tr></tfoot>`
       : '';
-    return `<div class="tablewrap"><table class="or-table"><thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody>${foot}</table></div>`;
+    return `<div class="tablewrap ruled-table"><table class="or-table"><thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map((r, i) => {
+      const attrs = typeof rowAttrFn === 'function' ? ` ${rowAttrFn(r, i) || ''}` : '';
+      return `<tr${attrs}>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`;
+    }).join('')}</tbody>${foot}</table></div>`;
   }
 
   function memberDisplayName(m) {
@@ -838,14 +841,22 @@
         readCustIdsForProgress.add(String(b.customerId));
       }
     }
-    const unreadCustomers = scopedCustomers.filter((s) => !readCustIdsForProgress.has(String(s.id)));
+    const activeScopedCustomers = scopedCustomers.filter(
+      (s) => String(s.status || '').trim() !== 'suspended'
+    );
+    const unreadCustomers = activeScopedCustomers.filter(
+      (s) => !readCustIdsForProgress.has(String(s.id))
+    );
 
     for (const row of summaryMap.values()) {
       const grpCusts = row.assignedGroup
         ? customers.filter((s) => normGroup(s.group) === row.assignedGroup)
         : customers;
-      row.groupCustCount = grpCusts.length;
-      row.groupReadCount = grpCusts.filter((s) => readCustIdsForProgress.has(String(s.id))).length;
+      const activeGrpCusts = grpCusts.filter(
+        (s) => String(s.status || '').trim() !== 'suspended'
+      );
+      row.groupCustCount = activeGrpCusts.length;
+      row.groupReadCount = activeGrpCusts.filter((s) => readCustIdsForProgress.has(String(s.id))).length;
       row.groupUnreadCount = Math.max(0, row.groupCustCount - row.groupReadCount);
       row.readPct = row.groupCustCount > 0 ? Math.round((row.groupReadCount / row.groupCustCount) * 100) : 0;
       const debtors = grpCusts.filter((s) => (Number(s.balance) || 0) > 0);
@@ -975,7 +986,9 @@
           : '—',
         `<div class="btn-row-act">
           <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(p.customerId)})">كشف</button>
+          <button type="button" class="small secondary" onclick="AlmunirTools.sharePaymentOperation(${jsStr(p.id)})">مشاركة</button>
           ${disc ? '' : `<button type="button" class="small good" onclick="AlmunirTools.openPostReceiptModal(${jsStr(p.id)},false)">رسالة</button>`}
+          <button type="button" class="small secondary" onclick="openEditPayment(${jsStr(p.id)})">تعديل</button>
           <button type="button" class="small secondary" onclick="reprint(${jsStr(p.id)})">PDF</button>
           <button type="button" class="small danger" onclick="deletePayment(${jsStr(p.id)})">حذف</button>
         </div>`,
@@ -983,7 +996,12 @@
     });
     bodyEl.innerHTML = `${backBar}${tableHtml(
       ['السند', 'التاريخ', 'المشترك', 'المحصل', 'النوع', 'المبلغ', 'المتبقي', 'إجراءات'],
-      rows
+      rows,
+      null,
+      (r, i) => {
+        const p = ds.filteredAllPayments[i];
+        return p ? `data-pay-id="${esc(String(p.id))}" data-pay-cid="${esc(String(p.customerId || ''))}"` : '';
+      }
     )}`;
   }
 
@@ -1002,7 +1020,7 @@
       ? `قراءات ${esc(ds.selectedActor.name)}`
       : 'إجمالي القراءات';
     setFooterBar(
-      `${footTitle} <span class="or-foot-sub num">(${ds.filteredReadings.length} قراءة · ${esc(numFmt(ds.totalUnits))} kWh)</span>${qTagR}`,
+      `${footTitle} <span class="or-foot-sub num">(${ds.filteredReadings.length} قراءة · ${esc(numFmt(ds.totalUnits))} K)</span>${qTagR}`,
       `${esc(numFmt(fromCents(ds.totalBilledC)))} <span class="or-foot-cur">ريال</span>`
     );
 
@@ -1018,11 +1036,13 @@
         `<b>${esc(b.customerName || '—')}</b>${a.group ? ` <span class="muted">· م${esc(a.group)}</span>` : ''}`,
         `<span class="num">${esc(b.meterNo || c?.meterNo || '—')}</span>`,
         `<span class="num">${numFmt(b.previous)} ← ${numFmt(b.current)}</span>`,
-        `<b class="blue num">${numFmt(b.units)} kWh</b>`,
+        `<b class="blue num">${numFmt(b.units)} K</b>`,
         `<b class="navy num">${esc(numFmt(b.amount))}</b>`,
         `${esc(a.name)}`,
         `<div class="btn-row-act">
           <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(b.customerId)})">كشف</button>
+          <button type="button" class="small secondary" onclick="AlmunirTools.shareReadingOperation(${jsStr(b.id)})">مشاركة</button>
+          <button type="button" class="small secondary" onclick="openEditBill(${jsStr(b.id)})">تعديل</button>
           <button type="button" class="small secondary" onclick="printThermalInvoice(${jsStr(b.id)})">حراري</button>
           <button type="button" class="small secondary" onclick="printInvoice(${jsStr(b.id)})">PDF</button>
           <button type="button" class="small good" onclick="sendInvoiceWhatsApp(${jsStr(b.id)})">واتساب</button>
@@ -1031,7 +1051,12 @@
     });
     bodyEl.innerHTML = `${backBar}${tableHtml(
       ['التاريخ', 'المشترك', 'العداد', 'السابق ← الحالي', 'الاستهلاك', 'القيمة', 'المحصل', 'إجراءات'],
-      rows
+      rows,
+      null,
+      (r, i) => {
+        const b = ds.filteredReadings[i];
+        return b ? `data-card-cid="${esc(String(b.customerId || ''))}" data-bill-id="${esc(String(b.id))}" data-mode="meter"` : '';
+      }
     )}`;
   }
 
@@ -1265,7 +1290,7 @@
       const qTagRd = ds.searchQ ? ` <span class="or-foot-sub">· بحث «${esc(ds.searchQ)}»</span>` : '';
 
       setFooterBar(
-        `إجمالي القراءات <span class="or-foot-sub num">(${numFmt(shown.length)} محصّل · ${numFmt(grandCount)} قراءة · ${esc(numFmt(grandUnits))} kWh)</span>${qTagRd}`,
+        `إجمالي القراءات <span class="or-foot-sub num">(${numFmt(shown.length)} محصّل · ${numFmt(grandCount)} قراءة · ${esc(numFmt(grandUnits))} K)</span>${qTagRd}`,
         `${esc(numFmt(fromCents(grandTotalC)))} <span class="or-foot-cur">ريال</span>`
       );
 
@@ -1285,7 +1310,7 @@
           const r = x.row;
           return `<tr class="or-clean-row" onclick="AlmunirOwnerReports.drillIntoCollector(${jsStr(r.key)})">
             <td class="or-col-name"><button type="button" class="or-name-link">${esc(r.name)}</button></td>
-            <td class="or-col-cnt num">${numFmt(x.count)}<div class="or-row-micro">${esc(numFmt(x.units))} kWh</div></td>
+            <td class="or-col-cnt num">${numFmt(x.count)}<div class="or-row-micro">${esc(numFmt(x.units))} K</div></td>
             <td class="or-col-sum num">${esc(numFmt(fromCents(x.totalC)))}</td>
           </tr>`;
         })
@@ -1345,7 +1370,12 @@
       });
       bodyEl.innerHTML = tableHtml(
         ['المشترك', 'المجموعة', 'العداد', 'العنوان', 'الهاتف', 'آخر قراءة', 'الرصيد', 'إجراءات'],
-        rows
+        rows,
+        null,
+        (r, i) => {
+          const s = ds.unreadCustomers[i];
+          return s ? `data-card-cid="${esc(String(s.id))}" data-mode="meter"` : '';
+        }
       );
       return;
     }
@@ -1382,7 +1412,12 @@
       });
       bodyEl.innerHTML = tableHtml(
         ['المشترك', 'المجموعة', 'العداد', 'الهاتف', 'المديونية الإجمالية', 'صافي الفترة', 'إجراءات'],
-        rows
+        rows,
+        null,
+        (r, i) => {
+          const s = ds.overdueCustomers[i];
+          return s ? `data-card-cid="${esc(String(s.id))}" data-mode="customers"` : '';
+        }
       );
     }
   }
@@ -1600,7 +1635,7 @@
     }
 
     body.innerHTML = `
-      <div class="muted" style="font-size:12.5px;margin-bottom:8px;color:#334155">${meta}</div>
+      <div class="muted" style="font-size:12.5px;margin-bottom:8px;color:var(--ink-soft,#334155)">${meta}</div>
       <div class="calc-preview">
         <div><small>${v.hasRange ? 'رصيد سابق' : 'رصيد افتتاحي'}</small><b class="num">${esc(moneyFmt(v.openingBalance))}</b></div>
         <div><small>الفواتير (${v.billCount})</small><b class="red num">${esc(moneyFmt(v.billed))}</b></div>
@@ -1614,14 +1649,9 @@
     `;
   }
 
-  function _printStmtPDF() {
-    const v = _computeStmtView();
-    if (!v) return global.appNotice?.('اختر مشتركاً أولاً.');
-    const safe = String(v.s.name || 'مشترك').replace(/[\/:*?"<>|]/g, '_');
+  function _buildStmtHtml(v) {
     if (!v.hasRange) {
-      const html = global.AlmunirPDF.buildCustomerStatementHTML(v.s, v.allBills, v.allPays, global.D?.settings || {});
-      global.openPdfOutput?.(`كشف حساب — ${v.s.name}`, html, `كشف-حساب-${safe}-${localDay()}.html`);
-      return;
+      return global.AlmunirPDF.buildCustomerStatementHTML(v.s, v.allBills, v.allPays, global.D?.settings || {});
     }
     const periodTxt = `${v.from || 'البداية'} إلى ${v.to || 'الآن'}`;
     const pdfRows = [];
@@ -1651,8 +1681,8 @@
     if (v.discount > 0) kpis.push({ label: `الخصومات (${v.discCount})`, value: moneyFmt(v.discount) });
     kpis.push({ label: 'الرصيد النهائي', value: moneyFmt(v.closingBalance), tone: 'navy' });
 
-    const html = global.AlmunirPDF.buildTableReportHTML({
-      title: `كشف حساب مشترك — ${v.s.name}`,
+    return global.AlmunirPDF.buildTableReportHTML({
+      title: `${v.s.name} — كشف حساب مشترك`,
       subtitleLines: [
         `الفترة: <b>${esc(periodTxt)}</b>`,
         v.s.meterNo ? `رقم العداد: <b>${esc(v.s.meterNo)}</b>` : '',
@@ -1665,16 +1695,37 @@
       footerCells: `<td colspan="3">الإجمالي خلال الفترة</td><td class="num-cell">${esc(moneyFmt(v.billed))}</td><td class="num-cell">${esc(moneyFmt(v.cash + v.discount))}</td><td class="num-cell">${esc(moneyFmt(v.closingBalance))}</td>`,
       settings: global.D?.settings || {},
     });
-    global.openPdfOutput?.(`كشف حساب — ${v.s.name}`, html, `كشف-حساب-${safe}-${localDay()}.html`);
+  }
+
+  function _printStmtPDF() {
+    const v = _computeStmtView();
+    if (!v) return global.appNotice?.('اختر مشتركاً أولاً.');
+    const custName = String(v.s.name || 'المشترك').trim() || 'المشترك';
+    const safe = custName.replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'المشترك';
+    const html = _buildStmtHtml(v);
+    if (typeof window !== 'undefined' && window.AndroidApp?.sharePdf) {
+      window.AndroidApp.sharePdf(html, `${safe}.pdf`, custName);
+      return;
+    }
+    global.openPdfOutput?.(custName, html, `${safe}.html`, { printTitle: custName });
   }
 
   function _shareStmt() {
     const v = _computeStmtView();
     if (!v) return global.appNotice?.('اختر مشتركاً أولاً.');
+    const custName = String(v.s.name || 'المشترك').trim() || 'المشترك';
+    const safe = custName.replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'المشترك';
     const periodTxt = v.hasRange ? ` (${v.from || 'البداية'} إلى ${v.to || 'الآن'})` : '';
     const txt = `كشف حساب: ${v.s.name}${periodTxt}\nالفواتير: ${moneyFmt(v.billed)}\nالسداد: ${moneyFmt(v.cash)}${v.discount > 0 ? `\nالخصومات: ${moneyFmt(v.discount)}` : ''}\nالرصيد الحالي: ${moneyFmt(v.currentBalance)}\n— ${global.D?.settings?.name || 'المنير'}`;
+    if (typeof window !== 'undefined' && window.AndroidApp?.sharePdf) {
+      const html = _buildStmtHtml(v);
+      if (html) {
+        window.AndroidApp.sharePdf(html, `${safe}.pdf`, custName);
+        return;
+      }
+    }
     if (navigator.share) {
-      navigator.share({ title: `كشف حساب ${v.s.name}`, text: txt }).catch(() => _printStmtPDF());
+      navigator.share({ title: custName, text: txt }).catch(() => _printStmtPDF());
     } else {
       _printStmtPDF();
     }
@@ -1924,16 +1975,16 @@
       kpis: [
         { label: 'إجمالي القراءات', value: moneyFmt(fromCents(grandTotalC)), tone: 'navy' },
         { label: 'العدد', value: numFmt(grandCount) },
-        { label: 'الاستهلاك', value: `${numFmt(grandUnits)} kWh` },
+        { label: 'الاستهلاك', value: `${numFmt(grandUnits)} K` },
       ],
-      columns: ['اسم المحصل', 'العدد', 'الاستهلاك (kWh)', 'المجموع'],
+      columns: ['اسم المحصل', 'العدد', 'الاستهلاك (K)', 'المجموع'],
       rows: rows.map((x) => [
         `<b style="color:#1b5e96">${esc(x.name)}</b>`,
         `<span class="num">${numFmt(x.count)}</span>`,
         `<span class="num">${esc(numFmt(x.units))}</span>`,
         `<b class="num">${esc(numFmt(fromCents(x.totalC)))}</b>`,
       ]),
-      footerCells: `<td><b>إجمالي القراءات</b></td><td class="num-cell"><b>${numFmt(grandCount)}</b></td><td class="num-cell"><b>${esc(numFmt(grandUnits))} kWh</b></td><td class="num-cell"><b>${esc(moneyFmt(fromCents(grandTotalC)))}</b></td>`,
+      footerCells: `<td><b>إجمالي القراءات</b></td><td class="num-cell"><b>${numFmt(grandCount)}</b></td><td class="num-cell"><b>${esc(numFmt(grandUnits))} K</b></td><td class="num-cell"><b>${esc(moneyFmt(fromCents(grandTotalC)))}</b></td>`,
       settings: global.D?.settings || {},
     });
     global.openPdfOutput?.('تقرير القراءات', html, `تقرير-القراءات-مختصر-${localDay()}.html`);
@@ -2007,7 +2058,7 @@
       ].filter(Boolean),
       kpis: [
         { label: 'عدد القراءات', value: String(list.length) },
-        { label: 'إجمالي الاستهلاك', value: `${numFmt(ds.totalUnits)} kWh` },
+        { label: 'إجمالي الاستهلاك', value: `${numFmt(ds.totalUnits)} K` },
         { label: 'إجمالي القراءات', value: moneyFmt(fromCents(ds.totalBilledC)), tone: 'navy' },
         { label: 'بانتظار القراءة', value: String(ds.unreadCustomers.length), tone: ds.unreadCustomers.length ? 'red' : 'green' },
       ],
@@ -2028,7 +2079,7 @@
           esc(a.name),
         ];
       }),
-      footerCells: `<td colspan="7">الإجمالي</td><td class="num-cell">${esc(numFmt(ds.totalUnits))} kWh</td><td class="num-cell">${esc(moneyFmt(fromCents(ds.totalBilledC)))}</td><td></td>`,
+      footerCells: `<td colspan="7">الإجمالي</td><td class="num-cell">${esc(numFmt(ds.totalUnits))} K</td><td class="num-cell">${esc(moneyFmt(fromCents(ds.totalBilledC)))}</td><td></td>`,
       settings: global.D?.settings || {},
     });
     global.openPdfOutput?.('تقرير القراءات', html, `تقرير-القراءات-${localDay()}.html`);
@@ -2043,7 +2094,14 @@
     global.AlmunirThermal.printDailyCollectionReport(ds.filteredCashPayments, ds.periodLabel, global.D?.settings || {}, who);
   }
 
-  function exportExcel() {
+  async function exportExcel() {
+    if (typeof global.XLSX === 'undefined' && typeof global.ensureXlsxLoaded === 'function') {
+      try {
+        await global.ensureXlsxLoaded();
+      } catch (err) {
+        return global.appNotice?.(err?.message || 'تعذر تحميل مكتبة Excel');
+      }
+    }
     const ds = buildDataset();
     if (typeof global.XLSX === 'undefined') {
       return global.appNotice?.('تعذر تحميل مكتبة Excel');
@@ -2058,7 +2116,7 @@
       ['إجمالي المديونية القائمة', fromCents(ds.totalOverdueC)],
       ['صافي مديونية الفترة', fromCents(ds.periodDebtC)],
       [],
-      ['المتحصل', 'الرمز', 'المجموعة', 'السندات', 'التحصيل النقدي', 'الخصومات', 'القراءات', 'الاستهلاك kWh', 'قيمة القراءات', 'المديونية (إجمالي)', 'مديونية الفترة'],
+      ['المتحصل', 'الرمز', 'المجموعة', 'السندات', 'التحصيل النقدي', 'الخصومات', 'القراءات', 'الاستهلاك K', 'قيمة القراءات', 'المديونية (إجمالي)', 'مديونية الفترة'],
       ...ds.summaryRows.map((r) => [
         r.name,
         r.code,
@@ -2095,7 +2153,7 @@
     global.XLSX.utils.book_append_sheet(wb, paySheet, 'التحصيل والخصومات');
 
     const readSheet = global.XLSX.utils.aoa_to_sheet([
-      ['التاريخ', 'المشترك', 'العداد', 'السابق', 'الحالي', 'الاستهلاك kWh', 'القيمة', 'المسجّل'],
+      ['التاريخ', 'المشترك', 'العداد', 'السابق', 'الحالي', 'الاستهلاك K', 'القيمة', 'المسجّل'],
       ...ds.filteredReadings.map((b) => {
         const c = ds.cMap.get(String(b.customerId));
         const a = resolveActor(b._updatedBy, '', '', '', c, ds.mMap);

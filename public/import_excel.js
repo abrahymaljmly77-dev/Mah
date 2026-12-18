@@ -34,6 +34,10 @@ function importExcelSubscribers(event) {
 
   (async () => {
     try {
+      if (!window.XLSX && typeof window.ensureXlsxLoaded === 'function') {
+        setInfo('جارٍ تجهيز أداة قراءة Excel…');
+        await window.ensureXlsxLoaded();
+      }
       if (!window.XLSX) throw new Error('لم يتم تحميل قارئ Excel');
       if (file.size > 25 * 1024 * 1024) {
         throw new Error('حجم الملف أكبر من الحد المسموح (25 ميجابايت)');

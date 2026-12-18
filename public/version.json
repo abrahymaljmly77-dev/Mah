@@ -1,7 +1,7 @@
 {
-  "version": "2.15.6",
-  "build": 42,
-  "releasedAt": "2026-12-09",
+  "version": "2.15.35",
+  "build": 72,
+  "releasedAt": "2026-12-16",
   "updateUrl": "https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main",
-  "notes": "تحديث النظام والكاش تلقائياً مع العمل السلس بدون إنترنت"
+  "notes": "تحديث واجهة البطاقات والأزرار، تسريع التحديث التلقائي، وتحسين الطباعة الحرارية وتوحيد ملفات PDF."
 }

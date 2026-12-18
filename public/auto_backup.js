@@ -372,7 +372,7 @@
     const nextEl = document.getElementById('autoBackupNextLabel');
     if (nextEl) {
       nextEl.textContent = computeNextRunLabel(cfg);
-      nextEl.style.color = cfg.enabled ? '#0f7653' : '#64748b';
+      nextEl.style.color = cfg.enabled ? 'var(--green,#0f7653)' : 'var(--muted,#64748b)';
     }
 
     const lastEl = document.getElementById('autoBackupLastLabel');

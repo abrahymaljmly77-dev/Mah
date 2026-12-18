@@ -119,6 +119,11 @@
         "delegateName": { "type": "string", "maxLength": 120 },
         "delegatePhone": { "type": "string", "maxLength": 60 },
         "note": { "type": "string", "maxLength": 400 },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended"],
+          "description": "Operational state of the station ('active' or 'suspended' by owner)"
+        },
         "appLatestVersion": {
           "type": "string",
           "description": "Latest published application version label (e.g. 2.9.0)",
@@ -201,6 +206,16 @@
           "maxLength": 24,
           "description": "Short collector symbol stamped on payment receipts (e.g. M1, M2)."
         },
+        "status": {
+          "type": "string",
+          "enum": ["active", "disabled"],
+          "description": "Member activation status; disabled members lose access immediately and can be reactivated later."
+        },
+        "disabledAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp when the member was suspended/disabled."
+        },
         "addedBy": {
           "type": "string",
           "minLength": 1,
@@ -277,6 +292,11 @@
           "type": "string",
           "enum": ["", "1", "2", "3", "4"],
           "description": "Optional subscriber route/collection group (1, 2, 3, or 4)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended"],
+          "description": "Subscriber service status: active (مفعّل) or suspended (موقوف), manageable only by owner, admin, or editor."
         },
         "subscription": { "type": "number" },
         "previousRead": { "type": "number" },
@@ -491,7 +511,7 @@
     },
     "/stations/{stationId}/members/{memberUid}": {
       "schema": { "$ref": "#/entities/StationMember" },
-      "description": "Authorized Google accounts and their station roles (owner/admin/editor)."
+      "description": "Authorized Google/staff accounts and their station roles (owner/admin/editor/collector)."
     },
     "/stations/{stationId}/invites/{inviteId}": {
       "schema": { "$ref": "#/entities/StationInvite" },
@@ -523,7 +543,7 @@
     },
     "/stations/{stationId}/activity/{logId}": {
       "schema": { "$ref": "#/entities/ActivityLog" },
-      "description": "Immutable append-only activity log of meter readings and collections visible to station owners and admins."
+      "description": "Immutable append-only activity log of meter readings, collections, and deletions visible to station owners, admins, and accountants (editors)."
     },
     "/stations/{stationId}/solarSystems/{systemId}": {
       "schema": { "$ref": "#/entities/SolarSystem" },

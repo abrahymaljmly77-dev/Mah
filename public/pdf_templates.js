@@ -195,36 +195,36 @@
     /* Pure Black & White Monochrome Thermal Mode (zero colors, crisp thermal borders) */
     body.mode-thermal{background:#fff!important;color:#000!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}
     body.mode-thermal *,body.mode-thermal *::before,body.mode-thermal *::after{color:#000!important;background:#fff!important;background-image:none!important;border-color:#000!important;box-shadow:none!important;text-shadow:none!important}
-    body.mode-thermal .sheet{max-width:302px;margin:10px auto;padding:10px 9px;border:1.5px solid #000!important;outline:none!important;border-radius:0!important;font-size:11px;line-height:1.45}
+    body.mode-thermal .sheet{max-width:302px;margin:10px auto;padding:10px 9px;border:1.5px solid #000!important;outline:none!important;border-radius:0!important;font-family:'IBM Plex Sans Arabic',Tahoma,'Noto Sans Arabic',Arial,sans-serif;font-size:13px;line-height:1.5}
     body.mode-thermal .doc-top-bar{height:3px;background:#000!important;border-radius:0;margin-bottom:8px}
-    body.mode-thermal .doc-head{flex-direction:column;align-items:center;text-align:center;gap:6px;padding:0 0 7px!important;margin-bottom:7px;border:0!important;border-bottom:2px solid #000!important;border-radius:0!important}
+    body.mode-thermal .doc-head{flex-direction:column;align-items:center;text-align:center;gap:6px;padding:0 0 8px!important;margin-bottom:8px;border:0!important;border-bottom:2px solid #000!important;border-radius:0!important}
     body.mode-thermal .brand{justify-content:center;text-align:center;gap:0}
-    body.mode-thermal .brand h1{font-size:16px;font-weight:800;line-height:1.25}
-    body.mode-thermal .brand-meta{font-size:10px;line-height:1.4}
+    body.mode-thermal .brand h1{font-size:18px;font-weight:800;line-height:1.28}
+    body.mode-thermal .brand-meta{font-size:11.5px;line-height:1.45}
     body.mode-thermal .brand-logo,body.mode-thermal svg{display:none!important}
-    body.mode-thermal .doc-tag{width:100%;min-width:0;text-align:right;padding:5px 7px;border:1px dashed #000!important;border-radius:0!important}
-    body.mode-thermal .doc-tag .kind{font-size:12.5px;text-align:center;border-bottom:1px solid #000!important;padding-bottom:3px;margin-bottom:4px}
-    body.mode-thermal .doc-tag .sub{font-size:10px;line-height:1.5}
-    body.mode-thermal .info-split{grid-template-columns:1fr;gap:4px;margin-bottom:6px}
-    body.mode-thermal .info-box{border:0!important;border-bottom:1px dashed #000!important;border-radius:0!important;padding:4px 0!important;margin-bottom:4px!important}
-    body.mode-thermal .info-box h4{font-size:11px;font-weight:800;border-bottom:1px solid #000!important;padding-bottom:2px;margin:0 0 4px}
-    body.mode-thermal .kv{font-size:10.5px;padding:2.5px 0;border-bottom:1px dotted #000!important;gap:6px}
-    body.mode-thermal .kv b{font-size:11px!important;font-weight:800}
-    body.mode-thermal .kpi-grid,body.mode-thermal .kpi-grid.cols-3,body.mode-thermal .kpi-grid.cols-2{grid-template-columns:1fr;gap:4px;margin:6px 0!important}
-    body.mode-thermal .kpi{border:1px solid #000!important;border-radius:0!important;padding:4px 7px;display:flex;justify-content:space-between;align-items:center;gap:6px}
-    body.mode-thermal .kpi small{margin:0;font-size:10px;font-weight:700}
-    body.mode-thermal .kpi strong{font-size:12px;font-weight:800}
-    body.mode-thermal table.ledger{border:1.5px solid #000!important;font-size:10px;margin-top:4px}
-    body.mode-thermal table.ledger th{border:1px solid #000!important;border-bottom:2px solid #000!important;padding:4px 3px;font-size:10px;font-weight:800}
-    body.mode-thermal table.ledger td{border:1px solid #000!important;padding:4px 3px}
-    body.mode-thermal .total-band{flex-direction:column;align-items:center;text-align:center;gap:3px;padding:8px 8px;margin-top:7px!important;border:2.5px solid #000!important;outline:1px solid #000!important;outline-offset:-4px;border-radius:0!important}
-    body.mode-thermal .total-band .lbl{font-size:11px;font-weight:800}
-    body.mode-thermal .total-band .val{font-size:17px;font-weight:900}
-    body.mode-thermal .total-band .words{font-size:9.5px;opacity:1!important;font-weight:600}
-    body.mode-thermal .note-box{border:1px dashed #000!important;border-radius:0!important;padding:5px 7px;font-size:10px;margin-top:7px}
+    body.mode-thermal .doc-tag{width:100%;min-width:0;text-align:right;padding:6px 8px;border:1px dashed #000!important;border-radius:0!important}
+    body.mode-thermal .doc-tag .kind{font-size:14px;text-align:center;border-bottom:1px solid #000!important;padding-bottom:3px;margin-bottom:5px}
+    body.mode-thermal .doc-tag .sub{font-size:11.5px;line-height:1.55}
+    body.mode-thermal .info-split{grid-template-columns:1fr;gap:5px;margin-bottom:7px}
+    body.mode-thermal .info-box{border:0!important;border-bottom:1px dashed #000!important;border-radius:0!important;padding:5px 0!important;margin-bottom:4px!important}
+    body.mode-thermal .info-box h4{font-size:13px;font-weight:800;border-bottom:1px solid #000!important;padding-bottom:3px;margin:0 0 5px}
+    body.mode-thermal .kv{font-size:12.5px;padding:3px 0;border-bottom:1px dotted #000!important;gap:8px;align-items:baseline}
+    body.mode-thermal .kv b{font-size:13px!important;font-weight:800;unicode-bidi:isolate}
+    body.mode-thermal .kpi-grid,body.mode-thermal .kpi-grid.cols-3,body.mode-thermal .kpi-grid.cols-2{grid-template-columns:1fr;gap:5px;margin:7px 0!important}
+    body.mode-thermal .kpi{border:1px solid #000!important;border-radius:0!important;padding:5px 8px;display:flex;justify-content:space-between;align-items:center;gap:6px}
+    body.mode-thermal .kpi small{margin:0;font-size:11.5px;font-weight:700}
+    body.mode-thermal .kpi strong{font-size:13.5px;font-weight:800;unicode-bidi:isolate}
+    body.mode-thermal table.ledger{border:1.5px solid #000!important;font-size:11.5px;margin-top:5px}
+    body.mode-thermal table.ledger th{border:1px solid #000!important;border-bottom:2px solid #000!important;padding:5px 4px;font-size:11.5px;font-weight:800}
+    body.mode-thermal table.ledger td{border:1px solid #000!important;padding:5px 4px}
+    body.mode-thermal .total-band{flex-direction:column;align-items:center;text-align:center;gap:4px;padding:9px 8px;margin-top:8px!important;border:2.5px solid #000!important;outline:1px solid #000!important;outline-offset:-4px;border-radius:0!important}
+    body.mode-thermal .total-band .lbl{font-size:13px;font-weight:800}
+    body.mode-thermal .total-band .val{font-size:19px;font-weight:900;unicode-bidi:isolate}
+    body.mode-thermal .total-band .words{font-size:11px;opacity:1!important;font-weight:600}
+    body.mode-thermal .note-box{border:1px dashed #000!important;border-radius:0!important;padding:6px 8px;font-size:11.5px;margin-top:7px}
     body.mode-thermal .sigs,body.mode-thermal .sigs.two{grid-template-columns:1fr;gap:14px;margin-top:14px!important;padding-top:4px}
-    body.mode-thermal .sig{border-top:1px dashed #000!important;padding-top:4px;font-size:10px}
-    body.mode-thermal .doc-foot{flex-direction:column;align-items:center;text-align:center;gap:2px;margin-top:9px;padding-top:5px;border-top:1px solid #000!important;font-size:9.5px}
+    body.mode-thermal .sig{border-top:1px dashed #000!important;padding-top:4px;font-size:11.5px}
+    body.mode-thermal .doc-foot{flex-direction:column;align-items:center;text-align:center;gap:3px;margin-top:10px;padding-top:6px;border-top:1px solid #000!important;font-size:11px}
     body.mode-thermal .copy-cut{border-top:1px dashed #000!important;margin:12px 0}
     body.clean-card{background:#fff}
     @page{size:A4 portrait;margin:6mm}
@@ -357,7 +357,7 @@
             <h4>ملخص قراءة العداد</h4>
             <div class="kv"><span>القراءة السابقة</span><b class="num">${numFmt(prev)}</b></div>
             <div class="kv"><span>القراءة الحالية</span><b class="num">${numFmt(curr)}</b></div>
-            <div class="kv"><span>كمية الاستهلاك</span><b class="num navy">${numFmt(units)} kWh</b></div>
+            <div class="kv"><span>كمية الاستهلاك</span><b class="num navy">${numFmt(units)} K</b></div>
             <div class="kv"><span>دورة الفوترة</span><b>${esc(cycleAr)}</b></div>
           </div>
         </section>
@@ -373,7 +373,7 @@
           <tbody>
             <tr>
               <td><b>فاتورة استهلاك دورة ${esc(cycleAr)}</b></td>
-              <td class="num-cell">${numFmt(units)} kWh</td>
+              <td class="num-cell">${numFmt(units)} K</td>
               <td class="num-cell navy">${moneyFmt(billAmt)}</td>
             </tr>
             <tr>
@@ -409,8 +409,7 @@
 
   function buildInvoiceHTML(b, c, settings, opts = {}) {
     const printedAt = nowStamp();
-    const cycleAr = cycleLabelAr(b.cycle);
-    const title = `فاتورة كهرباء ${cycleAr} — ${c?.name || b.customerName || ''}`;
+    const title = String(c?.name || b.customerName || 'المشترك').trim() || 'المشترك';
     const mode = opts?.mode === 'mode-a5' || opts?.mode === 'mode-thermal' ? opts.mode : '';
     return wrapDocument({
       title,
@@ -454,7 +453,7 @@
           `رقم ${isDisc ? 'الإشعار' : 'السند'}: <b>${esc(p.receipt || '—')}</b>`,
           cCode ? `رمز ${isDisc ? 'المسؤول' : 'المحصّل'}: <b class="num">${esc(cCode)}</b>` : '',
           `تاريخ ${isDisc ? 'الخصم' : 'التحصيل'}: <b>${esc(p.date || '—')}</b>`,
-          isDisc ? `النوع: <b>خصم إداري</b>` : `طريقة الدفع: <b>نقداً</b>`,
+          isDisc ? `النوع: <b>خصم إداري</b>` : '',
           cGroup ? `المجموعة: <b>مجموعة ${esc(cGroup)}</b>` : '',
           copyLabel ? `النسخة: <b>${esc(copyLabel)}</b>` : '',
         ].filter(Boolean))}
@@ -496,14 +495,14 @@
 
   function buildReceiptHTML(p, settings, opts = {}) {
     const printedAt = nowStamp();
-    const isDisc = String(p?.method || '').trim() === 'خصم';
     const isDual = Boolean(opts?.dual) && opts?.mode !== 'mode-thermal';
     const mode = opts?.mode === 'mode-thermal' ? 'mode-thermal' : '';
+    const custTitle = String(p.customerName || 'المشترك').trim() || 'المشترك';
     const bodyHtml = isDual
       ? `<main class="sheet">${receiptCardFragment(p, settings, 'نسخة المشترك', printedAt)}<div class="copy-cut"><span>قص من هنا</span></div>${receiptCardFragment(p, settings, 'نسخة المحطة (الأرشيف)', printedAt)}</main>`
       : `<main class="sheet">${receiptCardFragment(p, settings, 'نسخة رسمية', printedAt)}</main>`;
     return wrapDocument({
-      title: `${isDisc ? 'إشعار خصم' : 'سند قبض'} ${p.receipt || p.id || ''}`,
+      title: custTitle,
       bodyHtml,
       initialBodyClass: mode,
       cleanCard: true,
@@ -518,7 +517,7 @@
         id: Number(b.id) || 0,
         kind: 'bill',
         ref: 'فاتورة #' + (b.invoiceNumber || String(b.id || '').slice(-5)),
-        desc: `دورة ${cycleLabelAr(b.cycle)} · قراءة ${numFmt(b.previous)} ← ${numFmt(b.current)} (${numFmt(b.units)} kWh)`,
+        desc: `دورة ${cycleLabelAr(b.cycle)} · قراءة ${numFmt(b.previous)} ← ${numFmt(b.current)} (${numFmt(b.units)} K)`,
         debit: Number(b.amount) || 0,
         credit: 0,
       });
@@ -604,7 +603,7 @@
         <div class="meta-line">
           العنوان: <b>${esc(customer.address || '—')}</b> ·
           الهاتف: <b class="num">${esc(customer.phone || '—')}</b> ·
-          إجمالي الاستهلاك المسجل: <b class="num">${numFmt(tl.totalUnits)} kWh</b>
+          إجمالي الاستهلاك المسجل: <b class="num">${numFmt(tl.totalUnits)} K</b>
         </div>
 
         <div class="kpi-grid">
@@ -651,7 +650,7 @@
       </main>
     `;
     return wrapDocument({
-      title: `كشف حساب — ${customer.name || 'مشترك'}`,
+      title: String(customer?.name || 'المشترك').trim() || 'المشترك',
       bodyHtml: html,
     });
   }
@@ -1043,7 +1042,7 @@
       accountNo !== '—' ? { label: 'رقم الحساب', value: accountNo, ltr: true } : null,
       { label: 'القراءة السابقة', value: numFmt(prev), ltr: true },
       { label: 'القراءة الحالية', value: numFmt(curr), ltr: true },
-      { label: 'كمية الاستهلاك', value: `${numFmt(units)} kWh`, bold: true, ltr: true, color: '#0f2c44' },
+      { label: 'كمية الاستهلاك', value: `${numFmt(units)} K`, bold: true, ltr: true, color: '#0f2c44' },
       { label: 'فاتورة الدورة', value: moneyFmt(billAmt), bold: true, color: '#0f2c44' },
       { label: 'متأخرات سابقة', value: moneyFmt(arrears), color: arrears > 0 ? '#b42318' : '#536577' },
     ].filter(Boolean);
@@ -1079,7 +1078,7 @@
     const rows = [
       { label: isDisc ? 'المشترك المستفيد' : 'استلمنا من المشترك', value: p.customerName || '—', bold: true, large: true, color: '#0f2c44' },
       { label: isDisc ? 'تاريخ الخصم' : 'تاريخ التحصيل', value: p.date || printedAt.slice(0, 10), ltr: true },
-      { label: isDisc ? 'النوع' : 'طريقة الدفع', value: isDisc ? 'خصم إداري' : 'نقداً', bold: true },
+      isDisc ? { label: 'النوع', value: 'خصم إداري', bold: true } : null,
       cGroup ? { label: 'المجموعة', value: `مجموعة ${cGroup}` } : null,
       collectorLabel ? { label: isDisc ? 'اعتمد بواسطة' : 'المحصّل', value: collectorLabel } : null,
       isDisc && p.note ? { label: 'سبب الخصم', value: p.note } : null,
@@ -1109,9 +1108,352 @@
     });
   }
 
+  function renderTableReportCanvas({ title = 'كشف التحصيل اليومي', subtitleLines = [], kpis = [], columns = [], rows = [], footerText = '', footerTotal = '', settings, printedAt }) {
+    const plain = (v) => String(v ?? '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const W = 1080;
+    const pad = 38;
+    const innerW = W - pad * 2;
+    const font = "'IBM Plex Sans Arabic','Cairo','Noto Sans Arabic',Tahoma,Arial,sans-serif";
+    const cHead = '#0f2c44';
+    const cInk = '#14222f';
+    const cMuted = '#4d6175';
+    const cLine = '#cbd7e3';
+    const cGold = '#b8892d';
+    const cSoft = '#f5f8fb';
+
+    const cleanCols = (Array.isArray(columns) ? columns : []).map((c) => plain(c));
+    const cleanRows = (Array.isArray(rows) ? rows : []).map((r) => (Array.isArray(r) ? r.map((v) => plain(v)) : []));
+    const cleanSubs = (Array.isArray(subtitleLines) ? subtitleLines : []).map((s) => plain(s)).filter(Boolean);
+    const cleanKpis = (Array.isArray(kpis) ? kpis : []).slice(0, 4);
+    const stamp = printedAt || nowStamp();
+    const stName = stationDisplay(settings);
+
+    const rowH = 42;
+    const tblHeadH = 44;
+    const maxCanvasRows = 85;
+    const shownRows = cleanRows.slice(0, maxCanvasRows);
+    const truncatedCount = Math.max(0, cleanRows.length - shownRows.length);
+
+    let H = pad + 18 + 38 + 34 + cleanSubs.length * 24 + 18;
+    if (cleanKpis.length) H += 88;
+    H += tblHeadH + Math.max(1, shownRows.length) * rowH;
+    if (footerText || footerTotal) H += 48;
+    if (truncatedCount > 0) H += 30;
+    H += 64 + pad;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = Math.ceil(H);
+    const ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, W, canvas.height);
+
+    ctx.strokeStyle = cHead;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(14, 14, W - 28, canvas.height - 28);
+    ctx.strokeStyle = cGold;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(21, 21, W - 42, canvas.height - 42);
+
+    let y = pad + 8;
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = cHead;
+    ctx.font = `800 28px ${font}`;
+    ctx.fillText(stName, W / 2, y + 26, innerW);
+    y += 40;
+
+    ctx.fillStyle = '#0f7653';
+    ctx.font = `800 23px ${font}`;
+    ctx.fillText(plain(title), W / 2, y + 22, innerW);
+    y += 34;
+
+    if (cleanSubs.length) {
+      ctx.fillStyle = cMuted;
+      ctx.font = `600 15px ${font}`;
+      for (const sLine of cleanSubs) {
+        ctx.fillText(sLine, W / 2, y + 18, innerW);
+        y += 24;
+      }
+    }
+
+    y += 8;
+    ctx.strokeStyle = cHead;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(pad, y);
+    ctx.lineTo(W - pad, y);
+    ctx.stroke();
+    y += 14;
+
+    if (cleanKpis.length) {
+      const gap = 12;
+      const bw = (innerW - gap * (cleanKpis.length - 1)) / cleanKpis.length;
+      cleanKpis.forEach((kx, idx) => {
+        const bx = W - pad - bw - idx * (bw + gap);
+        ctx.fillStyle = kx.tone === 'green' ? '#f0fbf6' : cSoft;
+        ctx.fillRect(bx, y, bw, 72);
+        ctx.strokeStyle = kx.tone === 'green' ? '#7ac7a6' : cLine;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(bx, y, bw, 72);
+        ctx.textAlign = 'center';
+        ctx.direction = 'rtl';
+        ctx.fillStyle = cMuted;
+        ctx.font = `600 14px ${font}`;
+        ctx.fillText(plain(kx.label), bx + bw / 2, y + 25, bw - 14);
+        ctx.fillStyle = kx.tone === 'green' ? '#0f7653' : cHead;
+        ctx.font = `800 20px ${font}`;
+        ctx.fillText(plain(kx.value), bx + bw / 2, y + 55, bw - 14);
+      });
+      y += 88;
+    }
+
+    const colCount = Math.max(1, cleanCols.length);
+    const weights = cleanCols.map((c) => {
+      if (c === '#' || c === 'م') return 0.45;
+      if (c.includes('مجموعة')) return 0.7;
+      if (c.includes('المشترك') || c.includes('الاسم')) return 2.1;
+      if (c.includes('رقم السند') || c.includes('المحص')) return 1.15;
+      if (c.includes('التاريخ')) return 1.05;
+      return 1.25;
+    });
+    const wSum = weights.reduce((s, w) => s + w, 0) || colCount;
+    const colWidths = weights.map((w) => (w / wSum) * innerW);
+
+    const tableTop = y;
+    ctx.fillStyle = cHead;
+    ctx.fillRect(pad, y, innerW, tblHeadH);
+    let cx = W - pad;
+    ctx.textAlign = 'right';
+    ctx.direction = 'rtl';
+    ctx.font = `700 15px ${font}`;
+    for (let i = 0; i < colCount; i++) {
+      const cw = colWidths[i];
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(cleanCols[i] || '', cx - 10, y + 27, cw - 16);
+      cx -= cw;
+      if (i < colCount - 1) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(cx, y);
+        ctx.lineTo(cx, y + tblHeadH);
+        ctx.stroke();
+      }
+    }
+    y += tblHeadH;
+
+    if (!shownRows.length) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(pad, y, innerW, rowH);
+      ctx.strokeStyle = cLine;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(pad, y, innerW, rowH);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = cMuted;
+      ctx.font = `600 16px ${font}`;
+      ctx.fillText('لا توجد عمليات تحصيل مسجّلة في هذا التقرير.', W / 2, y + 27, innerW - 24);
+      y += rowH;
+    } else {
+      shownRows.forEach((row, rIdx) => {
+        ctx.fillStyle = rIdx % 2 === 1 ? '#f6f9fc' : '#ffffff';
+        ctx.fillRect(pad, y, innerW, rowH);
+        let rx = W - pad;
+        for (let i = 0; i < colCount; i++) {
+          const cw = colWidths[i];
+          const val = row[i] ?? '—';
+          const isNumericCol = val.includes('ريال') || /^[\d.,+\-—]+$/.test(val);
+          ctx.fillStyle = val.includes('ريال') && cleanCols[i]?.includes('المدفوع') ? '#0f7653' : cInk;
+          ctx.font = `${i === 0 ? '700' : (isNumericCol ? '700' : '600')} 14.5px ${font}`;
+          ctx.textAlign = i === 0 ? 'center' : 'right';
+          const tx = i === 0 ? rx - cw / 2 : rx - 10;
+          ctx.fillText(val, tx, y + 27, cw - 16);
+          rx -= cw;
+          if (i < colCount - 1) {
+            ctx.strokeStyle = '#e0e8f0';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(rx, y);
+            ctx.lineTo(rx, y + rowH);
+            ctx.stroke();
+          }
+        }
+        ctx.strokeStyle = cLine;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(pad, y + rowH);
+        ctx.lineTo(W - pad, y + rowH);
+        ctx.stroke();
+        y += rowH;
+      });
+    }
+
+    ctx.strokeStyle = cHead;
+    ctx.lineWidth = 1.8;
+    ctx.strokeRect(pad, tableTop, innerW, y - tableTop);
+
+    if (footerText || footerTotal) {
+      ctx.fillStyle = '#eaf2f8';
+      ctx.fillRect(pad, y, innerW, 46);
+      ctx.strokeStyle = cHead;
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(pad, y, innerW, 46);
+      ctx.direction = 'rtl';
+      ctx.textAlign = 'right';
+      ctx.fillStyle = cHead;
+      ctx.font = `800 16px ${font}`;
+      ctx.fillText(plain(footerText), W - pad - 14, y + 29, innerW * 0.65);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#0f7653';
+      ctx.font = `900 18px ${font}`;
+      ctx.fillText(plain(footerTotal), pad + 14, y + 29, innerW * 0.32);
+      y += 46;
+    }
+
+    if (truncatedCount > 0) {
+      y += 24;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = cMuted;
+      ctx.font = `600 13.5px ${font}`;
+      ctx.fillText(`ملاحظة: يظهر أول ${shownRows.length} سنداً في المعاينة السريعة (متبقي ${truncatedCount} سند).`, W / 2, y, innerW);
+    }
+
+    y += 24;
+    ctx.strokeStyle = cLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pad, y);
+    ctx.lineTo(W - pad, y);
+    ctx.stroke();
+    y += 24;
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'right';
+    ctx.fillStyle = cMuted;
+    ctx.font = `600 13.5px ${font}`;
+    ctx.fillText(stName, W - pad, y, innerW * 0.55);
+    ctx.textAlign = 'left';
+    ctx.fillText(`طُبع في: ${stamp}`, pad, y, innerW * 0.4);
+
+    return canvas;
+  }
+
+  function asciiBytes(str) {
+    const out = new Uint8Array(str.length);
+    for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xff;
+    return out;
+  }
+
+  function decodeBase64Bytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i) & 0xff;
+    return out;
+  }
+
+  function buildJpegPdfBytes(jpegBytes, imgW, imgH) {
+    const w = Math.max(1, Math.round(Number(imgW) || 760));
+    const h = Math.max(1, Math.round(Number(imgH) || 900));
+    const margin = 16;
+    const drawW = 420;
+    const drawH = Math.round(((h / w) * drawW) * 100) / 100;
+    const pageW = Math.round((drawW + margin * 2) * 100) / 100;
+    const pageH = Math.round((drawH + margin * 2) * 100) / 100;
+
+    const streamStr = `q\n${drawW} 0 0 ${drawH} ${margin} ${margin} cm\n/Im0 Do\nQ\n`;
+    const streamBytes = asciiBytes(streamStr);
+
+    const chunks = [];
+    let offset = 0;
+    const pushBytes = (u8) => {
+      chunks.push(u8);
+      offset += u8.length;
+    };
+    const pushStr = (s) => pushBytes(asciiBytes(s));
+
+    // PDF header with binary comment marker
+    pushBytes(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
+
+    const offsets = [0];
+    offsets[1] = offset;
+    pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+    offsets[2] = offset;
+    pushStr('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
+
+    offsets[3] = offset;
+    pushStr(`3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n`);
+
+    offsets[4] = offset;
+    pushStr(`4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`);
+    pushBytes(jpegBytes);
+    pushStr('\nendstream\nendobj\n');
+
+    offsets[5] = offset;
+    pushStr(`5 0 obj\n<< /Length ${streamBytes.length} >>\nstream\n`);
+    pushBytes(streamBytes);
+    pushStr('endstream\nendobj\n');
+
+    const xrefOffset = offset;
+    let xref = 'xref\n0 6\n0000000000 65535 f \n';
+    for (let i = 1; i <= 5; i++) {
+      xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+    }
+    pushStr(xref);
+    pushStr(`trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
+
+    const totalLen = chunks.reduce((n, c) => n + c.length, 0);
+    const out = new Uint8Array(totalLen);
+    let pos = 0;
+    for (const c of chunks) {
+      out.set(c, pos);
+      pos += c.length;
+    }
+    return out;
+  }
+
+  function uint8ToBase64(bytes) {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function canvasToPdfPackage(canvas, fileName = 'document.pdf') {
+    if (!canvas) return null;
+    const rawName = String(fileName || 'document.pdf').replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'document.pdf';
+    const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+    const b64 = String(dataUrl || '').split(',')[1] || '';
+    if (!b64) return null;
+    const jpegBytes = decodeBase64Bytes(b64);
+    const pdfBytes = buildJpegPdfBytes(jpegBytes, canvas.width, canvas.height);
+    const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+    const base64 = uint8ToBase64(pdfBytes);
+    return { safeName, pdfBytes, blob, base64 };
+  }
+
+  async function canvasToPdfBlob(canvas) {
+    const pkg = canvasToPdfPackage(canvas, 'document.pdf');
+    return pkg ? pkg.blob : null;
+  }
+
+  function triggerBlobDownload(blob, safeName) {
+    const a = document.createElement('a');
+    const u = URL.createObjectURL(blob);
+    a.href = u;
+    a.download = safeName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 2500);
+  }
+
   async function shareOrDownloadCanvas(canvas, fileName, title, captionText = '') {
     if (!canvas) return false;
-    const safeName = String(fileName || 'voucher.png').replace(/[\/:*?"<>|]/g, '_');
+    const safeName = String(fileName || 'voucher.png').replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim();
     const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
     if (!blob) return false;
     try {
@@ -1131,16 +1473,55 @@
       global.showToast?.('تم حفظ صورة البطاقة بنجاح');
       return true;
     }
-    const a = document.createElement('a');
-    const u = URL.createObjectURL(blob);
-    a.href = u;
-    a.download = safeName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(u), 2000);
+    triggerBlobDownload(blob, safeName);
     global.showToast?.('تم حفظ صورة البطاقة (PNG) — يمكنك إرسالها مباشرةً في واتساب');
     return true;
+  }
+
+  async function shareOrDownloadPdf({ canvas, html, fileName, title, captionText = '', downloadFallback = true }) {
+    const rawName = String(fileName || 'document.pdf').replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim();
+    const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+
+    if (global.AndroidApp && typeof global.AndroidApp.sharePdf === 'function' && html) {
+      try {
+        global.AndroidApp.sharePdf(stripToolbarHTML(html), safeName, title || safeName.replace(/\.pdf$/i, ''));
+        return 'shared';
+      } catch {}
+    }
+
+    const pkg = canvasToPdfPackage(canvas, safeName);
+    const pdfBlob = pkg?.blob || null;
+    if (!pdfBlob) return false;
+
+    try {
+      if (typeof File === 'function' && navigator.share && navigator.canShare) {
+        const file = new File([pdfBlob], safeName, { type: 'application/pdf' });
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({
+            title: title || safeName,
+            text: captionText || undefined,
+            files: [file],
+          });
+          return 'shared';
+        }
+      }
+    } catch (err) {
+      if (String(err?.name || '') === 'AbortError') return 'aborted';
+    }
+
+    if (global.AndroidApp && typeof global.AndroidApp.saveFile === 'function') {
+      try {
+        const b64 = pkg?.base64 || '';
+        global.AndroidApp.saveFile(safeName, 'application/pdf', b64);
+        global.showToast?.('تم حفظ ملف PDF الرسمي — يمكنك إرساله في واتساب');
+        return 'downloaded';
+      } catch {}
+    }
+
+    if (!downloadFallback) return 'unsupported';
+    triggerBlobDownload(pdfBlob, safeName);
+    global.showToast?.('تم تنزيل السند الرسمي بصيغة PDF — أرفقه في محادثة واتساب');
+    return 'downloaded';
   }
 
   global.AlmunirPDF = {
@@ -1159,6 +1540,12 @@
     buildTableReportHTML,
     renderInvoiceCardCanvas,
     renderReceiptCardCanvas,
+    renderTableReportCanvas,
+    buildJpegPdfBytes,
+    canvasToPdfPackage,
+    canvasToPdfBlob,
+    triggerBlobDownload,
     shareOrDownloadCanvas,
+    shareOrDownloadPdf,
   };
 })(window);

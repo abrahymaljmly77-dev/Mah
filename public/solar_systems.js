@@ -346,7 +346,7 @@
       existing ? `تعديل القراءة الشهرية — ${sys.name}` : `إدخال القراءة الشهرية — ${sys.name}`,
       `
         <div class="muted" style="margin-bottom:10px">
-          المنظومة: <b style="color:#0f2c44">${escHtml(sys.name)}</b> · الشهر: <b>${escHtml(cycleLabel(cy))} (${escHtml(cy)})</b>
+          المنظومة: <b style="color:var(--title,#0f2c44)">${escHtml(sys.name)}</b> · الشهر: <b>${escHtml(cycleLabel(cy))} (${escHtml(cy)})</b>
           ${prevRec ? ` · تثبيت سابق (${escHtml(prevRec.cycle)}): <b class="num">${fmtKwh(prevRec.reading)}</b>` : ''}
         </div>
         <div class="notice" style="margin-bottom:10px;font-size:12.5px">
@@ -459,7 +459,7 @@
     openModal(
       'فك تثبيت القراءة الشهرية',
       `
-        <div class="notice" style="background:#fef3c7;border-color:#f59e0b;color:#78350f;margin-bottom:10px">
+        <div class="notice is-warn" style="margin-bottom:10px">
           <b>تنبيه حماية:</b> هذه القراءة الشهرية مثبّتة وتُستخدم كمرجع لحساب فوارق الإنتاج اليومية لشهر <b>${escHtml(cycleLabel(rec.cycle))}</b>.
         </div>
         <div class="calc-preview" style="margin-bottom:10px">
@@ -467,7 +467,7 @@
           <div><small>الشهر</small><b class="num">${escHtml(rec.cycle)}</b></div>
           <div><small>القراءة المثبّتة حالياً</small><b class="navy num">${fmtKwh(rec.reading)}</b></div>
         </div>
-        <label style="display:flex;align-items:center;gap:8px;margin:10px 0 14px;font-weight:600;color:#0f2c44">
+        <label style="display:flex;align-items:center;gap:8px;margin:10px 0 14px;font-weight:600;color:var(--title,#0f2c44)">
           <input id="solUnlockConfirmCb" type="checkbox" style="width:auto" onchange="const b=document.getElementById('solUnlockRunBtn');if(b)b.disabled=!this.checked;">
           <span>أؤكد أنني أرغب في فك تثبيت هذه القراءة الشهرية لتعديلها أو حذفها</span>
         </label>
@@ -1081,8 +1081,15 @@
     openPdfOutput(`تقرير المنظومات الشمسية ${cy}`, html, `تقرير-المنظومات-${cy}.html`);
   }
 
-  function exportExcel() {
+  async function exportExcel() {
     if (guardAccess()) return;
+    if (typeof XLSX === 'undefined' && typeof global.ensureXlsxLoaded === 'function') {
+      try {
+        await global.ensureXlsxLoaded();
+      } catch (err) {
+        return appNotice(err?.message || 'تعذر تحميل مكتبة Excel.');
+      }
+    }
     if (typeof XLSX === 'undefined') return appNotice('تعذر تحميل مكتبة Excel.');
     const d = getData();
     const systems = d.solarSystems || [];

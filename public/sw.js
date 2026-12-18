@@ -1,7 +1,8 @@
-const CACHE_NAME = 'almunir-pwa-v42';
+const CACHE_NAME = 'almunir-pwa-v72';
 const CORE_ASSETS = [
   '/',
   '/index.html',
+  '/firebase-config.json',
   '/manifest.webmanifest',
   '/xlsx.full.min.js',
   '/pdf_templates.js',
@@ -24,6 +25,21 @@ const CORE_ASSETS = [
   '/apple-touch-icon.png',
   '/assets/aistudio/______________________________________71027b7b.csv',
 ];
+
+const FIRST_PARTY_SCRIPTS = new Set([
+  '/firebase-config.json',
+  '/manifest.webmanifest',
+  '/pdf_templates.js',
+  '/thermal_printer.js',
+  '/solar_systems.js',
+  '/smart_tools.js',
+  '/owner_reports.js',
+  '/auto_backup.js',
+  '/import_excel.js',
+  '/import_accounts.js',
+  '/cloud_sync.js',
+  '/drive_backup.js',
+]);
 
 function isOfflineNow() {
   return typeof self.navigator !== 'undefined' && self.navigator.onLine === false;
@@ -48,6 +64,14 @@ async function putInCache(key, res) {
     const cache = await caches.open(CACHE_NAME);
     await cache.put(key, res);
   } catch {}
+}
+
+async function matchAnyCache(req, pathFallback) {
+  return (
+    (await caches.match(req, { ignoreVary: true })) ||
+    (await caches.match(req, { ignoreSearch: true, ignoreVary: true })) ||
+    (pathFallback ? await caches.match(pathFallback, { ignoreVary: true }) : undefined)
+  );
 }
 
 self.addEventListener('install', (event) => {
@@ -78,21 +102,51 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+self.addEventListener('message', (event) => {
+  const type = event?.data?.type;
+  if (type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  } else if (type === 'CLEAR_CACHES') {
+    event.waitUntil(
+      caches
+        .keys()
+        .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+        .then(async () => {
+          const cache = await caches.open(CACHE_NAME);
+          await Promise.allSettled(
+            CORE_ASSETS.map((url) =>
+              fetchWithTimeout(new Request(url, { cache: 'reload' }), 6000)
+                .then((res) => (isCacheable(res, false) ? cache.put(url, res) : null))
+                .catch(() => {})
+            )
+          );
+        })
+        .catch(() => {})
+        .finally(() => {
+          try {
+            event.ports?.[0]?.postMessage({ ok: true });
+          } catch {}
+        })
+    );
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
+  const forceFresh = url.searchParams.has('_upd') || req.cache === 'reload' || req.cache === 'no-store';
 
-  // Let direct file downloads and version.json pass straight through to the network
+  // Direct downloads & version manifest always go straight to network
   if (
     url.origin === self.location.origin &&
-    (url.pathname.startsWith('/downloads/') || url.pathname === '/version.json')
+    (url.pathname.startsWith('/downloads/') || url.pathname === '/version.json' || url.pathname === '/sw.js')
   ) {
     return;
   }
 
-  // Dynamic API routes: instant offline response when disconnected, short timeout otherwise
+  // Dynamic API routes: short timeout with offline JSON fallback
   if (url.origin === self.location.origin && url.pathname.startsWith('/api/')) {
     event.respondWith(
       fetchWithTimeout(req, 2500).catch(
@@ -112,60 +166,67 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin navigations: Instant Cache-First + silent background refresh when online
+  // Same-origin navigations: Network-First (fast 2.2s timeout) -> Cache fallback when offline/slow
   if (
     url.origin === self.location.origin &&
-    (req.mode === 'navigate' || req.destination === 'document')
+    (req.mode === 'navigate' || req.destination === 'document' || url.pathname === '/' || url.pathname === '/index.html')
   ) {
     event.respondWith(
       (async () => {
+        if (!isOfflineNow()) {
+          try {
+            const netReq = new Request('/index.html', { cache: 'no-store' });
+            const res = await fetchWithTimeout(netReq, forceFresh ? 5500 : 2200);
+            if (isCacheable(res, false)) {
+              await putInCache('/index.html', res.clone());
+              await putInCache('/', res.clone());
+              return res;
+            }
+          } catch {}
+        }
+
         const cached =
           (await caches.match(req, { ignoreSearch: true, ignoreVary: true })) ||
           (await caches.match('/index.html', { ignoreVary: true })) ||
           (await caches.match('/', { ignoreVary: true }));
 
-        if (cached) {
-          if (!isOfflineNow()) {
-            event.waitUntil(
-              fetchWithTimeout(new Request('/index.html', { cache: 'no-cache' }), 4500)
-                .then((res) => {
-                  if (isCacheable(res, false)) {
-                    putInCache('/index.html', res.clone());
-                    putInCache('/', res.clone());
-                  }
-                })
-                .catch(() => {})
-            );
-          }
-          return cached;
-        }
+        if (cached) return cached;
 
-        try {
-          const res = await fetchWithTimeout(req, 6000);
-          if (isCacheable(res, false)) {
-            putInCache('/index.html', res.clone());
-            putInCache('/', res.clone());
-          }
-          return res;
-        } catch {
-          return new Response(
-            '<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>المنير</title><body style="font-family:sans-serif;text-align:center;padding:40px;background:#0f2c44;color:#fff"><h2>المنير</h2><p>افتح التطبيق مرة واحدة مع توفر الإنترنت لحفظه على الجهاز والعمل به دائماً بدون نت.</p><button onclick="location.reload()" style="padding:10px 20px;border-radius:8px;border:0;background:#0f7653;color:#fff;font-weight:700">إعادة المحاولة</button></body></html>',
-            { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
-          );
-        }
+        return new Response(
+          '<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>المنير</title><body style="font-family:sans-serif;text-align:center;padding:40px;background:#0c263b;color:#fff"><h2>المنير</h2><p>افتح التطبيق مرة واحدة مع توفر الإنترنت لحفظه على الجهاز والعمل به دائماً بدون نت.</p><button onclick="location.reload()" style="padding:10px 20px;border-radius:8px;border:0;background:#0c7552;color:#fff;font-weight:700">إعادة المحاولة</button></body></html>',
+          { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+        );
       })()
     );
     return;
   }
 
-  // Same-origin static assets (including vendored Firebase SDK): Instant Cache-First
+  // First-party app scripts & configs: Network-First so app updates apply immediately without stale JS
+  if (url.origin === self.location.origin && (FIRST_PARTY_SCRIPTS.has(url.pathname) || forceFresh)) {
+    event.respondWith(
+      (async () => {
+        if (!isOfflineNow()) {
+          try {
+            const freshReq = new Request(url.pathname, { cache: 'no-store' });
+            const res = await fetchWithTimeout(freshReq, forceFresh ? 5500 : 2200);
+            if (isCacheable(res, false)) {
+              await putInCache(url.pathname, res.clone());
+              return res;
+            }
+          } catch {}
+        }
+        const cached = await matchAnyCache(req, url.pathname);
+        return cached || new Response('', { status: 504 });
+      })()
+    );
+    return;
+  }
+
+  // Heavy static vendor/binary assets (Firebase vendor, XLSX, icons): Instant Cache-First + silent revalidate
   if (url.origin === self.location.origin) {
     event.respondWith(
       (async () => {
-        const cached =
-          (await caches.match(req, { ignoreVary: true })) ||
-          (await caches.match(req, { ignoreSearch: true, ignoreVary: true })) ||
-          (await caches.match(url.pathname, { ignoreVary: true }));
+        const cached = await matchAnyCache(req, url.pathname);
 
         if (cached) {
           if (!isOfflineNow()) {

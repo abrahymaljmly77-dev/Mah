@@ -113,6 +113,9 @@ async function processImportedAccountFile(file) {
     }
 
     // CSV / XLSX / XLS
+    if (!window.XLSX && typeof window.ensureXlsxLoaded === 'function') {
+      await window.ensureXlsxLoaded();
+    }
     if (!window.XLSX) {
       throw new Error('لم يتم تحميل قارئ الجداول (Excel/CSV)');
     }
@@ -447,7 +450,7 @@ function promptMergeNormalizedLedger(entries, sourceName, extraSubtitle = '') {
        <div><b>إجمالي «له / دائن»:</b> <span class="green">${money(fromCents(creditCents))}</span> | <b>إجمالي «عليه / مدين»:</b> <span class="red">${money(fromCents(debitCents))}</span></div>
        <div class="muted" style="margin-top:4px">سيتم دمج الحسابات والحركات مع الدفتر الحالي دون حذف أي بيانات سابقة، مع منع تكرار الحركات المستوردة مسبقاً.</div>
      </div>
-     <div class="tablewrap" style="max-height:220px;overflow:auto;margin-bottom:12px">
+     <div class="tablewrap ruled-table" style="max-height:220px;overflow:auto;margin-bottom:12px">
        <table>
          <thead><tr><th>التاريخ</th><th>الحساب</th><th>النوع</th><th>المبلغ</th></tr></thead>
          <tbody>${previewRows}</tbody>

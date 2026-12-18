@@ -37,7 +37,7 @@ function setStatusMsg(text, isError = false) {
   const el = $('googleBackupMsg');
   if (!el) return;
   el.textContent = text || '';
-  el.style.color = isError ? '#bd3b32' : '#425466';
+  el.style.color = isError ? 'var(--red,#bd3b32)' : 'var(--muted,#425466)';
 }
 
 function clearAuthFallback() {
@@ -125,19 +125,19 @@ function renderDriveUI() {
     if (connected) {
       const label = currentUser.email || currentUser.displayName || 'متصل';
       pill.textContent = `Google Drive: متصل (${label})`;
-      pill.style.background = '#dff5eb';
-      pill.style.color = '#146c43';
+      pill.style.background = 'transparent';
+      pill.style.color = 'var(--green,#146c43)';
     } else if (currentUser) {
       const label = currentUser.email || currentUser.displayName || '';
       pill.textContent = label
         ? `Google Drive: اضغط لتفعيل الجلسة (${label})`
         : 'Google Drive: اضغط لتفعيل الجلسة';
-      pill.style.background = '#fff2d5';
-      pill.style.color = '#8a641b';
+      pill.style.background = 'transparent';
+      pill.style.color = 'var(--amber,#8a641b)';
     } else {
       pill.textContent = 'Google Drive: غير متصل';
-      pill.style.background = '#fff2d5';
-      pill.style.color = '#8a641b';
+      pill.style.background = 'transparent';
+      pill.style.color = 'var(--amber,#8a641b)';
     }
   }
 

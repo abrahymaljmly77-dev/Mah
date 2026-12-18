@@ -61,7 +61,7 @@ const dirtyDozenChecks: Array<[string, RegExp]> = [
   ['10. Forged timestamps blocked via request.time', /incoming\(\)\.updatedAt == request\.time/],
   ['11. Atomic invite acceptance + terminal lock', /existing\(\)\.status == 'pending'[\s\S]*incoming\(\)\.status == 'accepted'[\s\S]*existsAfter/],
   ['12. Master Gate membership revocation check', /exists\(\/databases\/\$\(database\)\/documents\/stations\/\$\(stationId\)\/members\/\$\(request\.auth\.uid\)\)/],
-  ['13. Collector restricted customer update fields', /isStationCollector\(stationId\)[\s\S]*hasOnly\(\[\s*'previousRead', 'currentRead', 'meter', 'balance', 'updatedAt', 'updatedBy'\s*\]\)/],
+  ['13. Collector restricted customer update fields', /isStationCollector\(stationId\)[\s\S]*hasOnly\(\[\s*'previousRead', 'currentRead', 'meter', 'balance', 'phone', 'updatedAt', 'updatedBy'\s*\]\)/],
   ['14. Collector isolated to own payments', /isStationCollector\(stationId\) && resource\.data\.updatedBy == request\.auth\.uid/],
   ['15. Activity audit log strictly append-only & immutable', /match \/activity\/\{logId\}[\s\S]*allow update, delete: if false;/],
   ['16. Solar systems restricted to full members', /match \/solarSystems\/\{systemId\}[\s\S]*isStationFullMember\(stationId\)/],
@@ -74,9 +74,14 @@ const dirtyDozenChecks: Array<[string, RegExp]> = [
   ['23. Customer group code restricted to empty or 1-4', /function isValidGroupCode\(v\)[\s\S]*v in \['', '1', '2', '3', '4'\]/],
   ['24. Collector customer updates enforced to assignedGroup when set', /isStationCollector\(stationId\)[\s\S]*memberAssignedGroup\(stationId\) == '' \|\| existing\(\)\.get\('group', ''\) == memberAssignedGroup\(stationId\)/],
   ['25. Invite acceptance preserves admin-set assignedGroup and collectorCode', /incoming\(\)\.get\('assignedGroup', ''\) == get\([\s\S]*incoming\(\)\.get\('collectorCode', ''\) == get\(/],
+  ['26. Station status restricted to active or suspended and owner-only toggle', /'status' in incoming\(\)[\s\S]*incoming\(\)\.status in \['active', 'suspended'\]/],
+  ['27. Disabled members blocked from Master Gate and cannot self-reactivate', /memberDoc\(stationId\)\.get\('status', 'active'\) == 'active'[\s\S]*incoming\(\)\.get\('status', 'active'\) == existing\(\)\.get\('status', 'active'\)/],
+  ['28. Co-admin role switching strictly bounded to collector/editor (cannot escalate to admin/owner)', /existing\(\)\.role in \['collector', 'editor'\][\s\S]*incoming\(\)\.role in \['collector', 'editor'\]/],
+  ['29. Activity audit log readable by full members (including Accountant) while remaining strictly append-only', /match \/activity\/\{logId\}[\s\S]*allow get: if isValidId\(stationId\) && isValidId\(logId\) && isStationFullMember\(stationId\);[\s\S]*allow list: if isValidId\(stationId\) && isStationFullMember\(stationId\) && resource\.data\.stationId == stationId;[\s\S]*allow update, delete: if false;/],
+  ['30. Subscriber status (active/suspended) restricted to full members (owner/admin/editor) and blocked for collectors', /function isValidCustomer[\s\S]*'status' in data[\s\S]*data\.status in \['active', 'suspended'\][\s\S]*match \/customers\/\{customerId\}[\s\S]*isStationFullMember\(stationId\)[\s\S]*'group', 'status'[\s\S]*isStationCollector\(stationId\)[\s\S]*hasOnly\(\[\s*'previousRead', 'currentRead', 'meter', 'balance', 'phone', 'updatedAt', 'updatedBy'\s*\]\)/],
 ];
 for (const [label, pattern] of dirtyDozenChecks) {
   assert(pattern.test(rules), `Failed Dirty Dozen guard: ${label}`);
 }
 
-console.log('All 25 structural Firestore security assertions passed.');
+console.log(`All ${dirtyDozenChecks.length} structural Firestore security assertions passed.`);
