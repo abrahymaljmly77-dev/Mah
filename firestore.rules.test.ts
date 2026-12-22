@@ -29,6 +29,7 @@ const expectedSegments = [
   'match /payments/{paymentId}',
   'match /accounts/{accountId}',
   'match /ledger/{entryId}',
+  'match /currencies/{currencyId}',
   'match /energy/{recordId}',
   'match /activity/{logId}',
   'match /solarSystems/{systemId}',
@@ -37,7 +38,7 @@ const expectedSegments = [
 for (const seg of expectedSegments) {
   assert(rules.includes(seg), `Missing rule block: ${seg}`);
 }
-assert(Object.keys(blueprint.firestore).length === 14, 'Expected 14 blueprint Firestore paths');
+assert(Object.keys(blueprint.firestore).length === 15, 'Expected 15 blueprint Firestore paths');
 
 // 3. No blanket unauthenticated or bare isSignedIn() reads/writes
 assert(!/allow\s+(read|write|get|list)\s*:\s*if\s+true\s*;/.test(rules), 'Forbidden allow: if true');
@@ -63,7 +64,7 @@ const dirtyDozenChecks: Array<[string, RegExp]> = [
   ['12. Master Gate membership revocation check', /exists\(\/databases\/\$\(database\)\/documents\/stations\/\$\(stationId\)\/members\/\$\(request\.auth\.uid\)\)/],
   ['13. Collector restricted customer update fields', /isStationCollector\(stationId\)[\s\S]*hasOnly\(\[\s*'previousRead', 'currentRead', 'meter', 'balance', 'phone', 'updatedAt', 'updatedBy'\s*\]\)/],
   ['14. Collector isolated to own payments', /isStationCollector\(stationId\) && resource\.data\.updatedBy == request\.auth\.uid/],
-  ['15. Activity audit log strictly append-only & immutable', /match \/activity\/\{logId\}[\s\S]*allow update, delete: if false;/],
+  ['15. Activity audit log denies edits and restricts deletion to station admin/owner', /match \/activity\/\{logId\}[\s\S]*allow update: if false;[\s\S]*allow delete: if isValidId\(stationId\) && isValidId\(logId\) && \(isStationAdmin\(stationId\) \|\| isBootstrappedAdmin\(\)\);/],
   ['16. Solar systems restricted to full members', /match \/solarSystems\/\{systemId\}[\s\S]*isStationFullMember\(stationId\)/],
   ['17. Locked solar monthly readings cannot be deleted directly', /match \/solarReadings\/\{readingId\}[\s\S]*existing\(\)\.locked == false;/],
   ['18. Collector cannot self-leave or delete station membership', /match \/members\/\{memberUid\}[\s\S]*existing\(\)\.role in \['admin', 'editor'\]/],
@@ -77,7 +78,7 @@ const dirtyDozenChecks: Array<[string, RegExp]> = [
   ['26. Station status restricted to active or suspended and owner-only toggle', /'status' in incoming\(\)[\s\S]*incoming\(\)\.status in \['active', 'suspended'\]/],
   ['27. Disabled members blocked from Master Gate and cannot self-reactivate', /memberDoc\(stationId\)\.get\('status', 'active'\) == 'active'[\s\S]*incoming\(\)\.get\('status', 'active'\) == existing\(\)\.get\('status', 'active'\)/],
   ['28. Co-admin role switching strictly bounded to collector/editor (cannot escalate to admin/owner)', /existing\(\)\.role in \['collector', 'editor'\][\s\S]*incoming\(\)\.role in \['collector', 'editor'\]/],
-  ['29. Activity audit log readable by full members (including Accountant) while remaining strictly append-only', /match \/activity\/\{logId\}[\s\S]*allow get: if isValidId\(stationId\) && isValidId\(logId\) && isStationFullMember\(stationId\);[\s\S]*allow list: if isValidId\(stationId\) && isStationFullMember\(stationId\) && resource\.data\.stationId == stationId;[\s\S]*allow update, delete: if false;/],
+  ['29. Activity audit log readable by full members (including Accountant), immutable on update, and deletable only by owner/admin', /match \/activity\/\{logId\}[\s\S]*allow get: if isValidId\(stationId\) && isValidId\(logId\) && isStationFullMember\(stationId\);[\s\S]*allow list: if isValidId\(stationId\) && isStationFullMember\(stationId\) && resource\.data\.stationId == stationId;[\s\S]*allow update: if false;[\s\S]*allow delete: if isValidId\(stationId\) && isValidId\(logId\) && \(isStationAdmin\(stationId\) \|\| isBootstrappedAdmin\(\)\);/],
   ['30. Subscriber status (active/suspended) restricted to full members (owner/admin/editor) and blocked for collectors', /function isValidCustomer[\s\S]*'status' in data[\s\S]*data\.status in \['active', 'suspended'\][\s\S]*match \/customers\/\{customerId\}[\s\S]*isStationFullMember\(stationId\)[\s\S]*'group', 'status'[\s\S]*isStationCollector\(stationId\)[\s\S]*hasOnly\(\[\s*'previousRead', 'currentRead', 'meter', 'balance', 'phone', 'updatedAt', 'updatedBy'\s*\]\)/],
 ];
 for (const [label, pattern] of dirtyDozenChecks) {

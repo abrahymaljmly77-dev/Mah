@@ -1,4 +1,4 @@
-const CACHE_NAME = 'almunir-pwa-v72';
+const CACHE_NAME = 'almunir-pwa-v81';
 const CORE_ASSETS = [
   '/',
   '/index.html',
@@ -13,6 +13,7 @@ const CORE_ASSETS = [
   '/auto_backup.js',
   '/import_excel.js',
   '/import_accounts.js',
+  '/accounting_pro.js',
   '/cloud_sync.js',
   '/drive_backup.js',
   '/vendor/firebase/firebase-app.js',
@@ -37,6 +38,7 @@ const FIRST_PARTY_SCRIPTS = new Set([
   '/auto_backup.js',
   '/import_excel.js',
   '/import_accounts.js',
+  '/accounting_pro.js',
   '/cloud_sync.js',
   '/drive_backup.js',
 ]);

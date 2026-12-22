@@ -2,14 +2,6 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import makeWASocket, {
-  Browsers,
-  DisconnectReason,
-  fetchLatestBaileysVersion,
-  useMultiFileAuthState,
-} from '@whiskeysockets/baileys';
-import QRCode from 'qrcode';
-import pino from 'pino';
 import { DatabaseSync } from 'node:sqlite';
 import zlib from 'node:zlib';
 
@@ -23,7 +15,6 @@ const HOST = '0.0.0.0';
 const publicDir = path.join(__dirname, 'public');
 const firebaseConfigPath = path.join(__dirname, 'firebase-applet-config.json');
 const versionJsonPath = path.join(publicDir, 'version.json');
-const waAuthDir = path.join('/tmp', 'almunir-wa-auth');
 const DEFAULT_PUBLIC_ORIGIN = 'https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app';
 const bundleMemoryCache = new Map();
 
@@ -32,11 +23,11 @@ function readVersionManifest() {
     return JSON.parse(fs.readFileSync(versionJsonPath, 'utf8'));
   } catch {
     return {
-      version: '2.15.35',
-      build: 72,
+      version: '2.15.37',
+      build: 74,
       releasedAt: new Date().toISOString().slice(0, 10),
       updateUrl: `${DEFAULT_PUBLIC_ORIGIN}/?station=almunir_main`,
-      notes: 'تحديث شامل لواجهة البطاقات والأزرار وتحسين سرعة الطباعة الحرارية وتوحيد أسماء ملفات المشاركة PDF.',
+      notes: 'إعادة تصميم تفاصيل بطاقة القراءة بتنسيق فاتورة PDF عصرية ومنظمة.',
     };
   }
 }
@@ -117,6 +108,7 @@ function buildSingleFileAppHtml(publicBaseUrl) {
     'auto_backup.js',
     'import_excel.js',
     'import_accounts.js',
+    'accounting_pro.js',
   ];
   const extraClassicScripts = [];
   for (const file of classicScripts) {
@@ -190,7 +182,7 @@ iframe{border:0;width:100%;height:100vh;display:block;background:#eff3f7}
 </style>
 </head>
 <body>
-<iframe src="${appUrl}" allow="clipboard-read; clipboard-write; bluetooth" allowfullscreen loading="eager" referrerpolicy="no-referrer-when-downgrade"></iframe>
+<iframe src="${appUrl}" allow="clipboard-read; clipboard-write" allowfullscreen loading="eager" referrerpolicy="no-referrer-when-downgrade"></iframe>
 <div class="bar"><a href="${appUrl}" target="_blank" rel="noopener noreferrer">فتح في نافذة مستقلة</a></div>
 </body>
 </html>`;
@@ -412,7 +404,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '15mb' }));
 
 // Dynamic version manifest and live bundle downloads
 app.get('/version.json', (req, res) => {
@@ -512,146 +504,6 @@ app.get('/downloads/AlMunir-GoogleHosting.zip', (req, res) => {
   }
 });
 
-// WhatsApp Linked Devices (Baileys) session state
-let waSock = null;
-let waState = 'disconnected'; // 'disconnected' | 'connecting' | 'qr' | 'connected'
-let waQrDataUrl = null;
-let waUser = null;
-let waLastError = '';
-let waManualDisconnect = false;
-let waConnectLock = false;
-let waBatchBusy = false;
-
-function isCloudApiConfigured() {
-  return Boolean(
-    process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID
-  );
-}
-
-function getWhatsAppStatusPayload() {
-  const cloudApiConfigured = isCloudApiConfigured();
-  const qrConnected = waState === 'connected' && Boolean(waSock);
-  return {
-    configured: cloudApiConfigured || qrConnected,
-    cloudApiConfigured,
-    qrConnected,
-    mode: cloudApiConfigured ? 'cloud' : qrConnected ? 'qr' : 'none',
-    waState,
-    qrDataUrl: waState === 'qr' ? waQrDataUrl : null,
-    waUser,
-    lastError: waLastError,
-  };
-}
-
-async function connectWhatsAppSocket() {
-  if (waConnectLock) return;
-  if (waState === 'connected' && waSock) return;
-
-  waConnectLock = true;
-  waManualDisconnect = false;
-  waLastError = '';
-  if (waState !== 'qr') {
-    waState = 'connecting';
-  }
-
-  try {
-    fs.mkdirSync(waAuthDir, { recursive: true });
-    const { state, saveCreds } = await useMultiFileAuthState(waAuthDir);
-    const { version } = await fetchLatestBaileysVersion();
-
-    if (waSock) {
-      try {
-        waSock.end(undefined);
-      } catch {}
-      waSock = null;
-    }
-
-    const sock = makeWASocket({
-      version,
-      auth: state,
-      logger: pino({ level: 'silent' }),
-      browser: Browsers.ubuntu('Chrome'),
-      markOnlineOnConnect: false,
-      printQRInTerminal: false,
-    });
-    waSock = sock;
-
-    sock.ev.on('creds.update', saveCreds);
-
-    sock.ev.on('connection.update', async (update) => {
-      if (waSock !== sock) return;
-      const { connection, lastDisconnect, qr } = update;
-
-      if (qr) {
-        try {
-          waQrDataUrl = await QRCode.toDataURL(qr, { width: 260, margin: 2 });
-          waState = 'qr';
-          waLastError = '';
-        } catch (err) {
-          waLastError = 'تعذر إنشاء رمز QR';
-        }
-      }
-
-      if (connection === 'open') {
-        waState = 'connected';
-        waQrDataUrl = null;
-        waLastError = '';
-        waUser = sock.user
-          ? {
-              id: sock.user.id || '',
-              name: sock.user.name || '',
-            }
-          : null;
-      }
-
-      if (connection === 'close') {
-        const statusCode = lastDisconnect?.error?.output?.statusCode;
-        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
-        waSock = null;
-        waQrDataUrl = null;
-
-        if (waManualDisconnect || isLoggedOut) {
-          waState = 'disconnected';
-          waUser = null;
-          if (isLoggedOut) {
-            fs.rmSync(waAuthDir, { recursive: true, force: true });
-            waLastError = 'تم تسجيل الخروج من الواتساب على الهاتف';
-          }
-        } else if (
-          statusCode === DisconnectReason.restartRequired ||
-          statusCode === 515 ||
-          statusCode === 408 ||
-          statusCode === 428 ||
-          statusCode === 503
-        ) {
-          waState = 'connecting';
-          setTimeout(() => {
-            if (!waManualDisconnect) {
-              connectWhatsAppSocket().catch(() => {});
-            }
-          }, 1200);
-        } else {
-          waState = 'disconnected';
-          waUser = null;
-          waLastError =
-            lastDisconnect?.error?.message || 'انقطع الاتصال بواتساب';
-        }
-      }
-    });
-  } catch (err) {
-    waState = 'disconnected';
-    waQrDataUrl = null;
-    waLastError = err?.message || 'تعذر بدء اتصال واتساب';
-  } finally {
-    waConnectLock = false;
-  }
-}
-
-// Auto-resume existing Linked Device session if present
-if (fs.existsSync(path.join(waAuthDir, 'creds.json'))) {
-  connectWhatsAppSocket().catch(() => {});
-}
-
 app.get('/api/firebase-config', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
@@ -662,283 +514,6 @@ app.get('/api/firebase-config', (_req, res) => {
   }
 });
 
-app.get('/api/whatsapp/status', (_req, res) => {
-  res.json(getWhatsAppStatusPayload());
-});
-
-app.post('/api/whatsapp/qr/connect', async (_req, res) => {
-  if (waState === 'disconnected') {
-    await connectWhatsAppSocket();
-  }
-  const deadline = Date.now() + 6000;
-  while (
-    Date.now() < deadline &&
-    waState === 'connecting' &&
-    !waQrDataUrl &&
-    !waLastError
-  ) {
-    await new Promise((r) => setTimeout(r, 250));
-  }
-  res.json(getWhatsAppStatusPayload());
-});
-
-app.post('/api/whatsapp/qr/disconnect', async (_req, res) => {
-  waManualDisconnect = true;
-  if (waSock) {
-    try {
-      await waSock.logout();
-    } catch {}
-    try {
-      waSock.end(undefined);
-    } catch {}
-    waSock = null;
-  }
-  fs.rmSync(waAuthDir, { recursive: true, force: true });
-  waState = 'disconnected';
-  waQrDataUrl = null;
-  waUser = null;
-  waLastError = '';
-  res.json(getWhatsAppStatusPayload());
-});
-
-app.post('/api/whatsapp/send-batch', async (req, res) => {
-  const cloudApiConfigured = isCloudApiConfigured();
-  const qrConnected = waState === 'connected' && Boolean(waSock);
-
-  if (!cloudApiConfigured && !qrConnected) {
-    return res.status(503).json({
-      error: 'يرجى ربط الواتساب برمز QR أولاً أو ضبط WhatsApp Business API على الخادم.',
-      configured: false,
-    });
-  }
-
-  if (waBatchBusy) {
-    return res.status(409).json({
-      error: 'توجد دفعة رسائل قيد الإرسال حالياً. يرجى الانتظار حتى تكتمل.',
-    });
-  }
-
-  const items = req.body?.messages;
-  if (!Array.isArray(items) || items.length === 0 || items.length > 500) {
-    return res.status(400).json({ error: 'قائمة الرسائل غير صالحة (مطلوب من 1 إلى 500 رسالة).' });
-  }
-
-  waBatchBusy = true;
-  const results = [];
-  try {
-
-  if (cloudApiConfigured) {
-    const token = process.env.WHATSAPP_ACCESS_TOKEN;
-    const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
-    const templateName = process.env.WHATSAPP_TEMPLATE_NAME || '';
-    const templateLang = process.env.WHATSAPP_TEMPLATE_LANG || 'ar';
-    const endpoint = `https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/messages`;
-
-    for (const item of items) {
-      const to = String(item?.to || '').replace(/\D/g, '');
-      const body = String(item?.body || '').trim().slice(0, 4096);
-      const name = String(item?.name || '').trim();
-      const debt = String(item?.debt || '').trim();
-      const station = String(item?.station || '').trim();
-
-      if (to.length < 7 || to.length > 15 || !body) {
-        results.push({
-          id: item?.id ?? null,
-          name,
-          to,
-          ok: false,
-          error: 'رقم الهاتف أو نص الرسالة غير صالح',
-        });
-        continue;
-      }
-
-      const payload = templateName
-        ? {
-            messaging_product: 'whatsapp',
-            to,
-            type: 'template',
-            template: {
-              name: templateName,
-              language: { code: templateLang },
-              components: [
-                {
-                  type: 'body',
-                  parameters: [
-                    { type: 'text', text: name || 'المشترك' },
-                    { type: 'text', text: debt || '0' },
-                    { type: 'text', text: station || 'المنير' },
-                  ],
-                },
-              ],
-            },
-          }
-        : {
-            messaging_product: 'whatsapp',
-            recipient_type: 'individual',
-            to,
-            type: 'text',
-            text: { preview_url: false, body },
-          };
-
-      try {
-        const apiRes = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(payload),
-        });
-        const data = await apiRes.json().catch(() => ({}));
-        if (!apiRes.ok) {
-          results.push({
-            id: item?.id ?? null,
-            name,
-            to,
-            ok: false,
-            error: data?.error?.message || `HTTP ${apiRes.status}`,
-          });
-        } else {
-          results.push({
-            id: item?.id ?? null,
-            name,
-            to,
-            ok: true,
-            messageId: data?.messages?.[0]?.id || null,
-          });
-        }
-      } catch (err) {
-        results.push({
-          id: item?.id ?? null,
-          name,
-          to,
-          ok: false,
-          error: 'تعذر الاتصال بخدمة واتساب',
-        });
-      }
-
-      if (items.length > 1) {
-        await new Promise((r) => setTimeout(r, 120));
-      }
-    }
-  } else {
-    // Send via Linked WhatsApp Device (Baileys)
-    for (const item of items) {
-      const to = String(item?.to || '').replace(/\D/g, '');
-      const body = String(item?.body || '').trim().slice(0, 4096);
-      const name = String(item?.name || '').trim();
-
-      if (to.length < 7 || to.length > 15 || !body) {
-        results.push({
-          id: item?.id ?? null,
-          name,
-          to,
-          ok: false,
-          error: 'رقم الهاتف أو نص الرسالة غير صالح',
-        });
-        continue;
-      }
-
-      if (waState !== 'connected' || !waSock) {
-        results.push({
-          id: item?.id ?? null,
-          name,
-          to,
-          ok: false,
-          error: 'انقطع اتصال الواتساب بالخادم',
-        });
-        continue;
-      }
-
-      try {
-        let jid = `${to}@s.whatsapp.net`;
-        const check = await waSock.onWhatsApp(to).catch(() => null);
-        if (Array.isArray(check) && check.length > 0) {
-          if (!check[0].exists) {
-            results.push({
-              id: item?.id ?? null,
-              name,
-              to,
-              ok: false,
-              error: 'الرقم غير مسجل على واتساب',
-            });
-            continue;
-          }
-          if (check[0].jid) {
-            jid = check[0].jid;
-          }
-        }
-        const sentMsg = await waSock.sendMessage(jid, { text: body });
-        results.push({
-          id: item?.id ?? null,
-          name,
-          to,
-          ok: true,
-          messageId: sentMsg?.key?.id || null,
-        });
-      } catch (err) {
-        results.push({
-          id: item?.id ?? null,
-          name,
-          to,
-          ok: false,
-          error: err?.message || 'تعذر إرسال الرسالة',
-        });
-      }
-
-      if (items.length > 1) {
-        await new Promise((r) => setTimeout(r, 1200));
-      }
-    }
-  }
-
-  const sent = results.filter((r) => r.ok).length;
-  res.json({ sent, failed: results.length - sent, results });
-  } finally {
-    waBatchBusy = false;
-  }
-});
-
-app.post('/api/whatsapp/send-pdf', async (req, res) => {
-  if (waState !== 'connected' || !waSock) {
-    return res.status(503).json({ ok: false, configured: false, error: 'واتساب غير متصل بالخادم' });
-  }
-  const to = String(req.body?.to || '').replace(/\D/g, '');
-  const b64 = String(req.body?.pdfBase64 || '').trim();
-  const caption = String(req.body?.caption || '').trim().slice(0, 2000);
-  const rawName = String(req.body?.fileName || 'document.pdf').replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'document.pdf';
-  const fileName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
-
-  if (to.length < 7 || to.length > 15 || !b64 || b64.length > 20 * 1024 * 1024) {
-    return res.status(400).json({ ok: false, error: 'بيانات الإرسال غير صالحة' });
-  }
-
-  try {
-    const pdfBuf = Buffer.from(b64, 'base64');
-    if (!pdfBuf.length) {
-      return res.status(400).json({ ok: false, error: 'ملف PDF فارغ' });
-    }
-    let jid = `${to}@s.whatsapp.net`;
-    const check = await waSock.onWhatsApp(to).catch(() => null);
-    if (Array.isArray(check) && check.length > 0) {
-      if (!check[0].exists) {
-        return res.status(404).json({ ok: false, error: 'الرقم غير مسجل على واتساب' });
-      }
-      if (check[0].jid) {
-        jid = check[0].jid;
-      }
-    }
-    const sentMsg = await waSock.sendMessage(jid, {
-      document: pdfBuf,
-      mimetype: 'application/pdf',
-      fileName,
-      caption: caption || undefined,
-    });
-    return res.json({ ok: true, sentDirect: true, messageId: sentMsg?.key?.id || null });
-  } catch (err) {
-    return res.status(502).json({ ok: false, error: err?.message || 'تعذر إرسال ملف PDF عبر واتساب' });
-  }
-});
 
 app.post(
   '/api/accounts/parse-sqlite',

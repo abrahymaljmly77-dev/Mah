@@ -2,7 +2,7 @@
 
 ## 1. Data Invariants & Master Source of Truth
 - **Default Deny**: Every path not explicitly allowed is denied (`match /{document=**} { allow read, write: if false; }`).
-- **Master Source of Truth**: `/stations/{stationId}/members/{memberUid}` governs all station subcollection permissions. Revoking a member deletes their `members/{uid}` document and immediately terminates access to `/stations/{stationId}` and every subcollection (`customers`, `bills`, `payments`, `accounts`, `ledger`, `energy`, `invites`).
+- **Master Source of Truth**: `/stations/{stationId}/members/{memberUid}` governs all station subcollection permissions. Revoking a member deletes their `members/{uid}` document and immediately terminates access to `/stations/{stationId}` and every subcollection (`customers`, `bills`, `payments`, `accounts`, `ledger`, `currencies`, `energy`, `invites`).
 - **Verified Identity**: All writes and email-matched invite reads require `request.auth != null` and `request.auth.token.email_verified == true`.
 - **Bootstrapped Primary Admin**: `abrahymaljmly77@gmail.com` (verified email only) is bootstrapped as system admin for `/stations/almunir_main` bootstrapping and recovery.
 - **No Unauthenticated or Blanket Reads**: No collection allows `if true` or bare `if isSignedIn()` reads.

@@ -153,7 +153,10 @@
   }
 
   function normSearch(s) {
-    return String(s ?? '')
+    if (!s) return '';
+    const str = String(s);
+    if (!str.trim()) return '';
+    return str
       .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
       .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0))
       .replace(/[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]/g, '')
@@ -169,18 +172,42 @@
   }
 
   function normalizeSmartDigitsAndUnits(str) {
-    return String(str ?? '')
+    if (!str) return '';
+    return String(str)
       .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
       .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0))
       .replace(/(\d)[,٬]+(?=\d)/g, '$1')
       .replace(/(\d+(?:\.\d+)?)\s*(?:k|الف|الاف|ألف|آلاف)(?=\s|$|[+\-.:]|ريال)/gi, (_, n) => String(Number(n) * 1000));
   }
 
+  const _smartQueryCache = new Map();
+  function clearSmartQueryCache() {
+    _smartQueryCache.clear();
+  }
+
   function parseSmartMeterQuery(rawQuery) {
-    const pre = normalizeSmartDigitsAndUnits(rawQuery);
+    if (rawQuery && typeof rawQuery === 'object' && Array.isArray(rawQuery.amountFilters)) {
+      return rawQuery;
+    }
+    const rawKey = String(rawQuery ?? '').trim();
+    if (!rawKey) {
+      return { qNorm: '', amountFilters: [], statusFilters: [], textTokens: [], highlightQuery: '' };
+    }
+    const cached = _smartQueryCache.get(rawKey);
+    if (cached) return cached;
+
+    const pre = normalizeSmartDigitsAndUnits(rawKey);
     let q = normSearch(pre);
     const amountFilters = [];
-    if (!q) return { qNorm: '', amountFilters, textTokens: [], highlightQuery: '' };
+    if (!q) {
+      const emptyRes = { qNorm: '', amountFilters, statusFilters: [], textTokens: [], highlightQuery: '' };
+      if (_smartQueryCache.size > 48) {
+        const firstKey = _smartQueryCache.keys().next().value;
+        _smartQueryCache.delete(firstKey);
+      }
+      _smartQueryCache.set(rawKey, emptyRes);
+      return emptyRes;
+    }
 
     const consume = (re, fn) => {
       q = q.replace(re, (...args) => {
@@ -295,13 +322,19 @@
     }
 
     const textTokens = q ? q.split(' ').filter(Boolean) : [];
-    return {
-      qNorm: normSearch(rawQuery),
+    const result = {
+      qNorm: normSearch(rawKey),
       amountFilters,
       statusFilters,
       textTokens,
       highlightQuery: textTokens.join(' '),
     };
+    if (_smartQueryCache.size > 48) {
+      const firstKey = _smartQueryCache.keys().next().value;
+      _smartQueryCache.delete(firstKey);
+    }
+    _smartQueryCache.set(rawKey, result);
+    return result;
   }
 
   function evalAmountFilter(f, bal, billAmt, payAmts, sFilters) {
@@ -597,7 +630,7 @@
   }
 
   function cleanSmsPhone(phone) {
-    return String(phone || '').replace(/[^0-9+]/g, '');
+    return normalizeLatinDigits(phone).replace(/[^0-9+]/g, '');
   }
 
   function openExternalLinkSafe(url) {
@@ -828,42 +861,6 @@
       } catch {}
     }
 
-    if (
-      hasPhone &&
-      pdfPkg?.base64 &&
-      !global.isLinkedWhatsAppReady?.() &&
-      typeof global.refreshWhatsappApiStatus === 'function' &&
-      !global.whatsappApiStatus?.checked &&
-      typeof fetch === 'function' &&
-      !global.__ALMUNIR_SINGLE_FILE__ &&
-      (typeof navigator === 'undefined' || navigator.onLine !== false)
-    ) {
-      try {
-        await global.refreshWhatsappApiStatus();
-      } catch {}
-    }
-
-    if (hasPhone && pdfPkg?.base64 && global.isLinkedWhatsAppReady?.() && typeof fetch === 'function') {
-      try {
-        const res = await fetch('/api/whatsapp/send-pdf', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            to: digits,
-            name: custName,
-            fileName: safeName,
-            caption,
-            pdfBase64: pdfPkg.base64,
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok && data?.ok) {
-          global.showToast?.(`تم إرسال ملف PDF (${safeName}) عبر واتساب إلى ${custName}`);
-          return true;
-        }
-      } catch {}
-    }
-
     if (global.AndroidApp && typeof global.AndroidApp.sharePdfToWhatsApp === 'function' && pdfPkg?.base64) {
       try {
         global.AndroidApp.sharePdfToWhatsApp(pdfPkg.base64, safeName, digits, caption);
@@ -883,6 +880,224 @@
   }
 
   async function shareReadingWhatsAppPdf(billOrId, customPhone, customCaption) {
+    return shareReadingWhatsAppImage(billOrId, customPhone, customCaption);
+  }
+
+  async function sharePaymentWhatsAppPdf(paymentOrId, customPhone, customCaption) {
+    return sharePaymentWhatsAppImage(paymentOrId, customPhone, customCaption);
+  }
+
+  async function shareReadingOperation(billIdOrCustId) {
+    return shareReadingWhatsAppPdf(billIdOrCustId);
+  }
+
+  async function sharePaymentOperation(paymentId) {
+    return sharePaymentWhatsAppPdf(paymentId);
+  }
+
+  async function canvasToPngPackage(canvas, fileName) {
+    if (!canvas || typeof canvas.toDataURL !== 'function') return null;
+    const safeName = String(fileName || 'receipt.png').replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'receipt.png';
+    const pngName = safeName.toLowerCase().endsWith('.png') ? safeName : `${safeName}.png`;
+    let dataUrl = '';
+    try {
+      dataUrl = canvas.toDataURL('image/png');
+    } catch {
+      return null;
+    }
+    const base64 = String(dataUrl.split(',')[1] || '');
+    let blob = null;
+    if (typeof canvas.toBlob === 'function') {
+      blob = await new Promise((resolve) => {
+        try {
+          canvas.toBlob((b) => resolve(b || null), 'image/png');
+        } catch {
+          resolve(null);
+        }
+      });
+    }
+    if (!blob && base64 && typeof atob === 'function') {
+      const bin = atob(base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      blob = new Blob([bytes], { type: 'image/png' });
+    }
+    return { safeName: pngName, dataUrl, base64, blob };
+  }
+
+  function downloadPngLocally(pngPkg, safeName) {
+    if (!pngPkg) return false;
+    if (global.AndroidApp && typeof global.AndroidApp.saveFile === 'function' && pngPkg.base64) {
+      try {
+        global.AndroidApp.saveFile(safeName, 'image/png', pngPkg.base64);
+        return true;
+      } catch {}
+    }
+    try {
+      const href = pngPkg.blob ? URL.createObjectURL(pngPkg.blob) : pngPkg.dataUrl;
+      if (!href) return false;
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = safeName;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      if (pngPkg.blob) setTimeout(() => URL.revokeObjectURL(href), 2500);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  let _pendingWaShare = null;
+
+  function hasPendingWaShare() {
+    return Boolean(_pendingWaShare && _pendingWaShare.digits && _pendingWaShare.pngPkg?.base64);
+  }
+
+  function recordWaResult({ customer, custName, phoneStr, balanceAfter, historyMethod, ok, error }) {
+    if (!historyMethod || typeof global.recordWaHistory !== 'function' || !customer) return;
+    try {
+      global.recordWaHistory([{
+        at: new Date().toISOString(),
+        customerId: customer.id,
+        name: customer.name || custName,
+        phone: phoneStr,
+        debt: Number(balanceAfter) || 0,
+        method: historyMethod,
+        ok: Boolean(ok),
+        error: error || undefined,
+      }]);
+    } catch {}
+  }
+
+  function openPendingWaChatWithDownload() {
+    const item = _pendingWaShare;
+    if (!item) return false;
+    if (!item.dispatched) {
+      item.dispatched = true;
+      downloadPngLocally(item.pngPkg, item.pngName);
+      openExternalLinkSafe(item.waUrl);
+      recordWaResult({ ...item, ok: true });
+      global.showToast?.(`تم حفظ الصورة (${item.pngName}) وفتح واتساب لرقم المشترك (${item.phoneStr})`);
+    }
+    if (typeof global.closeModal === 'function') global.closeModal();
+    return true;
+  }
+
+  async function sharePendingWaNative() {
+    const item = _pendingWaShare;
+    if (!item?.pngPkg?.blob || typeof navigator === 'undefined' || typeof navigator.share !== 'function' || typeof File !== 'function') {
+      return false;
+    }
+    try {
+      const imgFile = new File([item.pngPkg.blob], item.pngName, { type: 'image/png' });
+      const canShareImg = typeof navigator.canShare === 'function' ? navigator.canShare({ files: [imgFile] }) : true;
+      if (!canShareImg) return false;
+      await navigator.share({
+        files: [imgFile],
+        title: item.custName || item.pngName,
+        text: item.caption || '',
+      });
+      recordWaResult({ ...item, ok: true });
+      return true;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return false;
+      return false;
+    }
+  }
+
+  function canShareNativeImageFile(pngPkg, pngName) {
+    if (!pngPkg?.blob || typeof navigator === 'undefined' || typeof navigator.share !== 'function' || typeof File !== 'function') {
+      return false;
+    }
+    try {
+      const f = new File([pngPkg.blob], pngName, { type: 'image/png' });
+      return typeof navigator.canShare === 'function' ? navigator.canShare({ files: [f] }) : true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function shareWhatsAppImageSlip({
+    canvas,
+    fileName,
+    custName,
+    caption,
+    rawPhone,
+    customer,
+    historyMethod,
+    balanceAfter,
+  }) {
+    const safeName = String(fileName || `${custName || 'المشترك'}.png`).replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim();
+    const pngName = safeName.toLowerCase().endsWith('.png') ? safeName : `${safeName}.png`;
+    const pngPkg = await canvasToPngPackage(canvas, pngName);
+    if (!pngPkg) {
+      global.showToast?.('تعذر تجهيز صورة السند أو الفاتورة');
+      return false;
+    }
+
+    const phoneStr = String(rawPhone ?? customer?.phone ?? '').trim();
+    const digits = formatWaDigits(phoneStr);
+    const hasPhone = digits.length >= 7;
+    const waUrl = hasPhone
+      ? `https://wa.me/${digits}?text=${encodeURIComponent(caption)}`
+      : `https://wa.me/?text=${encodeURIComponent(caption)}`;
+
+    const shareItem = {
+      digits,
+      phoneStr,
+      custName,
+      pngName,
+      pngPkg,
+      caption,
+      waUrl,
+      customer,
+      historyMethod,
+      balanceAfter,
+    };
+
+    if (global.AndroidApp && typeof global.AndroidApp.shareImageToWhatsApp === 'function' && pngPkg.base64) {
+      try {
+        global.AndroidApp.shareImageToWhatsApp(pngPkg.base64, pngName, digits, caption);
+        recordWaResult({ ...shareItem, ok: true });
+        return true;
+      } catch {}
+    }
+
+    if (hasPhone) {
+      shareItem.dispatched = true;
+      _pendingWaShare = shareItem;
+      downloadPngLocally(pngPkg, pngName);
+      openExternalLinkSafe(waUrl);
+      recordWaResult({ ...shareItem, ok: true });
+      global.showToast?.(`تم حفظ الصورة (${pngName}) وفتح واتساب لرقم المشترك (${phoneStr})`);
+      return true;
+    }
+
+    if (canShareNativeImageFile(pngPkg, pngName)) {
+      try {
+        const imgFile = new File([pngPkg.blob], pngName, { type: 'image/png' });
+        await navigator.share({
+          files: [imgFile],
+          title: custName || pngName,
+          text: caption || '',
+        });
+        recordWaResult({ ...shareItem, ok: true });
+        return true;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return false;
+      }
+    }
+
+    downloadPngLocally(pngPkg, pngName);
+    openExternalLinkSafe(waUrl);
+    global.showToast?.(`لا يوجد رقم هاتف مسجل للمشترك — تم حفظ الصورة (${pngName}) وفتح واتساب`);
+    return true;
+  }
+
+  async function shareReadingWhatsAppImage(billOrId, customPhone, customCaption) {
     const D = global.D || {};
     const b = resolveBillByIdOrObj(billOrId);
     if (!b) {
@@ -901,15 +1116,12 @@
     const caption = String(customCaption || '').trim() || buildCompactReadingWaCaption(b, cust);
     const custName = String(cust.name || b.customerName || 'المشترك').trim() || 'المشترك';
     const safeCust = custName.replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'المشترك';
-    const title = custName;
-    const fileName = `${safeCust}.pdf`;
     const canvas = global.AlmunirPDF?.renderInvoiceCardCanvas?.(b, cust, D.settings || {}) || null;
     const rawPhone = customPhone !== undefined ? customPhone : (cust.phone || b.phone || '');
 
-    return shareWhatsAppPdfDocument({
+    return shareWhatsAppImageSlip({
       canvas,
-      fileName,
-      title,
+      fileName: `${safeCust}.png`,
       custName,
       caption,
       rawPhone,
@@ -919,26 +1131,23 @@
     });
   }
 
-  async function sharePaymentWhatsAppPdf(paymentOrId, customPhone, customCaption) {
+  async function sharePaymentWhatsAppImage(paymentOrId, customPhone, customCaption) {
     const D = global.D || {};
     const p = resolveReceiptByIdOrObj(paymentOrId);
     if (!p) {
-      global.showToast?.('تعذر العثور على سند التحصيل للمشاركة');
+      global.showToast?.('تعذر العثور على سند التحصيل');
       return false;
     }
     const cust = resolveCustomerForRecord(p.customerId, p.customerName);
     const caption = String(customCaption || '').trim() || buildCompactReceiptWaCaption(p, cust);
     const custName = String(p.customerName || cust?.name || 'المشترك').trim() || 'المشترك';
     const safeCust = custName.replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'المشترك';
-    const title = custName;
-    const fileName = `${safeCust}.pdf`;
     const canvas = global.AlmunirPDF?.renderReceiptCardCanvas?.(p, D.settings || {}) || null;
     const rawPhone = customPhone !== undefined ? customPhone : (cust?.phone || p.phone || '');
 
-    return shareWhatsAppPdfDocument({
+    return shareWhatsAppImageSlip({
       canvas,
-      fileName,
-      title,
+      fileName: `${safeCust}.png`,
       custName,
       caption,
       rawPhone,
@@ -948,12 +1157,448 @@
     });
   }
 
-  async function shareReadingOperation(billIdOrCustId) {
-    return shareReadingWhatsAppPdf(billIdOrCustId);
+  async function sharePdfViaSystemSheet({ canvas, fileName, custName, caption, fallbackFn }) {
+    const safeName = fileName && String(fileName).toLowerCase().endsWith('.pdf')
+      ? String(fileName)
+      : safeSubscriberPdfName(custName);
+    let pdfPkg = null;
+    if (canvas && global.AlmunirPDF?.canvasToPdfPackage) {
+      pdfPkg = global.AlmunirPDF.canvasToPdfPackage(canvas, safeName);
+    } else if (canvas && global.AlmunirPDF?.canvasToPdfBlob) {
+      const blob = await global.AlmunirPDF.canvasToPdfBlob(canvas);
+      if (blob) pdfPkg = { safeName, blob, base64: '' };
+    }
+
+    if (pdfPkg?.blob && typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof File === 'function') {
+      try {
+        const pdfFile = new File([pdfPkg.blob], safeName, { type: 'application/pdf' });
+        const canShareFiles = typeof navigator.canShare === 'function' ? navigator.canShare({ files: [pdfFile] }) : true;
+        if (canShareFiles) {
+          await navigator.share({
+            files: [pdfFile],
+            title: custName || safeName,
+            text: caption || custName || '',
+          });
+          return true;
+        }
+      } catch (err) {
+        if (err && err.name === 'AbortError') return false;
+      }
+    }
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: custName || safeName,
+          text: caption || custName || '',
+        });
+        if (pdfPkg) downloadPdfPkgLocally(pdfPkg, safeName);
+        return true;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return false;
+      }
+    }
+
+    if (typeof fallbackFn === 'function') {
+      return fallbackFn();
+    }
+    if (pdfPkg) {
+      downloadPdfPkgLocally(pdfPkg, safeName);
+      global.showToast?.(`تم حفظ ملف PDF (${safeName}) للمشاركة`);
+      return true;
+    }
+    return false;
   }
 
-  async function sharePaymentOperation(paymentId) {
-    return sharePaymentWhatsAppPdf(paymentId);
+  async function shareReadingSystemFile(billOrId, customPhone, customCaption) {
+    const D = global.D || {};
+    const b = resolveBillByIdOrObj(billOrId);
+    if (!b) {
+      global.showToast?.('لا توجد قراءة أو فاتورة لمشاركتها');
+      return false;
+    }
+    const matchedCust = resolveCustomerForRecord(b.customerId, b.customerName);
+    const cust = matchedCust || {
+      id: b.customerId,
+      name: b.customerName,
+      phone: b.phone || '',
+      meterNo: b.meterNo || '',
+      address: b.address || '',
+    };
+    const caption = String(customCaption || '').trim() || buildCompactReadingWaCaption(b, cust);
+    const custName = String(cust.name || b.customerName || 'المشترك').trim() || 'المشترك';
+    const safeCust = custName.replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'المشترك';
+    const canvas = global.AlmunirPDF?.renderInvoiceCardCanvas?.(b, cust, D.settings || {}) || null;
+    return sharePdfViaSystemSheet({
+      canvas,
+      fileName: `${safeCust}.pdf`,
+      custName,
+      caption,
+      fallbackFn: () => shareReadingWhatsAppPdf(b, customPhone, caption),
+    });
+  }
+
+  async function sharePaymentSystemFile(paymentOrId, customPhone, customCaption) {
+    const D = global.D || {};
+    const p = resolveReceiptByIdOrObj(paymentOrId);
+    if (!p) {
+      global.showToast?.('تعذر العثور على سند التحصيل');
+      return false;
+    }
+    const cust = resolveCustomerForRecord(p.customerId, p.customerName);
+    const caption = String(customCaption || '').trim() || buildCompactReceiptWaCaption(p, cust);
+    const custName = String(p.customerName || cust?.name || 'المشترك').trim() || 'المشترك';
+    const safeCust = custName.replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'المشترك';
+    const canvas = global.AlmunirPDF?.renderReceiptCardCanvas?.(p, D.settings || {}) || null;
+    return sharePdfViaSystemSheet({
+      canvas,
+      fileName: `${safeCust}.pdf`,
+      custName,
+      caption,
+      fallbackFn: () => sharePaymentWhatsAppPdf(p.id, customPhone, caption),
+    });
+  }
+
+  function buildReadingPreviewBill(s, cy) {
+    const D = global.D || { settings: {} };
+    const prevRead = Number(s.previousRead ?? 0) || 0;
+    const currRead = Number(s.currentRead ?? s.meter ?? 0) || 0;
+    const bal = Math.max(0, Number(s.balance) || 0);
+    return {
+      id: 'temp_' + s.id,
+      isPreview: true,
+      invoiceNumber: String(s.accountNo || s.legacyCode || s.id).slice(-5),
+      customerId: s.id,
+      customerName: s.name,
+      cycle: cy || document.getElementById('meterCycle')?.value || localDayStr().slice(0, 7),
+      previous: prevRead,
+      current: currRead,
+      units: Math.max(0, currRead - prevRead),
+      rate: Number(D.settings?.rate || 0),
+      subscription: Number(s.subscription || D.settings?.subscription || 0),
+      amount: 0,
+      arrears: bal,
+      totalDue: bal,
+      meterNo: s.meterNo || '',
+      address: s.address || '',
+      phone: s.phone || '',
+      date: localDayStr(),
+    };
+  }
+
+  function renderExactReadingSlipFallback(b, c, settings) {
+    const st = settings || {};
+    const rawName = String(st.name || 'المنير').trim() || 'المنير';
+    const stName = rawName.startsWith('محطة') ? rawName : `محطة ${rawName}`;
+    const name = c?.name || b?.customerName || '—';
+    const phone = c?.phone || b?.phone || '—';
+    const address = b?.address || c?.address || '—';
+    const meterNo = b?.meterNo || c?.meterNo || '—';
+    const accountNo = c?.accountNo || c?.legacyCode || b?.accountNo || '—';
+    const invNo = b?.invoiceNumber || String(b?.id || '').slice(-5) || '—';
+    const cycleAr = global.AlmunirPDF?.cycleLabelAr ? global.AlmunirPDF.cycleLabelAr(b?.cycle) : (b?.cycle || '—');
+    const prev = Number(b?.previous) || 0;
+    const curr = Number(b?.current) || 0;
+    const units = b?.units !== undefined ? (Number(b.units) || 0) : Math.max(0, curr - prev);
+    const billAmt = Number(b?.amount) || 0;
+    const subscription = Number(b?.subscription ?? st?.subscription) || 0;
+    const arrears = b?.arrears !== undefined ? Math.max(0, Number(b.arrears) || 0) : Math.max(0, (Number(c?.balance) || 0) - billAmt);
+    const totalDue = b?.isPreview
+      ? Math.max(0, Number(b?.totalDue !== undefined ? b.totalDue : (c?.balance ?? arrears)) || 0)
+      : (b?.totalDue !== undefined ? Math.max(0, Number(b.totalDue) || 0) : Math.round((arrears + billAmt) * 100) / 100);
+    const d = new Date();
+    const p = (x) => String(x).padStart(2, '0');
+    const stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+    const rows = [
+      ['رقم الحساب:', accountNo, true, false],
+      ['رقم الفاتورة:', `#${invNo}`, true, false],
+      ['رقم العداد:', meterNo, true, false],
+      ['اسم العميل:', name, false, false],
+      ['هاتف العميل:', phone, true, false],
+      ['عنوان العميل:', address, false, false],
+      ['القراءة السابقة:', Number(prev).toLocaleString('en-US'), true, false],
+      ['القراءة الحالية:', Number(curr).toLocaleString('en-US'), true, false],
+      ['الاستهلاك:', `${Number(units).toLocaleString('en-US')} ك.و.س`, false, false],
+      ...(!b?.isPreview ? [['الفاتورة الحالية:', `${Number(billAmt).toLocaleString('en-US')} ريال`, false, false]] : []),
+      ...(subscription > 0 ? [['منها اشتراك:', `${Number(subscription).toLocaleString('en-US')} ريال`, false, false]] : []),
+      ['المتأخرات السابقة:', `${Number(arrears).toLocaleString('en-US')} ريال`, false, false],
+      ['إجمالي المستحق:', `${Number(totalDue).toLocaleString('en-US')} ريال يمني`, false, true],
+      ['المندوب:', st.delegateName || '—', false, false],
+    ];
+    const headLines = [
+      `<div class="rs-station">${esc(stName)}</div>`,
+      st.address ? `<div class="rs-hline">العنوان: ${esc(st.address)}</div>` : '',
+      st.phone ? `<div class="rs-hline">رقم الهاتف: <span dir="ltr">${esc(st.phone)}</span></div>` : '',
+      st.emergencyPhone ? `<div class="rs-hline">رقم الطوارئ: <span dir="ltr">${esc(st.emergencyPhone)}</span></div>` : '',
+      st.delegatePhone ? `<div class="rs-hline">رقم المندوب: <span dir="ltr">${esc(st.delegatePhone)}</span></div>` : '',
+    ].filter(Boolean).join('');
+    const rowsHtml = rows
+      .map(([l, v, isLtr, isTotal]) => `<tr${isTotal ? ' class="rs-row-total"' : ''}><td class="rs-lbl">${esc(l)}</td><td class="rs-val">${isLtr ? `<span dir="ltr">${esc(v)}</span>` : esc(v)}</td></tr>`)
+      .join('');
+    return `<div class="rs-card"><div class="rs-head">${headLines}</div><div class="rs-title">فاتورة الكهرباء ${esc(cycleAr)}</div><table class="rs-tbl"><tbody>${rowsHtml}</tbody></table><div class="rs-foot">الوقت : <span dir="ltr">${esc(stamp)}</span></div></div>`;
+  }
+
+  let _activeReadingModalCtx = null;
+
+  function openReadingDetailsByCustomer(custId, billId = '') {
+    const D = global.D || { bills: [], customers: [], settings: {} };
+    const cy = document.getElementById('meterCycle')?.value || localDayStr().slice(0, 7);
+    const idx = buildCustomerFinanceIndex(cy);
+    const cyBill = idx.cycleBillByCust.get(String(custId)) || null;
+    const allBills = idx.allBillsByCust.get(String(custId)) || [];
+    const targetBill = billId
+      ? (D.bills || []).find((x) => String(x.id) === String(billId))
+      : (cyBill || allBills[0] || null);
+    if (targetBill) {
+      openPostReadingModal(targetBill, false);
+      return;
+    }
+    const s = (D.customers || []).find((x) => String(x.id) === String(custId));
+    if (!s) return;
+    openPostReadingModal(buildReadingPreviewBill(s, cy), false);
+  }
+
+  const PRINT_ICO_SVG = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>';
+  const SHARE_ICO_SVG = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>';
+
+  function buildPostSlipBoxesHtml(showShare, legacyIds = true) {
+    const idPrint = legacyIds ? ' id="psPrintBoxBtn"' : '';
+    const idShare = legacyIds ? ' id="psShareBoxBtn"' : '';
+    return `
+      <div class="ps-action-grid" role="group" aria-label="طباعة ومشاركة">
+        <button type="button"${idPrint} data-ps-role="print" class="ps-action-box is-print">
+          <span class="ps-box-ico">${PRINT_ICO_SVG}</span>
+          <span class="ps-box-txt">
+            <strong>طباعة</strong>
+            <small>طابعة حرارية بالبلوتوث</small>
+          </span>
+        </button>
+        <button type="button"${idShare} data-ps-role="share" class="ps-action-box is-share ${showShare ? 'is-open' : ''}" aria-expanded="${showShare ? 'true' : 'false'}">
+          <span class="ps-box-ico">${SHARE_ICO_SVG}</span>
+          <span class="ps-box-txt">
+            <strong>مشاركة</strong>
+            <small>صورة للواتساب · SMS</small>
+          </span>
+        </button>
+      </div>
+    `;
+  }
+
+  function buildPostSlipSharePanelHtml({ showMsgPanel, legacyIds = true, idSuffix = '' }) {
+    const suf = idSuffix ? `-${String(idSuffix).replace(/[^a-zA-Z0-9_-]/g, '_')}` : '';
+    const panelId = legacyIds ? 'prSendPanel' : `prSendPanel${suf}`;
+    const waId = legacyIds ? 'prWaImgBtn' : `prWaImgBtn${suf}`;
+    const smsId = legacyIds ? 'prSmsBtn' : `prSmsBtn${suf}`;
+    return `
+      <div id="${esc(panelId)}" data-ps-role="panel" class="pr-send-box" style="display:${showMsgPanel ? 'block' : 'none'}">
+        <div class="pr-send-title">اختر طريقة المشاركة</div>
+        <div class="actions" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:8px">
+          <button type="button" id="${esc(waId)}" data-ps-role="wa-img" class="good">صورة إلى الواتساب</button>
+          <button type="button" id="${esc(smsId)}" data-ps-role="sms" class="secondary">إرسال SMS</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderReceiptSlipBlockHtml(p, cust, settings, opts = {}) {
+    const D = global.D || { customers: [], settings: {} };
+    const s = cust || (D.customers || []).find((x) => String(x.id) === String(p?.customerId)) || null;
+    const smsText = buildCompactReceiptSmsText(p, s);
+    const showMsgPanel = Boolean(opts?.expandMsg);
+    const legacyIds = Boolean(opts?.legacyIds);
+    const idSuffix = opts?.idSuffix || '';
+    const slipHtml = renderExactCollectionSlipHtml(p, s, settings || D.settings || {});
+    return `
+      <div class="rs-multi-item" data-slip-kind="payment" data-slip-id="${esc(String(p?.id ?? ''))}" data-slip-cid="${esc(String(s?.id ?? p?.customerId ?? ''))}">
+        <div class="rs-modal-wrap" style="margin-bottom:12px">
+          ${slipHtml}
+        </div>
+        ${buildPostSlipBoxesHtml(showMsgPanel, legacyIds)}
+        ${buildPostSlipSharePanelHtml({
+          showMsgPanel,
+          cust: s,
+          smsText,
+          legacyIds,
+          idSuffix,
+        })}
+      </div>
+    `;
+  }
+
+  async function handleSlipRoleClick(role, btnEl, itemEl) {
+    if (!role || !btnEl || !itemEl) return;
+    const kind = itemEl.getAttribute('data-slip-kind') || 'payment';
+    const slipId = itemEl.getAttribute('data-slip-id') || '';
+    const slipCid = itemEl.getAttribute('data-slip-cid') || '';
+    const D = global.D || { customers: [], payments: [], bills: [], settings: {} };
+
+    const sendPanel = itemEl.querySelector?.('[data-ps-role="panel"]') || document.getElementById('prSendPanel');
+    const shareBtn = itemEl.querySelector?.('[data-ps-role="share"]') || document.getElementById('psShareBoxBtn');
+
+    if (role === 'share') {
+      if (!sendPanel) return;
+      const open = sendPanel.style.display === 'none';
+      sendPanel.style.display = open ? 'block' : 'none';
+      if (shareBtn) {
+        shareBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        shareBtn.classList.toggle('is-open', open);
+      }
+      if (open) {
+        sendPanel.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+      }
+      return;
+    }
+
+    const p = kind === 'payment' ? resolveReceiptByIdOrObj(slipId) : null;
+    const b = kind === 'reading' ? resolveBillByIdOrObj(slipId) : null;
+    const cust =
+      (D.customers || []).find((x) => String(x.id) === String(slipCid || p?.customerId || b?.customerId || '')) ||
+      (b ? { id: b.customerId, name: b.customerName, phone: b.phone || '', address: b.address || '', meterNo: b.meterNo || '', balance: Number(b.arrears) || 0 } : null);
+
+    if (role === 'print') {
+      if (btnEl.disabled) return;
+      btnEl.disabled = true;
+      const strongEl = btnEl.querySelector?.('strong');
+      const prevTitle = strongEl ? strongEl.textContent : '';
+      if (strongEl) strongEl.textContent = 'جارٍ الطباعة…';
+      try {
+        if (kind === 'reading' && b) {
+          await global.AlmunirPrinter?.printBill?.(b, cust);
+        } else if (p) {
+          await global.AlmunirPrinter?.printReceipt?.(p, cust);
+        }
+      } finally {
+        btnEl.disabled = false;
+        if (strongEl) strongEl.textContent = prevTitle || 'طباعة';
+      }
+      return;
+    }
+
+    const rawPhone = String(cust?.phone || b?.phone || '').trim();
+
+    if (role === 'wa-img') {
+      const digits = formatWaDigits(rawPhone);
+      if (digits.length < 7 && rawPhone) {
+        global.showToast?.('تحقق من رقم هاتف المشترك المسجّل أو أزل الرقم غير الصالح');
+        return;
+      }
+      if (btnEl.disabled) return;
+      btnEl.disabled = true;
+      const prevTxt = btnEl.textContent;
+      btnEl.textContent = 'جارٍ تجهيز الصورة…';
+      try {
+        if (kind === 'reading' && b) {
+          await shareReadingWhatsAppImage(b, rawPhone, buildCompactReadingWaCaption(b, cust));
+        } else if (p) {
+          await sharePaymentWhatsAppImage(p.id, rawPhone, buildCompactReceiptWaCaption(p, cust));
+        }
+      } finally {
+        btnEl.disabled = false;
+        btnEl.textContent = prevTxt;
+      }
+      return;
+    }
+
+    if (role === 'sms') {
+      const text = kind === 'reading' && b
+        ? buildCompactReadingSmsText(b, cust)
+        : (p ? buildCompactReceiptSmsText(p, cust) : '');
+      const phone = cleanSmsPhone(rawPhone);
+      if (global.AndroidApp && global.AndroidApp.composeSms) {
+        global.AndroidApp.composeSms(phone, text);
+      } else {
+        global.location.href = `sms:${phone}?body=${encodeURIComponent(text)}`;
+      }
+    }
+  }
+
+  let _psDelegatedBound = false;
+  function bindSlipDelegatedEvents() {
+    if (_psDelegatedBound || typeof document === 'undefined' || !document.addEventListener) return;
+    _psDelegatedBound = true;
+    document.addEventListener('click', (ev) => {
+      if (ev.__psHandled) return;
+      const btn = ev.target?.closest?.('.rs-multi-item [data-ps-role]');
+      if (!btn) return;
+      const role = btn.getAttribute('data-ps-role');
+      if (!['print', 'share', 'wa-img', 'sms'].includes(role)) return;
+      const itemEl = btn.closest('.rs-multi-item');
+      if (!itemEl) return;
+      ev.__psHandled = true;
+      handleSlipRoleClick(role, btn, itemEl);
+    });
+  }
+  bindSlipDelegatedEvents();
+
+  function wirePostSlipInteractions({ cust, smsText, onPrint, onWaImage }) {
+    const printBtn = document.getElementById('psPrintBoxBtn');
+    const shareBtn = document.getElementById('psShareBoxBtn');
+    const sendPanel = document.getElementById('prSendPanel');
+
+    printBtn?.addEventListener('click', async (ev) => {
+      if (ev?.__psHandled) return;
+      if (ev) ev.__psHandled = true;
+      if (printBtn.disabled) return;
+      printBtn.disabled = true;
+      const strongEl = printBtn.querySelector('strong');
+      const prevTitle = strongEl ? strongEl.textContent : '';
+      if (strongEl) strongEl.textContent = 'جارٍ الطباعة…';
+      try {
+        await onPrint();
+      } finally {
+        printBtn.disabled = false;
+        if (strongEl) strongEl.textContent = prevTitle || 'طباعة';
+      }
+    });
+
+    shareBtn?.addEventListener('click', (ev) => {
+      if (ev?.__psHandled) return;
+      if (ev) ev.__psHandled = true;
+      if (!sendPanel) return;
+      const open = sendPanel.style.display === 'none';
+      sendPanel.style.display = open ? 'block' : 'none';
+      shareBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      shareBtn.classList.toggle('is-open', open);
+      if (open) {
+        sendPanel.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+      }
+    });
+
+    const waImgBtn = document.getElementById('prWaImgBtn');
+    const smsBtn = document.getElementById('prSmsBtn');
+    const rawPhone = String(cust?.phone || '').trim();
+
+    waImgBtn?.addEventListener('click', async (ev) => {
+      if (ev?.__psHandled) return;
+      if (ev) ev.__psHandled = true;
+      const digits = formatWaDigits(rawPhone);
+      if (digits.length < 7 && rawPhone) {
+        global.showToast?.('تحقق من رقم هاتف المشترك المسجّل أو أزل الرقم غير الصالح');
+        return;
+      }
+      if (waImgBtn.disabled) return;
+      waImgBtn.disabled = true;
+      const prevTxt = waImgBtn.textContent;
+      waImgBtn.textContent = 'جارٍ تجهيز الصورة…';
+      try {
+        await onWaImage(rawPhone);
+      } finally {
+        waImgBtn.disabled = false;
+        waImgBtn.textContent = prevTxt;
+      }
+    });
+
+    smsBtn?.addEventListener('click', (ev) => {
+      if (ev?.__psHandled) return;
+      if (ev) ev.__psHandled = true;
+      const phone = cleanSmsPhone(rawPhone);
+      const text = smsText;
+      if (global.AndroidApp && global.AndroidApp.composeSms) {
+        global.AndroidApp.composeSms(phone, text);
+      } else {
+        global.location.href = `sms:${phone}?body=${encodeURIComponent(text)}`;
+      }
+    });
   }
 
   function openPostReadingModal(billOrId, isJustSaved = false, opts = {}) {
@@ -961,151 +1606,146 @@
     const b = resolveBillByIdOrObj(billOrId);
     if (!b) return;
 
-    const cust = (D.customers || []).find((x) => String(x.id) === String(b.customerId)) || null;
-    const initPhone = String(cust?.phone || '').trim();
+    const cust = (D.customers || []).find((x) => String(x.id) === String(b.customerId)) || {
+      id: b.customerId,
+      name: b.customerName,
+      phone: b.phone || '',
+      address: b.address || '',
+      meterNo: b.meterNo || '',
+      balance: Number(b.arrears) || 0,
+    };
+    _activeReadingModalCtx = { bill: b, cust };
+
+    const slipHtml = global.AlmunirPDF?.readingCardExactSlipHtml
+      ? global.AlmunirPDF.readingCardExactSlipHtml(b, cust, D.settings || {})
+      : renderExactReadingSlipFallback(b, cust, D.settings || {});
+
     const smsText = buildCompactReadingSmsText(b, cust);
     const waCaption = buildCompactReadingWaCaption(b, cust);
-    const invNo = b.invoiceNumber || String(b.id || '').slice(-5) || '—';
-    const curBal = Number(cust?.balance);
-    const hasBal = Number.isFinite(curBal);
-    const showMsgPanel = !isJustSaved || Boolean(opts?.expandMsg);
-    const col = Boolean(global.isCollectorMode?.());
-    const grp = normGroup(cust?.group || '');
+    const showMsgPanel = Boolean(opts?.expandMsg);
 
-    const title = isJustSaved ? 'تم اعتماد القراءة وإصدار الفاتورة' : `تفاصيل قراءة #${invNo}`;
+    const title = isJustSaved ? 'تم تسجيل القراءة وإصدار الفاتورة' : 'تفاصيل القراءة';
     const body = `
-      <div class="pr-hero">
-        <div class="pr-hero-top">
-          <div>
-            <div class="pr-kicker">${isJustSaved ? 'تم الحفظ وتحديث قراءة العداد والرصيد' : 'قراءة عداد وفاتورة'}</div>
-            <div class="pr-receipt-no num">#${esc(invNo)}</div>
-          </div>
-          <div class="pr-amount-box">
-            <small>قيمة الفاتورة</small>
-            <strong class="num">${esc(moneyFmt(b.amount))}</strong>
-          </div>
+      <div class="rs-multi-item" data-slip-kind="reading" data-slip-id="${esc(String(b.id))}" data-slip-cid="${esc(String(cust?.id || b.customerId || ''))}">
+        <div class="rs-modal-wrap" style="margin-bottom:12px">
+          ${slipHtml}
         </div>
-        <div class="pr-meta-line">
-          <span><b>${esc(b.customerName || cust?.name || '—')}</b></span>
-          ${grp ? `<span>·</span><span>مجموعة ${esc(grp)}</span>` : ''}
-          ${b.meterNo || cust?.meterNo ? `<span>·</span><span>عداد <b class="num">${esc(b.meterNo || cust?.meterNo)}</b></span>` : ''}
-          <span>·</span>
-          <span class="num">${esc(b.date || '')}</span>
-        </div>
-        <div class="pr-bal-strip">
-          <div><small>القراءة (سابق ← حالي)</small><b class="num">${esc(b.previous ?? 0)} ← ${esc(b.current ?? 0)}</b></div>
-          <div><small>الاستهلاك</small><b class="blue num">${esc(b.units ?? 0)} K</b></div>
-          ${hasBal ? `<div><small>الرصيد الحالي</small><b class="${curBal > 0 ? 'red' : 'green'} num">${esc(moneyFmt(curBal))}</b></div>` : ''}
-        </div>
-      </div>
 
-      <div class="actions" style="margin:0 0 10px;justify-content:flex-start;flex-wrap:wrap;gap:6px">
-        <button type="button" class="good" onclick="AlmunirTools.shareReadingOperation(${jsStr(b.id)})">مشاركة واتساب PDF</button>
-        <button type="button" onclick="closeModal();AlmunirTools.closeAllCardDrawers();printThermalInvoice(${jsStr(b.id)})">طباعة حرارية</button>
-        <button type="button" class="secondary" data-hc-btn="1" onclick="toggleHighContrastField()">وضع الشمس</button>
-        ${showMsgPanel ? '' : '<button type="button" id="prmToggleMsgBtn" class="secondary">إرسال رسالة للمشترك (اختياري) ▾</button>'}
-      </div>
-
-      <div id="prmSendPanel" class="pr-send-box" style="display:${showMsgPanel ? 'block' : 'none'}">
-        <div class="pr-send-title">إرسال للمشترك (SMS نص مختصر · واتساب سند رسمي PDF)</div>
-        <div class="formgrid" style="grid-template-columns:1fr;gap:6px">
-          <div>
-            <label for="prmPhoneInput" style="margin-top:4px">رقم هاتف المشترك (واتساب / SMS)</label>
-            <div style="display:flex;gap:6px;align-items:center">
-              <input id="prmPhoneInput" type="tel" inputmode="tel" dir="ltr" style="flex:1;text-align:left" value="${esc(initPhone)}" placeholder="مثال: 771234567 أو +967771234567">
-              ${cust ? `<button type="button" id="prmSavePhoneBtn" class="small secondary" style="white-space:nowrap">حفظ الرقم</button>` : ''}
-            </div>
-          </div>
-          <div>
-            <label for="prmMsgText">نص رسالة SMS المختصر (قابل للتعديل)</label>
-            <textarea id="prmMsgText" rows="4" style="line-height:1.55;font-size:12.5px">${esc(smsText)}</textarea>
-          </div>
-        </div>
-        <div class="actions" style="margin-top:10px">
-          <button type="button" id="prmWaPdfBtn" class="good">واتساب (سند PDF رسمي)</button>
-          <button type="button" id="prmSmsBtn">إرسال SMS (مختصر)</button>
-          <button type="button" id="prmShareCardBtn" class="secondary">صورة البطاقة</button>
-          <button type="button" class="secondary" id="prmCopyBtn">نسخ النص</button>
-        </div>
-      </div>
-
-      <div class="pr-foot-actions">
-        <div class="actions">
-          <button type="button" class="small secondary" onclick="printInvoice(${jsStr(b.id)})">عرض / حفظ PDF</button>
-          ${!col ? `<button type="button" class="small secondary" onclick="closeModal();openEditBill(${jsStr(b.id)})">تعديل</button>` : ''}
-        </div>
-        <div class="actions">
-          <button type="button" class="small secondary" onclick="closeModal()">تم / إغلاق</button>
-        </div>
+        ${buildPostSlipBoxesHtml(showMsgPanel, true)}
+        ${buildPostSlipSharePanelHtml({
+          showMsgPanel,
+          legacyIds: true,
+        })}
       </div>
     `;
 
-    global.openModal?.(title, body);
-    global.syncHighContrastButtons?.();
+    global.openModal?.(title, body, false);
 
-    const toggleBtn = document.getElementById('prmToggleMsgBtn');
-    const panel = document.getElementById('prmSendPanel');
-    toggleBtn?.addEventListener('click', () => {
-      if (!panel) return;
-      const open = panel.style.display === 'none';
-      panel.style.display = open ? 'block' : 'none';
-      toggleBtn.textContent = open ? 'إخفاء خيار الرسالة ▴' : 'إرسال رسالة للمشترك (اختياري) ▾';
+    wirePostSlipInteractions({
+      cust: cust?.id ? cust : null,
+      smsText,
+      onPrint: () => global.AlmunirPrinter?.printBill?.(b, cust),
+      onWaImage: (ph) => shareReadingWhatsAppImage(b, ph, waCaption),
     });
+  }
 
-    const phoneEl = document.getElementById('prmPhoneInput');
-    const msgEl = document.getElementById('prmMsgText');
-    const waPdfBtn = document.getElementById('prmWaPdfBtn');
-    const smsBtn = document.getElementById('prmSmsBtn');
-    const copyBtn = document.getElementById('prmCopyBtn');
+  function renderExactCollectionSlipHtml(p, cust, settings) {
+    const st = settings || {};
+    const rawName = String(st.name || 'المنير').trim() || 'المنير';
+    const stName = rawName.startsWith('محطة') ? rawName : `محطة ${rawName}`;
+    const rawDate = String(p?.date || localDayStr()).trim().slice(0, 10);
+    const dParts = rawDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const displayDate = dParts ? `${dParts[3]}-${dParts[2]}-${dParts[1]}` : rawDate;
+    const cycleKey = dParts ? `${dParts[1]}-${dParts[2]}` : localDayStr().slice(0, 7);
+    const cycleAr = global.AlmunirPDF?.cycleLabelAr
+      ? global.AlmunirPDF.cycleLabelAr(cycleKey)
+      : cycleKey;
+    const accountNo = cust?.accountNo || cust?.legacyCode || cust?.meterNo || p?.meterNo || '—';
+    const custName = p?.customerName || cust?.name || '—';
+    const amtNum = Number(p?.amount) || 0;
+    const amtStr = Number.isFinite(amtNum)
+      ? (Math.round((amtNum + Number.EPSILON) * 100) / 100).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })
+      : '0';
+    const isDisc = String(p?.method || '').trim() === 'خصم';
+    const repName = String(p?.collectorName || st.delegateName || '').trim();
+    const now = new Date();
+    const pad = (x) => String(x).padStart(2, '0');
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    const fmtBal = (v) => (Math.round(((Number(v) || 0) + Number.EPSILON) * 100) / 100).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 
-    const savePhoneBtn = document.getElementById('prmSavePhoneBtn');
-    savePhoneBtn?.addEventListener('click', () => {
-      if (!cust || typeof global.saveCustomerPhoneValue !== 'function') return;
-      const ok = global.saveCustomerPhoneValue(cust.id, phoneEl?.value || '');
-      if (ok && savePhoneBtn) {
-        const prevTxt = savePhoneBtn.textContent;
-        savePhoneBtn.textContent = 'تم الحفظ ✓';
-        setTimeout(() => { savePhoneBtn.textContent = prevTxt; }, 1600);
-      }
-    });
+    const headLines = [
+      `<div class="rs-station">${esc(stName)}</div>`,
+      st.address ? `<div class="rs-hline">العنوان: ${esc(st.address)}</div>` : '',
+      st.phone ? `<div class="rs-hline">الهاتف: <span dir="ltr">${esc(st.phone)}</span></div>` : '',
+      st.emergencyPhone ? `<div class="rs-hline">الطوارئ: <span dir="ltr">${esc(st.emergencyPhone)}</span></div>` : '',
+      st.delegatePhone ? `<div class="rs-hline">هاتف المندوب: <span dir="ltr">${esc(st.delegatePhone)}</span></div>` : '',
+    ].filter(Boolean).join('');
 
-    waPdfBtn?.addEventListener('click', () => {
-      shareReadingWhatsAppPdf(b.id, phoneEl?.value || '', waCaption);
-    });
+    return `<div class="rs-card rs-receipt-card">
+      <div class="rs-head">${headLines}</div>
+      <div class="rs-title">${isDisc ? 'إشعار خصم' : 'سند تحصيل'} — ${esc(cycleAr)}</div>
+      <table class="rs-tbl">
+        <colgroup><col style="width:38%"><col style="width:34%"><col style="width:28%"></colgroup>
+        <tbody>
+          <tr><td class="rs-lbl">رقم السند:</td><td class="rs-val" colspan="2"><span dir="ltr">${esc(p?.receipt || p?.receiptNo || '—')}</span></td></tr>
+          <tr><td class="rs-lbl">تاريخ السند:</td><td class="rs-val" colspan="2"><span dir="ltr">${esc(displayDate)}</span></td></tr>
+          ${accountNo && accountNo !== '—' ? `<tr><td class="rs-lbl">رقم الحساب:</td><td class="rs-val" colspan="2"><span dir="ltr">${esc(accountNo)}</span></td></tr>` : ''}
+          <tr><td class="rs-lbl">اسم العميل:</td><td class="rs-val" colspan="2">${esc(custName)}</td></tr>
+          <tr><td class="rs-lbl">${isDisc ? 'قيمة الخصم:' : 'المبلغ المستلم:'}</td><td class="rs-val-amt"><span dir="ltr">${esc(amtStr)}</span></td><td class="rs-cur">ريال يمني</td></tr>
+          ${p?.balanceBefore !== undefined ? `<tr><td class="rs-lbl">الرصيد السابق:</td><td class="rs-val" colspan="2">${esc(fmtBal(p.balanceBefore))} ريال</td></tr>` : ''}
+          ${p?.balanceAfter !== undefined ? `<tr><td class="rs-lbl">الرصيد المتبقي:</td><td class="rs-val" colspan="2">${esc(fmtBal(p.balanceAfter))} ريال</td></tr>` : ''}
+          ${repName ? `<tr><td class="rs-lbl">المحصّل:</td><td class="rs-val" colspan="2">${esc(repName)}</td></tr>` : ''}
+        </tbody>
+      </table>
+      <div class="rs-foot">تاريخ الطباعة: <span dir="ltr">${esc(stamp)}</span></div>
+    </div>`;
+  }
 
-    smsBtn?.addEventListener('click', () => {
-      const phone = cleanSmsPhone(phoneEl?.value || '');
-      const text = msgEl?.value || smsText;
-      if (phone.replace(/\D/g, '').length < 7) {
-        global.showToast?.('أدخل رقم هاتف المشترك أولاً لإرسال SMS');
-        phoneEl?.focus();
-        return;
-      }
-      if (global.AndroidApp && global.AndroidApp.composeSms) {
-        global.AndroidApp.composeSms(phone, text);
-      } else {
-        global.location.href = `sms:${phone}?body=${encodeURIComponent(text)}`;
-      }
-    });
+  function getCustomerScopedPayments(customerId) {
+    const D = global.D || { payments: [] };
+    const col = Boolean(global.isCollectorMode?.());
+    const myUid = col ? String(global.AlmunirCloudSync?.getUserUid?.() || '') : '';
+    const today = localDayStr();
+    return (D.payments || [])
+      .filter((p) => String(p.customerId) === String(customerId) && (!col || isCollectorOwnTodayPayment(p, today, myUid)))
+      .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+  }
 
-    copyBtn?.addEventListener('click', async () => {
-      const text = msgEl?.value || smsText;
-      try {
-        await navigator.clipboard.writeText(text);
-        global.showToast?.('تم نسخ النص المختصر للقراءة');
-      } catch {
-        msgEl?.select();
-        global.showToast?.('حدّد النص واضغط نسخ');
-      }
-    });
+  function openCustomerReceiptsModal(customerId, opts = {}) {
+    const D = global.D || { payments: [], customers: [], settings: {} };
+    const s = (D.customers || []).find((x) => String(x.id) === String(customerId)) || null;
+    if (!s) {
+      global.showToast?.('تعذر العثور على بيانات المشترك');
+      return;
+    }
+    if (typeof global.isCustomerInCollectorScope === 'function' && !global.isCustomerInCollectorScope(s)) {
+      global.appNotice?.('هذا المشترك غير موجود ضمن قائمتك الحالية.', 'تنبيه');
+      return;
+    }
 
-    document.getElementById('prmShareCardBtn')?.addEventListener('click', () => {
-      if (typeof global.shareInvoiceCardImage === 'function') {
-        global.shareInvoiceCardImage(b.id, false);
-      } else {
-        global.printInvoice?.(b.id);
-      }
-    });
+    const pays = getCustomerScopedPayments(s.id);
+    if (!pays.length) {
+      global.showToast?.(global.isCollectorMode?.() ? 'لا توجد سندات تحصيل مسجلة لهذا المشترك اليوم' : 'لا توجد سندات تحصيل مسجلة لهذا المشترك بعد');
+      return;
+    }
+    if (pays.length === 1) {
+      openPostReceiptModal(pays[0], false, opts);
+      return;
+    }
+
+    const slipsHtml = pays
+      .map((p, i) =>
+        renderReceiptSlipBlockHtml(p, s, D.settings || {}, {
+          expandMsg: i === 0 && Boolean(opts?.expandMsg),
+          legacyIds: i === 0,
+          idSuffix: `cust-${String(s.id)}-${i}`,
+        })
+      )
+      .join('');
+
+    const title = `سندات التحصيل — ${s.name || 'المشترك'} (${pays.length})`;
+    const body = `<div class="rs-multi-list">${slipsHtml}</div>`;
+    global.openModal?.(title, body, false);
   }
 
   function openPostReceiptModal(paymentOrId, isJustSaved = false, opts = {}) {
@@ -1114,172 +1754,43 @@
     if (!p) return;
 
     const cust = (D.customers || []).find((x) => String(x.id) === String(p.customerId)) || null;
-    const initPhone = String(cust?.phone || '').trim();
     const smsText = buildCompactReceiptSmsText(p, cust);
     const waCaption = buildCompactReceiptWaCaption(p, cust);
-    const before = Number(p.balanceBefore);
-    const after = Number(p.balanceAfter);
-    const hasBal = Number.isFinite(before) && Number.isFinite(after);
-    const grp = normGroup(p.collectorGroup || cust?.group || '');
-    const cCode = deriveCollectorInitials(p.collectorName || '', p.collectorCode || '');
-    const col = Boolean(global.isCollectorMode?.());
-    const showMsgPanel = !isJustSaved || Boolean(opts?.expandMsg);
+
+    // When viewing an existing subscriber's collection receipts (unless explicitly single-only),
+    // show ALL of that subscriber's receipts at their exact original size when multiple exist.
+    if (!isJustSaved && !opts?.singleOnly && p.customerId !== undefined && p.customerId !== null) {
+      const custPays = getCustomerScopedPayments(p.customerId);
+      if (custPays.length > 1) {
+        const ordered = [p, ...custPays.filter((x) => String(x.id) !== String(p.id))];
+        const slipsHtml = ordered
+          .map((rp, i) =>
+            renderReceiptSlipBlockHtml(rp, cust, D.settings || {}, {
+              expandMsg: i === 0 && Boolean(opts?.expandMsg),
+              legacyIds: i === 0,
+              idSuffix: `post-${String(rp.customerId || '')}-${i}`,
+            })
+          )
+          .join('');
+        const title = `سندات التحصيل — ${p.customerName || cust?.name || 'المشترك'} (${ordered.length})`;
+        global.openModal?.(title, `<div class="rs-multi-list">${slipsHtml}</div>`, false);
+        return;
+      }
+    }
 
     const title = isJustSaved ? 'تم إصدار سند القبض بنجاح' : `تفاصيل السند ${p.receipt || ''}`;
-    const body = `
-      <div class="pr-hero">
-        <div class="pr-hero-top">
-          <div>
-            <div class="pr-kicker">${isJustSaved ? 'تم الحفظ وتحديث رصيد المشترك' : 'سند قبض نقدي'}</div>
-            <div class="pr-receipt-no num">${esc(p.receipt || '—')}</div>
-          </div>
-          <div class="pr-amount-box">
-            <small>المبلغ المستلم (نقداً)</small>
-            <strong class="num">${esc(moneyFmt(p.amount))}</strong>
-          </div>
-        </div>
-        <div class="pr-meta-line">
-          <span><b>${esc(p.customerName || '—')}</b></span>
-          ${grp ? `<span>·</span><span>مجموعة ${esc(grp)}</span>` : ''}
-          <span>·</span>
-          <span class="num">${esc(p.date || '')}</span>
-          ${p.collectorName ? `<span>·</span><span>المحصّل: ${esc(p.collectorName)} (${esc(cCode)})</span>` : `<span>·</span><span class="num">${esc(cCode)}</span>`}
-        </div>
-        ${hasBal ? `
-          <div class="pr-bal-strip">
-            <div><small>الرصيد قبل السداد</small><b class="num">${esc(moneyFmt(before))}</b></div>
-            <div><small>المسدد نقداً</small><b class="green num">${esc(moneyFmt(p.amount))}</b></div>
-            <div><small>الرصيد المتبقي</small><b class="${after > 0 ? 'red' : 'green'} num">${esc(moneyFmt(after))}</b></div>
-          </div>
-        ` : ''}
-      </div>
-
-      <div class="actions" style="margin:0 0 10px;justify-content:flex-start;flex-wrap:wrap;gap:6px">
-        <button type="button" class="good" onclick="AlmunirTools.sharePaymentOperation(${jsStr(p.id)})">مشاركة واتساب PDF</button>
-        <button type="button" onclick="closeModal();AlmunirTools.closeAllCardDrawers();printThermalReceipt(${jsStr(p.id)})">طباعة حرارية</button>
-        <button type="button" class="secondary" data-hc-btn="1" onclick="toggleHighContrastField()">وضع الشمس</button>
-        ${showMsgPanel ? '' : '<button type="button" id="prToggleMsgBtn" class="secondary">إرسال رسالة للمشترك (اختياري) ▾</button>'}
-      </div>
-
-      <div id="prSendPanel" class="pr-send-box" style="display:${showMsgPanel ? 'block' : 'none'}">
-        <div class="pr-send-title">إرسال للمشترك (SMS نص مختصر · واتساب سند رسمي PDF)</div>
-        <div class="formgrid" style="grid-template-columns:1fr;gap:6px">
-          <div>
-            <label for="prPhoneInput" style="margin-top:4px">رقم هاتف المشترك (واتساب / SMS)</label>
-            <div style="display:flex;gap:6px;align-items:center">
-              <input id="prPhoneInput" type="tel" inputmode="tel" dir="ltr" style="flex:1;text-align:left" value="${esc(initPhone)}" placeholder="مثال: 771234567 أو +967771234567">
-              ${cust ? `<button type="button" id="prSavePhoneBtn" class="small secondary" style="white-space:nowrap">حفظ الرقم</button>` : ''}
-            </div>
-            ${!initPhone ? '<div class="muted" style="font-size:11.5px;margin-top:3px">لا يوجد رقم مسجل لهذا المشترك — أدخل الرقم واضغط «حفظ الرقم» أو أرسل مباشرة.</div>' : ''}
-          </div>
-          <div>
-            <label for="prMsgText">نص رسالة SMS المختصر (قابل للتعديل قبل الإرسال)</label>
-            <textarea id="prMsgText" rows="4" style="line-height:1.55;font-size:12.5px">${esc(smsText)}</textarea>
-          </div>
-        </div>
-        <div class="actions" style="margin-top:10px">
-          <button type="button" id="prWaPdfBtn" class="good">واتساب (سند PDF رسمي)</button>
-          <button type="button" id="prSmsBtn">إرسال SMS (مختصر)</button>
-          <button type="button" id="prShareCardBtn" class="secondary">صورة البطاقة</button>
-          <button type="button" class="secondary" id="prCopyBtn">نسخ النص</button>
-        </div>
-      </div>
-
-      <div class="pr-foot-actions">
-        <div class="actions">
-          <button type="button" class="small secondary" onclick="reprint(${jsStr(p.id)})">عرض / حفظ PDF</button>
-          ${!col ? `<button type="button" class="small secondary" onclick="closeModal();openEditPayment(${jsStr(p.id)})">تعديل</button>` : ''}
-        </div>
-        <div class="actions">
-          ${isJustSaved ? '<button type="button" class="small good" onclick="closeModal();openPayment()">+ سند قبض آخر</button>' : ''}
-          <button type="button" class="small secondary" onclick="closeModal()">تم / إغلاق</button>
-        </div>
-      </div>
-    `;
-
-    global.openModal?.(title, body);
-    global.syncHighContrastButtons?.();
-
-    const toggleBtn = document.getElementById('prToggleMsgBtn');
-    const sendPanel = document.getElementById('prSendPanel');
-    toggleBtn?.addEventListener('click', () => {
-      if (!sendPanel) return;
-      const open = sendPanel.style.display === 'none';
-      sendPanel.style.display = open ? 'block' : 'none';
-      toggleBtn.textContent = open ? 'إخفاء خيار الرسالة ▴' : 'إرسال رسالة للمشترك (اختياري) ▾';
+    const body = renderReceiptSlipBlockHtml(p, cust, D.settings || {}, {
+      expandMsg: Boolean(opts?.expandMsg),
+      legacyIds: true,
     });
 
-    const phoneEl = document.getElementById('prPhoneInput');
-    const msgEl = document.getElementById('prMsgText');
-    const waPdfBtn = document.getElementById('prWaPdfBtn');
-    const smsBtn = document.getElementById('prSmsBtn');
-    const copyBtn = document.getElementById('prCopyBtn');
+    global.openModal?.(title, body, false);
 
-    const savePhoneBtn = document.getElementById('prSavePhoneBtn');
-    savePhoneBtn?.addEventListener('click', () => {
-      if (!cust || typeof global.saveCustomerPhoneValue !== 'function') return;
-      const ok = global.saveCustomerPhoneValue(cust.id, phoneEl?.value || '');
-      if (ok && savePhoneBtn) {
-        const prevTxt = savePhoneBtn.textContent;
-        savePhoneBtn.textContent = 'تم الحفظ ✓';
-        setTimeout(() => { savePhoneBtn.textContent = prevTxt; }, 1600);
-      }
-    });
-
-    waPdfBtn?.addEventListener('click', () => {
-      const digits = formatWaDigits(phoneEl?.value || '');
-      if (digits.length < 7 && (phoneEl?.value || '').trim()) {
-        global.showToast?.('تحقق من رقم الهاتف أو اتركه فارغاً لاختيار المحادثة داخل واتساب');
-        return;
-      }
-      sharePaymentWhatsAppPdf(p.id, phoneEl?.value || '', waCaption);
-    });
-
-    smsBtn?.addEventListener('click', () => {
-      const phone = cleanSmsPhone(phoneEl?.value || '');
-      const text = msgEl?.value || smsText;
-      if (phone.replace(/\D/g, '').length < 7) {
-        global.showToast?.('أدخل رقم هاتف المشترك أولاً لإرسال SMS');
-        phoneEl?.focus();
-        return;
-      }
-      if (global.AndroidApp && global.AndroidApp.composeSms) {
-        global.AndroidApp.composeSms(phone, text);
-      } else {
-        global.location.href = `sms:${phone}?body=${encodeURIComponent(text)}`;
-      }
-    });
-
-    copyBtn?.addEventListener('click', async () => {
-      const text = msgEl?.value || smsText;
-      try {
-        await navigator.clipboard.writeText(text);
-        global.showToast?.('تم نسخ النص المختصر للسند');
-      } catch {
-        msgEl?.select();
-        global.showToast?.('حدّد النص واضغط نسخ');
-      }
-    });
-
-    const shareCardBtn = document.getElementById('prShareCardBtn');
-    shareCardBtn?.addEventListener('click', async () => {
-      try {
-        const canvas = global.AlmunirPDF?.renderReceiptCardCanvas?.(p, D.settings || {});
-        if (canvas && global.AlmunirPDF?.shareOrDownloadCanvas) {
-          const custName = String(p.customerName || cust?.name || 'المشترك').trim() || 'المشترك';
-          const safeCust = custName.replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'المشترك';
-          await global.AlmunirPDF.shareOrDownloadCanvas(
-            canvas,
-            `${safeCust}.png`,
-            custName,
-            ''
-          );
-        } else {
-          global.reprint?.(p.id);
-        }
-      } catch {
-        global.reprint?.(p.id);
-      }
+    wirePostSlipInteractions({
+      cust,
+      smsText,
+      onPrint: () => global.AlmunirPrinter?.printReceipt?.(p, cust),
+      onWaImage: (ph) => sharePaymentWhatsAppImage(p.id, ph, waCaption),
     });
   }
 
@@ -1566,7 +2077,7 @@
         <div class="formgrid" style="align-items:end">
           <div class="sr-outline-box is-compact" style="flex:1 1 220px">
             <svg class="sr-outline-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-            <input id="remSearchIn" type="search" value="${esc(_remState.query)}" placeholder="بحث…" aria-label="بحث" oninput="AlmunirTools._setRemFilter('query',this.value)" autocomplete="off">
+            <input id="remSearchIn" type="search" value="${esc(_remState.query)}" aria-label="بحث" oninput="AlmunirTools._setRemFilter('query',this.value)" autocomplete="off">
           </div>
           <div>
             <label for="remMinSel" style="margin-top:0">الفئة المستهدفة</label>
@@ -1797,6 +2308,9 @@
     return true;
   }
 
+  let _lastFinanceIndexKey = '';
+  let _cachedFinanceIndex = null;
+
   function buildCustomerFinanceIndex(cycleFilter) {
     const D = global.D || {};
     const col = Boolean(global.isCollectorMode?.());
@@ -1804,12 +2318,18 @@
     const today = localDayStr();
     const curMonth = today.slice(0, 7);
     const activeCycle = cycleFilter || curMonth;
+    const bills = D.bills || [];
+    const pays = D.payments || [];
+    const cacheKey = `${col ? myUid : 'all'}|${activeCycle}|${today}|${bills.length}|${pays.length}|${bills[0]?.id || ''}|${pays[0]?.id || ''}`;
+    if (_cachedFinanceIndex && _lastFinanceIndexKey === cacheKey) {
+      return _cachedFinanceIndex;
+    }
     const latestBillByCust = new Map();
     const cycleBillByCust = new Map();
     const allBillsByCust = new Map();
     const paysByCust = new Map();
 
-    for (const b of (D.bills || [])) {
+    for (const b of bills) {
       const cid = String(b.customerId ?? '');
       if (!cid) continue;
       let bArr = allBillsByCust.get(cid);
@@ -1831,7 +2351,7 @@
       }
     }
 
-    for (const p of (D.payments || [])) {
+    for (const p of pays) {
       if (col && !isCollectorOwnTodayPayment(p, today, myUid)) continue;
       const cid = String(p.customerId ?? '');
       if (!cid) continue;
@@ -1844,10 +2364,14 @@
     }
 
     for (const arr of paysByCust.values()) {
-      arr.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+      if (arr.length > 1) {
+        arr.sort((a, b) => (String(b.date || '') > String(a.date || '') ? 1 : String(b.date || '') < String(a.date || '') ? -1 : 0));
+      }
     }
 
-    return { latestBillByCust, cycleBillByCust, allBillsByCust, paysByCust, col, myUid, today, activeCycle };
+    _lastFinanceIndexKey = cacheKey;
+    _cachedFinanceIndex = { latestBillByCust, cycleBillByCust, allBillsByCust, paysByCust, col, myUid, today, activeCycle };
+    return _cachedFinanceIndex;
   }
 
   function computeCustomerCardStats(s, idx) {
@@ -1892,7 +2416,11 @@
 
   let _openCardDrawers = new Set();
 
+  let _closingCardDrawers = false;
+
   function closeAllCardDrawers() {
+    if (_closingCardDrawers) return;
+    _closingCardDrawers = true;
     _openCardDrawers.clear();
     try {
       document.querySelectorAll('.sc-drawer').forEach((d) => {
@@ -1904,12 +2432,16 @@
       });
       document.querySelectorAll('.sc-vouchers-btn').forEach((b) => {
         b.setAttribute('aria-expanded', 'false');
+        const txt = String(b.textContent || '');
+        if (txt.startsWith('إخفاء السندات')) {
+          b.textContent = txt.replace(/^إخفاء السندات/, 'السندات');
+        }
       });
-      if (typeof global.closeModal === 'function') {
-        global.closeModal();
-      }
       document.body?.classList?.remove('card-details-open');
     } catch {}
+    finally {
+      _closingCardDrawers = false;
+    }
   }
 
   function renderCardDrawerContent(customerId, mode) {
@@ -1921,10 +2453,7 @@
     if (!s) return '<div class="sc-drw-empty">تعذر العثور على بيانات المشترك.</div>';
 
     const members = global.AlmunirCloudSync?.getMembersList?.() || [];
-    const mMap = new Map(members.map((m) => [String(m.uid), m]));
-    const pays = (D.payments || [])
-      .filter((p) => String(p.customerId) === String(s.id) && (!col || isCollectorOwnTodayPayment(p, today, myUid)))
-      .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+    const pays = getCustomerScopedPayments(s.id);
 
     const g = normGroup(s.group);
     const bills = (D.bills || [])
@@ -1938,34 +2467,13 @@
 
     const paysHtml = !isMeterOnly
       ? (pays.length
-          ? pays.slice(0, 12).map((p) => {
-              const m = p._updatedBy ? mMap.get(String(p._updatedBy)) : null;
-              const cName = String(p.collectorName || m?.displayName || '').trim();
-              const cCode = deriveCollectorInitials(cName, p.collectorCode || m?.collectorCode || '', '');
-              return `
-                <div class="sc-rc-item">
-                  <div class="sc-rc-main">
-                    <div class="sc-rc-top">
-                      <span class="sc-rc-no num">${esc(p.receipt || '—')}</span>
-                      <span class="sc-rc-amt green num">${esc(moneyFmt(p.amount))}</span>
-                    </div>
-                    <div class="sc-rc-sub">
-                      <span class="num">${esc(p.date || '—')}</span>
-                      <span>${String(p.method || '').trim() === 'خصم' ? '· خصم' : '· نقداً'}</span>
-                      ${cName ? `<span>· ${esc(cName)} (${esc(cCode)})</span>` : (cCode ? `<span>· ${esc(cCode)}</span>` : '')}
-                      ${p.balanceAfter !== undefined ? `<span>· المتبقي: <b class="num">${esc(fmtPlainNum(p.balanceAfter))}</b></span>` : ''}
-                    </div>
-                  </div>
-                  <div class="btn-row-act sc-rc-acts">
-                    <button type="button" class="small secondary" onclick="${closePrefix}AlmunirTools.sharePaymentOperation(${jsStr(p.id)})">مشاركة</button>
-                    <button type="button" class="small good" onclick="${closePrefix}AlmunirTools.openPostReceiptModal(${jsStr(p.id)},false)">رسالة</button>
-                    <button type="button" class="small secondary" onclick="${closePrefix}reprint(${jsStr(p.id)})">PDF</button>
-                    <button type="button" class="small" data-thermal-btn="1" onclick="${closePrefix}AlmunirTools.closeAllCardDrawers();printThermalReceipt(${jsStr(p.id)})">حراري</button>
-                    ${col ? '' : `<button type="button" class="small secondary" onclick="${closePrefix}openEditPayment(${jsStr(p.id)})">تعديل</button>`}
-                  </div>
-                </div>
-              `;
-            }).join('') + (pays.length > 12 ? `<div class="muted" style="font-size:11.5px;text-align:center;padding:4px 0">يتم عرض أحدث 12 سنداً من أصل ${pays.length}</div>` : '')
+          ? `<div class="rs-multi-list">${pays.map((p, idx) =>
+              renderReceiptSlipBlockHtml(p, s, D.settings || {}, {
+                expandMsg: false,
+                legacyIds: false,
+                idSuffix: `drw-${String(s.id)}-${idx}`,
+              })
+            ).join('')}</div>`
           : `<div class="sc-drw-empty">${col ? 'لا توجد سندات تحصيل مسجلة لهذا المشترك اليوم.' : 'لا توجد سندات تحصيل مسجلة لهذا المشترك بعد.'}</div>`)
       : '';
 
@@ -1977,9 +2485,7 @@
             <span class="muted"> · دورة ${esc(latestBill.cycle || '—')} · ${esc(latestBill.previous)} ← ${esc(latestBill.current)} (${esc(latestBill.units)} K)${col ? '' : ` · <b class="num">${esc(moneyFmt(latestBill.amount))}</b>`}</span>
           </div>
           <div class="btn-row-act">
-            <button type="button" class="small secondary" onclick="${closePrefix}AlmunirTools.shareReadingOperation(${jsStr(latestBill.id)})">مشاركة</button>
-            <button type="button" class="small secondary" onclick="${closePrefix}printInvoice(${jsStr(latestBill.id)})">PDF</button>
-            <button type="button" class="small secondary" data-thermal-btn="1" onclick="${closePrefix}AlmunirTools.closeAllCardDrawers();printThermalInvoice(${jsStr(latestBill.id)})">حراري</button>
+            <button type="button" class="small" onclick="${closePrefix}AlmunirTools.openPostReadingModal(${jsStr(latestBill.id)},false)">تفاصيل القراءة</button>
             <button type="button" class="small good" onclick="${closePrefix}sendInvoiceWhatsApp(${jsStr(latestBill.id)})">واتساب</button>
             ${col ? '' : `<button type="button" class="small secondary" onclick="${closePrefix}openEditBill(${jsStr(latestBill.id)})">تعديل</button>`}
           </div>
@@ -2017,6 +2523,12 @@
       `;
     }
 
+    if (isCashOnly) {
+      return `
+        <div class="sc-rc-list">${paysHtml}</div>
+      `;
+    }
+
     return `
       <div class="sc-drw-head">
         <span>سندات التحصيل <span class="num">(${pays.length})</span>${col ? ' <span class="muted" style="font-size:10.5px">· اليوم</span>' : ''}</span>
@@ -2026,10 +2538,10 @@
       ${billLine}
       <div class="sc-drw-actions">
         <button type="button" class="small good" onclick="openPayment(${jsStr(s.id)})">+ سند قبض</button>
-        ${isCashOnly || suspended ? '' : `<button type="button" class="small" onclick="openMeter(${jsStr(s.id)})">إدخال قراءة</button>`}
+        ${suspended ? '' : `<button type="button" class="small" onclick="openMeter(${jsStr(s.id)})">إدخال قراءة</button>`}
         <button type="button" class="small secondary" onclick="openEditCustomerPhone(${jsStr(s.id)})">${s.phone ? 'تعديل الهاتف' : '+ رقم هاتف'}</button>
         ${toggleStatusBtn}
-        ${!col ? `<button type="button" class="small secondary" onclick="setStatement(${jsStr(s.id)})">كشف PDF</button>` : ''}
+        ${!col ? `<button type="button" class="small secondary" onclick="setStatement(${jsStr(s.id)})">كشف حساب</button>` : ''}
         ${!col && mode === 'customers' ? `${grpSelect}<button type="button" class="small secondary" onclick="openCustomer(${jsStr(s.id)})">تعديل</button><button type="button" class="small danger" onclick="removeCustomer(${jsStr(s.id)})">حذف</button>` : ''}
       </div>
     `;
@@ -2062,7 +2574,7 @@
       startAction = `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap"><button type="button" class="sc-quick-link is-pay" onclick="${closePrefix}openPayment(${jsStr(s.id)})">+ سند قبض</button>${stats.remaining > 0 && hasPhone ? `<button type="button" class="sc-quick-link" style="background:var(--surface-head,#eef4f9);color:var(--title,#0f2c44);border:1px solid var(--line-strong,#b8c9d9)" onclick="AlmunirTools.sendQuickSmsReminder(${jsStr(s.id)})">SMS تذكير</button>` : ''}</div>`;
     } else if (mode === 'meter') {
       startAction = cyBill
-        ? `<div style="display:flex;align-items:center;gap:5px"><span class="sc-meter-done">تمت القراءة</span><button type="button" class="sc-quick-link" style="background:var(--surface-head,#eef4f9);color:var(--title,#0f2c44);border:1px solid var(--line-strong,#b8c9d9)" onclick="AlmunirTools.shareReadingOperation(${jsStr(cyBill.id)})">مشاركة</button></div>`
+        ? `<span class="sc-meter-done">تمت القراءة</span>`
         : (suspended ? '<span class="cust-susp-badge">موقوف</span>' : `<button type="button" class="sc-quick-link is-read" onclick="openMeter(${jsStr(s.id)})">إدخال قراءة</button>`);
     }
 
@@ -2079,23 +2591,23 @@
     const prevRead = s.previousRead !== undefined ? s.previousRead : '—';
     const currRead = s.currentRead !== undefined ? s.currentRead : (s.meter ?? 0);
     const readText = cyBill
-      ? `${esc(cyBill.previous)} ← ${esc(cyBill.current)} (${esc(cyBill.units)} K)`
-      : `${esc(prevRead)} ← ${esc(currRead)}`;
+      ? `<span class="num">${esc(cyBill.previous)}</span> ← <span class="num">${esc(cyBill.current)}</span> (<span class="num">${esc(cyBill.units)}</span> K)`
+      : `<span class="num">${esc(prevRead)}</span> ← <span class="num">${esc(currRead)}</span>`;
     const headMeta = [
-      `عداد <span class="num">${hl(stats.meterNo)}</span>`,
-      !idx.col && g ? `م${esc(g)}` : '',
-    ].filter(Boolean).join(' · ');
+      `<span>عداد <span class="num">${hl(stats.meterNo)}</span></span>`,
+      !idx.col && g ? `<span>م${esc(g)}</span>` : '',
+    ].filter(Boolean).join('<span class="sc-sep" aria-hidden="true">·</span>');
 
     const latestPay = stats.pays[0] || null;
     let infoLine = [
       s.address ? hl(s.address) : '',
-      `القراءة: <span class="num">${readText}</span>`,
+      `القراءة: <span class="sc-read-flow">${readText}</span>`,
     ].filter(Boolean).join(' · ');
 
     let metricsHtml = `
-            <span class="sc-metric"><span class="sc-m-lbl">المتبقي</span> <b class="num sc-m-val ${remClass}">${esc(fmtPlainNum(stats.remaining))} ريال${remSuffix}</b></span>
-            <span class="sc-metric"><span class="sc-m-lbl">${idx.col ? 'تحصيل اليوم' : 'المحصّل'}</span> <b class="num ${stats.collected > 0 ? 'green' : ''}">${esc(fmtPlainNum(stats.collected))} ريال</b></span>
-            ${stats.pays.length > 0 ? `<span class="sc-metric"><span class="sc-m-lbl">عدد السندات</span> <b class="num">${stats.pays.length}</b></span>` : ''}
+            <span class="sc-metric"><span class="sc-m-lbl">المتبقي</span> <b class="sc-m-val ${remClass}"><span class="num">${esc(fmtPlainNum(stats.remaining))}</span> <span class="sc-m-unit">ريال${remSuffix}</span></b></span>
+            <span class="sc-metric"><span class="sc-m-lbl">${idx.col ? 'تحصيل اليوم' : 'المحصّل'}</span> <b class="sc-m-val ${stats.collected > 0 ? 'green' : ''}"><span class="num">${esc(fmtPlainNum(stats.collected))}</span> <span class="sc-m-unit">ريال</span></b></span>
+            ${stats.pays.length > 0 ? `<span class="sc-metric is-count"><span class="sc-m-lbl">عدد السندات</span> <b class="num">${stats.pays.length}</b></span>` : ''}
     `;
 
     let middleFootHtml = `<button type="button" class="sc-vouchers-btn" aria-expanded="${isOpen ? 'true' : 'false'}" onclick="AlmunirTools.toggleCardReceipts(${jsStr(drawerId)},${jsStr(drawerKey)},${jsStr(s.id)},this,${jsStr(mode)})">${esc(vouchersLabel)}</button>`;
@@ -2117,7 +2629,7 @@
       `;
       middleFootHtml = cyBill
         ? `<button type="button" class="sc-vouchers-btn" onclick="AlmunirTools.openPostReadingModal(${jsStr(cyBill.id)},false)">تفاصيل القراءة</button>`
-        : '<span></span>';
+        : `<button type="button" class="sc-vouchers-btn" onclick="AlmunirTools.openReadingDetailsByCustomer(${jsStr(s.id)},'')">تفاصيل القراءة</button>`;
     } else if (mode === 'cash') {
       infoLine = [
         s.address ? hl(s.address) : '',
@@ -2159,6 +2671,54 @@ ${metricsHtml}
       ? `<div class="sc-more-wrap"><button type="button" class="secondary" onclick="${esc(options.onMore)}">عرض المزيد (${rem.toLocaleString('en-US')} متبقي)</button></div>`
       : '';
     return `<div class="${gridCls}">${shown.map((s) => renderSubscriberCardHtml(s, query, options, idx)).join('')}</div>${moreHtml}`;
+  }
+
+  let _activeMountJobId = 0;
+  function cancelProgressiveMounts() {
+    _activeMountJobId++;
+  }
+
+  function mountSubscriberCardsProgressive(containerEl, list, query, opts, tailHtml = '') {
+    if (!containerEl) return;
+    cancelProgressiveMounts();
+    const jobId = _activeMountJobId;
+    const options = opts || {};
+    const items = Array.isArray(list) ? list : [];
+    const limit = Number(options.limit) > 0 ? Math.floor(Number(options.limit)) : 0;
+    const targetList = limit > 0 && items.length > limit ? items.slice(0, limit) : items;
+
+    if (targetList.length <= 40 || typeof requestAnimationFrame !== 'function') {
+      containerEl.innerHTML = renderSubscriberCards(items, query, options) + (tailHtml || '');
+      return;
+    }
+
+    const idx = buildCustomerFinanceIndex(options.cycle || '');
+    const gridCls = options.grid ? 'sc-list sc-list-grid' : 'sc-list';
+    const BATCH_SIZE = 40;
+    const firstBatch = targetList.slice(0, BATCH_SIZE);
+    const remCount = items.length - targetList.length;
+    const moreHtml = remCount > 0 && options.onMore
+      ? `<div class="sc-more-wrap"><button type="button" class="secondary" onclick="${esc(options.onMore)}">عرض المزيد (${remCount.toLocaleString('en-US')} متبقي)</button></div>`
+      : '';
+
+    containerEl.innerHTML = `<div class="${gridCls}">${firstBatch.map((s) => renderSubscriberCardHtml(s, query, options, idx)).join('')}</div>${moreHtml}${tailHtml || ''}`;
+
+    let nextIdx = BATCH_SIZE;
+    const gridEl = containerEl.querySelector('.' + (options.grid ? 'sc-list-grid' : 'sc-list'));
+    if (!gridEl) return;
+
+    function renderNextBatch() {
+      if (_activeMountJobId !== jobId || nextIdx >= targetList.length) return;
+      const chunk = targetList.slice(nextIdx, nextIdx + BATCH_SIZE);
+      nextIdx += BATCH_SIZE;
+      const chunkHtml = chunk.map((s) => renderSubscriberCardHtml(s, query, options, idx)).join('');
+      gridEl.insertAdjacentHTML('beforeend', chunkHtml);
+      if (nextIdx < targetList.length) {
+        requestAnimationFrame(renderNextBatch);
+      }
+    }
+
+    requestAnimationFrame(renderNextBatch);
   }
 
   function renderSingleSubscriberCardView(list, query, opts) {
@@ -2222,8 +2782,8 @@ ${metricsHtml}
     const headMeta = [
       `<span class="num">#${hl(p.receipt || '—')}</span>`,
       `<b class="${disc ? 'amber' : 'green'}">${disc ? 'خصم' : 'نقداً'}</b>`,
-      info.group ? `م${esc(info.group)}` : '',
-    ].filter(Boolean).join(' · ');
+      info.group ? `<span>م${esc(info.group)}</span>` : '',
+    ].filter(Boolean).join('<span class="sc-sep" aria-hidden="true">·</span>');
     const infoParts = [
       `${hl(info.name)}${info.code ? ` <span class="code-chip num">${hl(info.code)}</span>` : ''}`,
       `<span class="num">${esc(p.date || '—')}</span>`,
@@ -2240,15 +2800,13 @@ ${metricsHtml}
           </div>
           <div class="sc-line sc-subline">${infoParts.join(' · ')}</div>
           <div class="sc-line sc-metrics">
-            <span class="sc-metric"><span class="sc-m-lbl">${disc ? 'الخصم' : 'المدفوع'}</span> <b class="num sc-m-val ${disc ? 'amber' : 'green'}">${esc(moneyFmt(p.amount))}</b></span>
-            ${afterTxt !== '—' ? `<span class="sc-metric"><span class="sc-m-lbl">المتبقي</span> <b class="num ${afterCls}">${esc(afterTxt)}</b></span>` : ''}
+            <span class="sc-metric"><span class="sc-m-lbl">${disc ? 'الخصم' : 'المدفوع'}</span> <b class="sc-m-val ${disc ? 'amber' : 'green'}">${esc(moneyFmt(p.amount))}</b></span>
+            ${afterTxt !== '—' ? `<span class="sc-metric"><span class="sc-m-lbl">المتبقي</span> <b class="sc-m-val ${afterCls}">${esc(afterTxt)}</b></span>` : ''}
           </div>
         </div>
         <div class="sc-pay-foot">
           <div class="btn-row-act">
-            <button type="button" class="small secondary" onclick="AlmunirTools.sharePaymentOperation(${jsStr(p.id)})">مشاركة</button>
-            ${disc ? '' : `<button type="button" class="small good" onclick="AlmunirTools.openPostReceiptModal(${jsStr(p.id)},false)">رسالة</button><button type="button" class="small" data-thermal-btn="1" onclick="AlmunirTools.closeAllCardDrawers();printThermalReceipt(${jsStr(p.id)})">حراري</button>`}
-            <button type="button" class="small secondary" onclick="reprint(${jsStr(p.id)})">PDF</button>
+            ${disc ? '' : `<button type="button" class="small good" onclick="AlmunirTools.openPostReceiptModal(${jsStr(p.id)},false)">رسالة</button>`}
             ${!options.col ? `<button type="button" class="small secondary" onclick="openEditPayment(${jsStr(p.id)})">تعديل</button><button type="button" class="small danger" onclick="deletePayment(${jsStr(p.id)})">حذف</button>` : ''}
           </div>
         </div>
@@ -2913,7 +3471,7 @@ ${metricsHtml}
     ` : '';
 
     const readBtnHtml = cyBill
-      ? `<button type="button" class="small secondary" onclick="AlmunirTools.shareReadingOperation(${jsStr(cyBill.id)})">مشاركة القراءة</button><button type="button" class="small" onclick="closeModal();AlmunirTools.closeAllCardDrawers();printThermalInvoice(${jsStr(cyBill.id)})">حراري</button>`
+      ? `<button type="button" class="small" onclick="AlmunirTools.openPostReadingModal(${jsStr(cyBill.id)},false)">تفاصيل القراءة</button>`
       : (suspended ? '' : `<button type="button" class="small good" onclick="closeModal();openMeter(${jsStr(s.id)})">+ قراءة</button>`);
     const toggleBtnHtml = canToggleStatus
       ? `<button type="button" class="small ${suspended ? 'good' : 'warn'}" onclick="closeModal();toggleCustomerStatus(${jsStr(s.id)})">${suspended ? 'تفعيل المشترك' : 'توقيف المشترك'}</button>`
@@ -2945,26 +3503,27 @@ ${metricsHtml}
           `);
 
     const bodyHtml = `
-      <div class="card-info-modal">
-        <div class="card-info-head">
+      <div class="card-info-modal" style="display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:8px;border-bottom:1px solid var(--line)">
           <div>
-            <div class="card-info-title">${esc(s.name || '—')}${suspended ? ' <span class="cust-susp-badge">موقوف</span>' : ''}</div>
-            <div class="card-info-sub">${!col && g ? `م${esc(g)} · ` : ''}عداد: <b class="num">${esc(stats.meterNo)}</b> · ${phoneHtml}</div>
+            <b style="font-size:15px;color:var(--title)">${esc(s.name || '—')}</b>${suspended ? ' <span class="cust-susp-badge">موقوف</span>' : ''}
+            <div class="muted" style="font-size:11.5px;margin-top:2px">عداد: <b class="num">${esc(stats.meterNo)}</b> · ${phoneHtml}</div>
           </div>
-          ${isMeterOnly
-            ? `<div class="card-info-bal ${cyBill ? 'green' : 'amber'}"><small>حالة القراءة</small><strong>${cyBill ? 'تمت القراءة' : (suspended ? 'موقوف' : 'بدون قراءة')}</strong></div>`
-            : `<div class="card-info-bal ${remClass}"><small>المتبقي</small><strong class="num">${esc(fmtPlainNum(stats.remaining))} ريال${remSuffix}</strong></div>`
-          }
+          <div style="text-align:left">
+            <span class="num" style="font-weight:800;font-size:14px;color:${stats.remaining > 0 ? 'var(--red)' : 'var(--green)'}">${esc(fmtPlainNum(stats.remaining))} ريال</span>
+            <div class="muted" style="font-size:10.5px">المتبقي</div>
+          </div>
         </div>
 
-        ${kvHtml}
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;font-size:12px">
+          <div style="background:var(--surface-soft);padding:6px 9px;border-radius:8px"><span>القراءة: </span><b class="num">${esc(prevRead)} ← ${esc(currRead)}</b></div>
+          <div style="background:var(--surface-soft);padding:6px 9px;border-radius:8px"><span>الحالة: </span><b>${cycleStatusHtml}</b></div>
+          ${pays.length > 0 ? `<div style="background:var(--surface-soft);padding:6px 9px;border-radius:8px"><span>عدد السندات</span><b class="num">${pays.length}</b></div>` : ''}
+        </div>
 
-        ${recentActivityHtml}
-
-        <div class="actions" style="margin-top:8px;justify-content:flex-start;gap:6px;flex-wrap:wrap">
+        <div class="actions" style="margin-top:4px;justify-content:flex-start;gap:6px;flex-wrap:wrap">
           ${isCashOnly ? '' : readBtnHtml}
           ${isMeterOnly ? '' : `<button type="button" class="small good" onclick="closeModal();openPayment(${jsStr(s.id)})">+ سند قبض</button>`}
-          ${toggleBtnHtml}
           ${!col && !isMeterOnly ? `<button type="button" class="small secondary" onclick="closeModal();setStatement(${jsStr(s.id)})">كشف حساب</button>` : ''}
           <button type="button" class="small secondary" onclick="closeModal()">إغلاق</button>
         </div>
@@ -2997,70 +3556,14 @@ ${metricsHtml}
       return;
     }
 
-    const members = global.AlmunirCloudSync?.getMembersList?.() || [];
-    const mMap = new Map(members.map((m) => [String(m.uid), m]));
-    const cMap = new Map((D.customers || []).map((c) => [String(c.id), c]));
-    const info = resolvePayCardActor(p, mMap, cMap);
-    const disc = String(p.method || '').trim() === 'خصم';
-
-    const beforeTxt = p.balanceBefore !== undefined ? moneyFmt(p.balanceBefore) : '—';
-    const afterNum = Number(p.balanceAfter);
-    const afterTxt = p.balanceAfter !== undefined ? moneyFmt(afterNum) : '—';
-    const afterCls = p.balanceAfter !== undefined ? (afterNum > 0 ? 'red' : 'green') : '';
-
-    const curBal = s ? Number(s.balance) || 0 : null;
-    const curBalCls = curBal !== null ? (curBal > 0 ? 'red' : (curBal < 0 ? 'green' : '')) : '';
-    const accNo = String(s?.accountNo || s?.legacyCode || '').trim();
-    const meterNo = String(s?.meterNo || p.meterNo || '—');
-    const cleanPhone = cleanSmsPhone(s?.phone || '');
-    const hasPhone = cleanPhone.replace(/\D/g, '').length >= 7;
-    const phoneHtml = hasPhone
-      ? `<a href="tel:${esc(cleanPhone)}" class="num" style="color:#156589;font-weight:700;text-decoration:none">${esc(s.phone)}</a>`
-      : (s?.phone ? `<span class="num">${esc(s.phone)}</span>` : '<span class="muted">غير مسجل</span>');
-
-    const bodyHtml = `
-      <div class="card-info-modal">
-        <div class="card-info-head">
-          <div>
-            <div class="card-info-title">${esc(p.customerName || s?.name || '—')}</div>
-            <div class="card-info-sub">سند # <b class="num">${esc(p.receipt || '—')}</b>${info.group ? ` · م${esc(info.group)}` : ''} · عداد: <b class="num">${esc(meterNo)}</b></div>
-          </div>
-          <div class="card-info-bal ${disc ? 'amber' : 'green'}">
-            <small>${disc ? 'خصم' : 'المستلم'}</small>
-            <strong class="num">${esc(moneyFmt(p.amount))}</strong>
-          </div>
-        </div>
-
-        <div class="card-info-kv">
-          <div class="card-info-cell"><span>المحصّل</span><b>${esc(info.name)}${info.code ? ` <span class="code-chip num">${esc(info.code)}</span>` : ''}</b></div>
-          <div class="card-info-cell"><span>النوع والتاريخ</span><b>${disc ? '<span class="amber">خصم</span>' : '<span class="green">نقدي</span>'} · <span class="num">${esc(p.date || '—')}</span></b></div>
-          <div class="card-info-cell"><span>قبل ← بعد السداد</span><b class="num">${esc(beforeTxt)} ← <span class="${afterCls}">${esc(afterTxt)}</span></b></div>
-          ${curBal !== null ? `<div class="card-info-cell"><span>الرصيد الحالي</span><b class="num ${curBalCls}">${esc(moneyFmt(curBal))}</b></div>` : ''}
-          ${p.note ? `<div class="card-info-cell card-info-span2"><span>ملاحظة</span><b>${esc(p.note)}</b></div>` : ''}
-        </div>
-
-        <div class="actions" style="margin-top:8px;justify-content:flex-start;gap:6px;flex-wrap:wrap">
-          <button type="button" class="small good" onclick="AlmunirTools.sharePaymentOperation(${jsStr(p.id)})">مشاركة السند</button>
-          ${disc ? '' : `<button type="button" class="small" onclick="closeModal();AlmunirTools.closeAllCardDrawers();printThermalReceipt(${jsStr(p.id)})">طباعة حرارية</button>`}
-          <button type="button" class="small secondary" onclick="closeModal();reprint(${jsStr(p.id)})">PDF</button>
-          ${!col ? `<button type="button" class="small secondary" onclick="closeModal();openEditPayment(${jsStr(p.id)})">تعديل</button><button type="button" class="small danger" onclick="closeModal();deletePayment(${jsStr(p.id)})">حذف</button>` : ''}
-          <button type="button" class="small secondary" onclick="closeModal()">إغلاق</button>
-        </div>
-      </div>
-    `;
     closePageSearchOnCardSelect({ clear: true, hideSearch: true });
-    global.openModal?.(`${p.customerName || s?.name || 'المشترك'} — سند ${p.receipt || ''}`, bodyHtml, false);
+    openPostReceiptModal(p, false);
     document.body?.classList?.add('card-details-open');
   }
 
   document.addEventListener('click', (e) => {
     const t = e.target;
     if (!t || typeof t.closest !== 'function') return;
-
-    if (t.closest('[data-thermal-btn="1"], button[onclick*="printThermalReceipt"], button[onclick*="printThermalInvoice"]')) {
-      closeAllCardDrawers();
-      return;
-    }
 
     if (t.closest('button, a, input, select, textarea, label, .sc-drawer, .btn-row-act')) return;
     if (t.closest('.sc-card, .sc-pay-card, .sc-list-row, .cash-search-cust-row, .modern-card, tr[data-card-cid], tr[data-pay-id], tr[data-pay-cid], tr[data-bill-id], tr[data-acc-id]')) {
@@ -3087,7 +3590,15 @@ ${metricsHtml}
     if (!cid) return;
     const mode = host.getAttribute('data-mode') || (host.tagName === 'TR' ? 'meter' : 'customers');
     const billId = host.getAttribute('data-bill-id') || '';
-    openCardInfoModal(cid, mode, billId);
+    if (mode === 'cash') {
+      openCustomerReceiptsModal(cid);
+      return;
+    }
+    if (mode === 'meter' || billId) {
+      openReadingDetailsByCustomer(cid, billId);
+      return;
+    }
+    openCustomerReceiptsModal(cid);
   });
 
   global.deriveCollectorInitials = deriveCollectorInitials;
@@ -3113,10 +3624,19 @@ ${metricsHtml}
     buildReadingShareText,
     shareReadingWhatsAppPdf,
     sharePaymentWhatsAppPdf,
+    shareReadingWhatsAppImage,
+    sharePaymentWhatsAppImage,
+    hasPendingWaShare,
+    openPendingWaChatWithDownload,
+    sharePendingWaNative,
+    shareReadingSystemFile,
+    sharePaymentSystemFile,
     shareReadingOperation,
     sharePaymentOperation,
     openPostReadingModal,
+    openReadingDetailsByCustomer,
     openPostReceiptModal,
+    openCustomerReceiptsModal,
     openOverdueRemindersModal,
     sendQuickSmsReminder,
     sendQuickWaReminderDirect,
@@ -3128,6 +3648,9 @@ ${metricsHtml}
     buildCustomerFinanceIndex,
     computeCustomerCardStats,
     renderSubscriberCards,
+    mountSubscriberCardsProgressive,
+    cancelProgressiveMounts,
+    clearSmartQueryCache,
     renderSingleSubscriberCardView,
     renderSubscriberCardHtml,
     renderPaymentCards,

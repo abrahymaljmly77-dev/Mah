@@ -45,7 +45,7 @@
     const weekday = Number.isInteger(Number(s.backupWeekday)) && Number(s.backupWeekday) >= 0 && Number(s.backupWeekday) <= 6
       ? Number(s.backupWeekday)
       : 5; // Friday default
-    const scope = s.backupScope === 'full' ? 'full' : 'ledger';
+    const scope = 'ledger';
     return {
       enabled: Boolean(s.backupEnabled),
       time: timeRaw,
@@ -156,6 +156,59 @@
     return nowMins >= dueMins;
   }
 
+  function bytesToBase64(bytes) {
+    if (global.almunirBackup?.bytesToBase64) return global.almunirBackup.bytesToBase64(bytes);
+    const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < arr.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, arr.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function base64ToBytes(b64) {
+    const bin = atob(String(b64 || ''));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function buildCompactArtifact(payload, baseName) {
+    if (global.almunirBackup?.buildCompressedBackup) {
+      return await global.almunirBackup.buildCompressedBackup(payload, baseName);
+    }
+    const jsonStr = JSON.stringify(payload);
+    const raw = typeof TextEncoder === 'function' ? new TextEncoder().encode(jsonStr) : new Uint8Array(0);
+    const cleanBase = String(baseName || 'backup').replace(/\.json(\.gz)?$/i, '');
+    return {
+      bytes: raw,
+      rawBytes: raw.length,
+      size: raw.length,
+      gzipped: false,
+      fileName: `${cleanBase}.json`,
+      mimeType: 'application/json;charset=utf-8',
+      jsonStr,
+    };
+  }
+
+  async function readSnapshotObject(snap) {
+    if (!snap) throw new Error('النسخة غير موجودة');
+    if (snap.gz) {
+      const bytes = base64ToBytes(snap.gz);
+      if (global.almunirBackup?.parseBackupBytes) {
+        return await global.almunirBackup.parseBackupBytes(bytes);
+      }
+      if (typeof DecompressionStream !== 'function') {
+        throw new Error('المتصفح لا يدعم فك ضغط هذه النسخة');
+      }
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+      const text = await new Response(stream).text();
+      return JSON.parse(text);
+    }
+    return JSON.parse(snap.json);
+  }
+
   async function runAutoBackup(reason = 'scheduled') {
     if (running) return { ok: false, skipped: true };
     const bridge = global.almunirBackup;
@@ -164,23 +217,18 @@
     running = true;
     try {
       const cfg = getConfig();
-      const scope = cfg.scope === 'full' ? 'full' : 'ledger';
-      const payload = scope === 'full' ? bridge.getFullPayload() : bridge.getAccountPayload();
-      const jsonStr = JSON.stringify(payload);
-      const bytes = typeof TextEncoder === 'function' ? new TextEncoder().encode(jsonStr).length : jsonStr.length;
+      const scope = 'ledger';
+      const payload = bridge.getAccountPayload();
       const now = new Date();
       const nowIso = now.toISOString();
       const stamp = `${localDateKey(now)}_${pad(now.getHours())}-${pad(now.getMinutes())}`;
-      const fileName = scope === 'full'
-        ? `نسخة-آلية-كاملة-${stamp}.json`
-        : `نسخة-آلية-دفتر-الحسابات-${stamp}.json`;
+      const baseName = `نسخة-آلية-دفتر-الحسابات-والختامي-${stamp}`;
+      const artifact = await buildCompactArtifact(payload, baseName);
+      const fileName = artifact.fileName;
+      const bytes = artifact.size;
 
-      const accCount = scope === 'full'
-        ? (payload.data?.accounts?.length || 0)
-        : (payload.accounts?.length || 0);
-      const ledCount = scope === 'full'
-        ? (payload.data?.ledger?.length || 0)
-        : (payload.ledger?.length || 0);
+      const accCount = payload.accounts?.length || 0;
+      const ledCount = payload.ledger?.length || 0;
 
       const destinations = [];
 
@@ -194,10 +242,16 @@
           reason,
           accounts: accCount,
           ledger: ledCount,
+          netClosing: payload.closingSummary?.netBalance ?? null,
           size: bytes,
+          gzipped: Boolean(artifact.gzipped),
           driveSynced: false,
-          json: jsonStr,
         };
+        if (artifact.gzipped) {
+          snap.gz = bytesToBase64(artifact.bytes);
+        } else {
+          snap.json = artifact.jsonStr;
+        }
         const list = readHistory();
         list.unshift(snap);
         if (writeHistory(list)) {
@@ -229,10 +283,14 @@
         }
       }
 
-      // 3. Optional auto-download JSON file to device Downloads folder
-      if (cfg.destDownload && typeof global.download === 'function' && reason !== 'on_change') {
+      // 3. Optional auto-download compact backup file to device Downloads folder
+      if (cfg.destDownload && reason !== 'on_change') {
         try {
-          global.download(JSON.stringify(payload, null, 2), fileName, 'application/json;charset=utf-8');
+          if (global.almunirBackup?.downloadBinary) {
+            global.almunirBackup.downloadBinary(artifact.bytes, artifact.fileName, artifact.mimeType);
+          } else if (typeof global.download === 'function') {
+            global.download(artifact.bytes, artifact.fileName, artifact.mimeType);
+          }
           destinations.push('ملف تنزيلات');
         } catch {}
       }
@@ -267,14 +325,14 @@
     }, 2500);
   }
 
-  function restoreSnapshot(id) {
+  async function restoreSnapshot(id) {
     const snap = readHistory().find((x) => x.id === id);
     if (!snap) {
       global.appNotice?.('تعذر العثور على هذه النسخة');
       return;
     }
     try {
-      const obj = JSON.parse(snap.json);
+      const obj = await readSnapshotObject(snap);
       if (obj.format === 'almunir-account-book-backup') {
         global.appConfirm?.(
           `استعادة ودمج ${snap.accounts} حساب و${snap.ledger} حركة من نسخة ${snap.fileName} دون حذف الحركات الحالية؟`,
@@ -300,14 +358,31 @@
     }
   }
 
-  function downloadSnapshot(id) {
+  async function downloadSnapshot(id) {
     const snap = readHistory().find((x) => x.id === id);
-    if (!snap || typeof global.download !== 'function') return;
+    if (!snap) return;
     try {
-      const pretty = JSON.stringify(JSON.parse(snap.json), null, 2);
-      global.download(pretty, snap.fileName, 'application/json;charset=utf-8');
+      if (snap.gz) {
+        const bytes = base64ToBytes(snap.gz);
+        const dlName = /\.gz$/i.test(snap.fileName || '') ? snap.fileName : `${snap.fileName || 'backup.json'}.gz`;
+        if (global.almunirBackup?.downloadBinary) {
+          global.almunirBackup.downloadBinary(bytes, dlName, 'application/gzip');
+        } else if (typeof global.download === 'function') {
+          global.download(bytes, dlName, 'application/gzip');
+        }
+        return;
+      }
+      const parsed = JSON.parse(snap.json);
+      const artifact = await buildCompactArtifact(parsed, snap.fileName || 'backup');
+      if (global.almunirBackup?.downloadBinary) {
+        global.almunirBackup.downloadBinary(artifact.bytes, artifact.fileName, artifact.mimeType);
+      } else if (typeof global.download === 'function') {
+        global.download(artifact.bytes, artifact.fileName, artifact.mimeType);
+      }
     } catch {
-      global.download(snap.json, snap.fileName, 'application/json;charset=utf-8');
+      if (snap.json && typeof global.download === 'function') {
+        global.download(snap.json, snap.fileName || 'backup.json', 'application/json;charset=utf-8');
+      }
     }
   }
 
@@ -334,7 +409,7 @@
       backupTime: /^\d{2}:\d{2}$/.test(time) ? time : '23:00',
       backupFreq: freq,
       backupWeekday: weekday,
-      backupScope: scope,
+      backupScope: 'ledger',
       backupDestLocal: destLocal,
       backupDestDrive: destDrive,
       backupDestDownload: destDownload,
@@ -402,7 +477,7 @@
         histEl.innerHTML = list.map((s) => {
           const dt = new Date(s.at);
           const dtStr = Number.isNaN(dt.getTime()) ? s.at : `${localDateKey(dt)} · ${localTimeStr(dt)}`;
-          const kind = s.scope === 'full' ? 'كاملة' : 'دفتر الحسابات';
+          const kind = s.scope === 'full' ? 'كاملة (قديمة)' : 'دفتر الحسابات والختامي';
           const reasonTxt = s.reason === 'manual' ? 'يدوي' : (s.reason === 'on_change' ? 'تلقائي عند التعديل' : 'مجدول');
           const syncTxt = s.driveSynced ? ' · مرفوعة لـ Drive' : '';
           const safeId = JSON.stringify(String(s.id ?? '')).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '\\u003c');

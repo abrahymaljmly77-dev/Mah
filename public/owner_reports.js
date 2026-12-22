@@ -2,7 +2,8 @@
 (function (global) {
   'use strict';
 
-  let _subTab = 'summary'; // 'summary' | 'readings_summary' | 'payments' | 'readings' | 'unread' | 'overdue'
+  let _viewScreen = 'menu'; // 'menu' | 'readings_summary' | 'summary' | 'overdue' | 'unread' | 'payments' | 'readings'
+  let _subTab = 'readings_summary'; // 'readings_summary' | 'summary' | 'overdue' | 'unread' | 'payments' | 'readings'
   let _quickRange = 'month'; // 'today' | 'yesterday' | 'week' | 'this_week' | 'last30' | 'month' | 'prev_month' | 'quarter' | 'year' | 'all' | 'month_pick' | 'custom'
   let _initialized = false;
   let _saveDiscountLock = false;
@@ -12,6 +13,12 @@
   let _showZero = false;
   let _drillCollector = ''; // '' or actor key when tapped inside summary / readings_summary
   let _menuBound = false;
+  let _debtShowResults = false;
+  let _debtGroups = new Set(['1', '2', '3', '4', 'none']); // 'none' = غير مصنّف
+  let _debtCycle = ''; // '' = الكل, otherwise 'YYYY-MM'
+  let _debtCustomerId = ''; // '' = لم يتم الاختيار
+  let _debtStatusActive = true;
+  let _debtStatusClosed = false;
   const OR_STATE_KEY = 'almunir_or_period_v1';
 
   const esc = (s) =>
@@ -476,13 +483,247 @@
     setQuickRange('month');
   }
 
+  function showMenu() {
+    _viewScreen = 'menu';
+    _drillCollector = '';
+    _debtShowResults = false;
+    closeReportMenu();
+    render({ force: true });
+  }
+
+  function openReportScreen(screen) {
+    _subTab = screen || 'readings_summary';
+    _viewScreen = _subTab;
+    _drillCollector = '';
+    _debtShowResults = _subTab === 'overdue' ? false : true;
+    const sel = document.getElementById('orCollector');
+    if (sel) sel.value = 'all';
+    closeReportMenu();
+    render({ force: true });
+  }
+
+  function backToDebtFilter() {
+    _drillCollector = '';
+    _debtShowResults = false;
+    const sel = document.getElementById('orCollector');
+    if (sel) sel.value = 'all';
+    render({ force: true });
+  }
+
+  function showDebtReport() {
+    syncDebtDatesFromPanel();
+    _subTab = 'overdue';
+    _viewScreen = 'overdue';
+    _drillCollector = '';
+    _debtShowResults = true;
+    render({ force: true });
+  }
+
+  function syncDebtDatesFromPanel() {
+    const df = document.getElementById('orDebtFrom');
+    const dt = document.getElementById('orDebtTo');
+    const f = document.getElementById('orFrom');
+    const t = document.getElementById('orTo');
+    if (df && f) f.value = df.value;
+    if (dt && t) t.value = dt.value;
+    _initialized = true;
+    _quickRange = (!f?.value && !t?.value) ? 'all' : 'custom';
+    savePeriodState();
+  }
+
+  function onDebtStatusChange() {
+    const actEl = document.getElementById('orDebtStatusActive');
+    const clsEl = document.getElementById('orDebtStatusClosed');
+    _debtStatusActive = actEl ? Boolean(actEl.checked) : true;
+    _debtStatusClosed = clsEl ? Boolean(clsEl.checked) : false;
+    if (_debtShowResults) render({ force: true });
+  }
+
+  function resetDebtFilters() {
+    _debtGroups = new Set(['1', '2', '3', '4', 'none']);
+    _debtCycle = '';
+    _debtCustomerId = '';
+    _debtStatusActive = true;
+    _debtStatusClosed = false;
+    _drillCollector = '';
+    const actEl = document.getElementById('orDebtStatusActive');
+    const clsEl = document.getElementById('orDebtStatusClosed');
+    if (actEl) actEl.checked = true;
+    if (clsEl) clsEl.checked = false;
+    _quickRange = 'month';
+    const rng = computeQuickDates('month');
+    const f = document.getElementById('orFrom');
+    const t = document.getElementById('orTo');
+    const df = document.getElementById('orDebtFrom');
+    const dt = document.getElementById('orDebtTo');
+    if (f) f.value = rng.from;
+    if (t) t.value = rng.to;
+    if (df) df.value = rng.from;
+    if (dt) dt.value = rng.to;
+    savePeriodState();
+    syncDebtFilterLabels();
+    if (_debtShowResults) render({ force: true });
+  }
+
+  function formatDebtGroupsLabel() {
+    const allKeys = ['1', '2', '3', '4', 'none'];
+    if (_debtGroups.size === 0 || allKeys.every((k) => _debtGroups.has(k))) return 'الكل';
+    const numbered = ['1', '2', '3', '4'].filter((k) => _debtGroups.has(k));
+    if (_debtGroups.has('none')) numbered.push('غير مصنّف');
+    return numbered.join(' , ') || 'بدون';
+  }
+
+  function syncDebtFilterLabels() {
+    const df = document.getElementById('orDebtFrom');
+    const dt = document.getElementById('orDebtTo');
+    const f = document.getElementById('orFrom');
+    const t = document.getElementById('orTo');
+    if (df && f && df.value !== f.value) df.value = f.value;
+    if (dt && t && dt.value !== t.value) dt.value = t.value;
+
+    const grpEl = document.getElementById('orDebtGroupsText');
+    if (grpEl) grpEl.textContent = formatDebtGroupsLabel();
+
+    const cycEl = document.getElementById('orDebtCycleText');
+    if (cycEl) cycEl.textContent = _debtCycle ? arabicMonthLabel(_debtCycle) : 'الكل';
+
+    const custEl = document.getElementById('orDebtCustomerText');
+    if (custEl) {
+      const s = _debtCustomerId ? (global.D?.customers || []).find((x) => String(x.id) === String(_debtCustomerId)) : null;
+      custEl.textContent = s ? s.name : 'لم يتم الاختيار';
+      custEl.classList.toggle('is-empty', !s);
+    }
+    const actEl = document.getElementById('orDebtStatusActive');
+    const clsEl = document.getElementById('orDebtStatusClosed');
+    if (actEl) actEl.checked = _debtStatusActive;
+    if (clsEl) clsEl.checked = _debtStatusClosed;
+  }
+
+  function openDebtGroupsModal() {
+    const opts = [
+      { key: '1', label: 'مجموعة 1' },
+      { key: '2', label: 'مجموعة 2' },
+      { key: '3', label: 'مجموعة 3' },
+      { key: '4', label: 'مجموعة 4' },
+      { key: 'none', label: 'غير مصنّف' },
+    ];
+    const allChecked = opts.every((o) => _debtGroups.has(o.key));
+    const html = `
+      <div class="or-pick-list">
+        <label class="or-pick-opt">
+          <span><b>تحديد كل المجموعات</b></span>
+          <input type="checkbox" id="orGrpAllCb" ${allChecked ? 'checked' : ''} onchange="document.querySelectorAll('.or-grp-cb').forEach(c=>{c.checked=this.checked})">
+        </label>
+        ${opts.map((o) => `<label class="or-pick-opt">
+          <span>${esc(o.label)}</span>
+          <input type="checkbox" class="or-grp-cb" value="${esc(o.key)}" ${_debtGroups.has(o.key) ? 'checked' : ''}>
+        </label>`).join('')}
+      </div>
+      <div class="actions" style="margin-top:12px">
+        <button type="button" class="good" onclick="AlmunirOwnerReports._applyDebtGroupsModal()">موافق</button>
+        <button type="button" class="secondary" onclick="closeModal()">إلغاء</button>
+      </div>
+    `;
+    global.openModal?.('اختر المجموعات', html);
+  }
+
+  function _applyDebtGroupsModal() {
+    const cbs = Array.from(document.querySelectorAll('.or-grp-cb'));
+    const next = new Set(cbs.filter((c) => c.checked).map((c) => c.value));
+    _debtGroups = next;
+    global.closeModal?.();
+    syncDebtFilterLabels();
+  }
+
+  function openDebtCycleModal() {
+    const bills = global.D?.bills || [];
+    const set = new Set();
+    const curYm = localDay().slice(0, 7);
+    if (curYm) set.add(curYm);
+    for (const b of bills) {
+      const cy = billCycleOf(b);
+      if (cy) set.add(cy);
+    }
+    const cycles = Array.from(set).sort((a, b) => b.localeCompare(a));
+    const html = `
+      <div class="or-pick-list">
+        <button type="button" class="or-pick-opt" onclick="AlmunirOwnerReports._pickDebtCycle('')" style="justify-content:space-between">
+          <span><b>الكل (جميع الدورات)</b></span>
+          <span>${_debtCycle === '' ? '✓' : ''}</span>
+        </button>
+        ${cycles.map((cy) => `<button type="button" class="or-pick-opt" onclick="AlmunirOwnerReports._pickDebtCycle(${jsStr(cy)})" style="justify-content:space-between">
+          <span>${esc(arabicMonthLabel(cy))} <small class="muted num">(${esc(cy)})</small></span>
+          <span>${_debtCycle === cy ? '✓' : ''}</span>
+        </button>`).join('')}
+      </div>
+      <div class="actions" style="margin-top:10px">
+        <button type="button" class="secondary" onclick="closeModal()">إغلاق</button>
+      </div>
+    `;
+    global.openModal?.('اختر الدور', html);
+  }
+
+  function _pickDebtCycle(cy) {
+    _debtCycle = cy || '';
+    global.closeModal?.();
+    syncDebtFilterLabels();
+  }
+
+  function openDebtCustomerModal() {
+    const html = `
+      <label for="orDebtCustSearch">بحث عن مشترك (الاسم / العداد / الهاتف)</label>
+      <input id="orDebtCustSearch" type="search" aria-label="بحث عن مشترك" oninput="AlmunirOwnerReports._filterDebtCustList()" autocomplete="off" style="margin-bottom:8px">
+      <div id="orDebtCustPickList" class="or-pick-list"></div>
+      <div class="actions" style="margin-top:10px">
+        <button type="button" class="secondary" onclick="closeModal()">إغلاق</button>
+      </div>
+    `;
+    global.openModal?.('اختر المشترك', html);
+    _filterDebtCustList();
+    setTimeout(() => document.getElementById('orDebtCustSearch')?.focus(), 40);
+  }
+
+  function _filterDebtCustList() {
+    const wrap = document.getElementById('orDebtCustPickList');
+    if (!wrap) return;
+    const q = (document.getElementById('orDebtCustSearch')?.value || '').trim();
+    const list = getSortedCustomers();
+    const filtered = q
+      ? list.filter((s) => matchSearch(`${s.name || ''} ${s.meterNo || ''} ${s.phone || ''} ${s.accountNo || ''} ${s.address || ''}`, q))
+      : list;
+    const clearRow = `<button type="button" class="or-pick-opt" onclick="AlmunirOwnerReports._pickDebtCustomer('')" style="justify-content:space-between">
+      <span><b>لم يتم الاختيار (جميع المشتركين)</b></span>
+      <span>${!_debtCustomerId ? '✓' : ''}</span>
+    </button>`;
+    const rows = filtered.slice(0, 120).map((s) => {
+      const g = normGroup(s.group);
+      return `<button type="button" class="or-pick-opt" onclick="AlmunirOwnerReports._pickDebtCustomer(${jsStr(s.id)})" style="justify-content:space-between">
+        <span>${esc(s.name)}${g ? ` <small class="muted">· م${esc(g)}</small>` : ''}</span>
+        <span class="num ${(Number(s.balance) || 0) > 0 ? 'red' : 'green'}">${esc(numFmt(s.balance))}</span>
+      </button>`;
+    }).join('');
+    wrap.innerHTML = clearRow + (rows || '<div class="empty">لا توجد نتائج مطابقة.</div>');
+  }
+
+  function _pickDebtCustomer(cid) {
+    _debtCustomerId = cid ? String(cid) : '';
+    global.closeModal?.();
+    syncDebtFilterLabels();
+  }
+
   function setSubTab(tab) {
-    _subTab = tab || 'summary';
-    if (_subTab === 'summary' || _subTab === 'readings_summary') {
+    _subTab = tab || 'readings_summary';
+    _viewScreen = _subTab;
+    if (_subTab === 'overdue') _debtShowResults = true;
+    if (_subTab === 'summary' || _subTab === 'readings_summary' || _subTab === 'overdue') {
+      const sel = document.getElementById('orCollector');
+      if (_drillCollector && sel && sel.value === _drillCollector) {
+        sel.value = 'all';
+      }
       _drillCollector = '';
     }
     closeReportMenu();
-    document.querySelectorAll('#orSubTabs button, #cashMergedTabs button[data-ortab]').forEach((b) => {
+    document.querySelectorAll('#orSubTabs button, #customersReportTabs button, #cashMergedTabs button[data-ortab]').forEach((b) => {
       const t = b.dataset.ortab;
       const isMatch =
         t === _subTab ||
@@ -524,24 +765,22 @@
       _drillCollector = '';
       const sel = document.getElementById('orCollector');
       if (sel) sel.value = 'all';
-      render();
+      render({ force: true });
       return;
     }
     if (_subTab === 'payments') {
-      setSubTab('summary');
+      openReportScreen('summary');
       return;
     }
     if (_subTab === 'readings') {
-      setSubTab('readings_summary');
+      openReportScreen('readings_summary');
       return;
     }
-    if (typeof global.setCashMergedTab === 'function') {
-      global.setCashMergedTab('vouchers');
+    if (_subTab === 'overdue' && _debtShowResults) {
+      backToDebtFilter();
       return;
     }
-    if (typeof global.show === 'function') {
-      global.show('cash');
-    }
+    showMenu();
   }
 
   function toggleAdvFilters(force) {
@@ -587,10 +826,14 @@
 
   function openForCollector(key) {
     ensureDefaults();
-    global.show?.('cash');
-    if (typeof global.setCashMergedTab === 'function') {
-      global.setCashMergedTab('summary');
+    const sec = document.getElementById('ownerReports');
+    const parentPage = sec?.closest('.page');
+    if (parentPage && parentPage.id) {
+      if (!parentPage.classList.contains('active')) global.show?.(parentPage.id);
+    } else {
+      global.show?.('customers');
     }
+    setSubTab('summary');
     const sel = document.getElementById('orCollector');
     if (sel) sel.value = key || 'all';
     _drillCollector = key && key !== 'all' ? key : '';
@@ -737,6 +980,25 @@
           return resolveActor(b._updatedBy, '', '', '', c, mMap).key === cf;
         });
 
+    const billMatchesDebtCycle = (b) => {
+      if (_subTab === 'overdue' && _debtCycle) {
+        return billCycleOf(b) === _debtCycle;
+      }
+      return billInPeriod(b);
+    };
+
+    const debtCustomerPass = (s) => {
+      if (!s) return false;
+      if (_subTab !== 'overdue') return true;
+      if (_debtCustomerId && String(s.id) !== String(_debtCustomerId)) return false;
+      const gKey = normGroup(s.group) || 'none';
+      if (!_debtGroups.has(gKey)) return false;
+      const isClosed = String(s.status || '').trim() === 'suspended';
+      if (isClosed && !_debtStatusClosed) return false;
+      if (!isClosed && !_debtStatusActive) return false;
+      return true;
+    };
+
     // Scoped customers (for total overall debt & period debt)
     const selectedActor = cf !== 'all' ? actorCatalog.get(cf) : null;
     const effectiveGroupForCust = gf !== 'all' ? gf : (selectedActor?.assignedGroup || 'all');
@@ -745,6 +1007,7 @@
       const g = normGroup(s.group);
       if (effectiveGroupForCust === 'none' && g !== '') return false;
       if (['1', '2', '3', '4'].includes(effectiveGroupForCust) && g !== effectiveGroupForCust) return false;
+      if (!debtCustomerPass(s)) return false;
       if (searchQ) {
         const hay = `${s.name || ''} ${s.meterNo || ''} ${s.phone || ''} ${s.accountNo || ''} ${s.legacyCode || ''} ${s.address || ''} ${s.balance ?? ''}`;
         if (!matchSearch(hay, searchQ)) return false;
@@ -754,19 +1017,27 @@
 
     const scopedCustIds = new Set(scopedCustomers.map((s) => String(s.id)));
 
-    // Per-customer period movement (billed - cash - discounts in [from..to])
+    // Per-customer period movement (billed, paid+disc, net in [from..to] or selected debt cycle)
+    const periodBilledByCustC = new Map();
+    const periodPaidByCustC = new Map();
     const periodNetByCustC = new Map();
     for (const b of D.bills || []) {
       const cid = String(b.customerId);
-      if (!scopedCustIds.has(cid)) continue;
-      if (!billInPeriod(b)) continue;
-      periodNetByCustC.set(cid, (periodNetByCustC.get(cid) || 0) + cents(b.amount));
+      if (!billMatchesDebtCycle(b)) continue;
+      const amtC = cents(b.amount);
+      periodBilledByCustC.set(cid, (periodBilledByCustC.get(cid) || 0) + amtC);
+      if (scopedCustIds.has(cid)) {
+        periodNetByCustC.set(cid, (periodNetByCustC.get(cid) || 0) + amtC);
+      }
     }
     for (const p of D.payments || []) {
       const cid = String(p.customerId);
-      if (!scopedCustIds.has(cid)) continue;
       if (!inRange(payDateOf(p))) continue;
-      periodNetByCustC.set(cid, (periodNetByCustC.get(cid) || 0) - cents(p.amount));
+      const amtC = cents(p.amount);
+      periodPaidByCustC.set(cid, (periodPaidByCustC.get(cid) || 0) + amtC);
+      if (scopedCustIds.has(cid)) {
+        periodNetByCustC.set(cid, (periodNetByCustC.get(cid) || 0) - amtC);
+      }
     }
 
     const overdueCustomers = scopedCustomers
@@ -795,6 +1066,10 @@
           groupDebtCount: 0,
           groupDebtC: 0,
           periodDebtC: 0,
+          debtBilledC: 0,
+          debtPaidC: 0,
+          touchedCustIds: new Set(),
+          groupCustomers: [],
         };
         summaryMap.set(actor.key, row);
       }
@@ -812,6 +1087,7 @@
       const c = cMap.get(String(p.customerId));
       const a = resolveActor(p._updatedBy, p.collectorName, p.collectorCode, p.collectorGroup, c, mMap);
       const row = ensureRow(a);
+      if (p.customerId !== undefined && p.customerId !== null) row.touchedCustIds.add(String(p.customerId));
       if (isDiscount(p)) {
         row.discCount++;
         row.discTotalC += cents(p.amount);
@@ -819,12 +1095,28 @@
         row.payCount++;
         row.payTotalC += cents(p.amount);
       }
+      if (_subTab === 'overdue' && debtCustomerPass(c)) {
+        row.debtPaidC += cents(p.amount);
+      }
+    }
+
+    for (const b of D.bills || []) {
+      if (_subTab === 'overdue' ? !billMatchesDebtCycle(b) : !billsInPeriod.includes(b)) continue;
+      if (_subTab === 'overdue') {
+        const c = cMap.get(String(b.customerId));
+        if (!debtCustomerPass(c)) continue;
+        const a = resolveActor(b._updatedBy, '', '', '', c, mMap);
+        if (!groupPass(a.group)) continue;
+        const row = ensureRow(a);
+        row.debtBilledC += cents(b.amount);
+      }
     }
 
     for (const b of billsInPeriod) {
       const c = cMap.get(String(b.customerId));
       const a = resolveActor(b._updatedBy, '', '', '', c, mMap);
       const row = ensureRow(a);
+      if (b.customerId !== undefined && b.customerId !== null) row.touchedCustIds.add(String(b.customerId));
       row.readCount++;
       row.readUnits += Number(b.units) || 0;
       row.readBilledC += cents(b.amount);
@@ -848,10 +1140,15 @@
       (s) => !readCustIdsForProgress.has(String(s.id))
     );
 
+    const hasCollectorMembers = members.some((m) => m.role === 'collector');
     for (const row of summaryMap.values()) {
-      const grpCusts = row.assignedGroup
+      const rawGrpCusts = row.assignedGroup
         ? customers.filter((s) => normGroup(s.group) === row.assignedGroup)
-        : customers;
+        : (!hasCollectorMembers && row.key === 'unassigned'
+            ? customers
+            : customers.filter((s) => row.touchedCustIds.has(String(s.id)) || (!normGroup(s.group) && row.key === 'unassigned')));
+      const grpCusts = _subTab === 'overdue' ? rawGrpCusts.filter(debtCustomerPass) : rawGrpCusts;
+      row.groupCustomers = grpCusts;
       const activeGrpCusts = grpCusts.filter(
         (s) => String(s.status || '').trim() !== 'suspended'
       );
@@ -862,7 +1159,9 @@
       const debtors = grpCusts.filter((s) => (Number(s.balance) || 0) > 0);
       row.groupDebtCount = debtors.length;
       row.groupDebtC = sumCents(debtors, (s) => Math.max(0, Number(s.balance) || 0));
-      row.periodDebtC = row.readBilledC - row.payTotalC - row.discTotalC;
+      row.periodDebtC = _subTab === 'overdue'
+        ? (row.debtBilledC - row.debtPaidC)
+        : (row.readBilledC - row.payTotalC - row.discTotalC);
     }
 
     const summaryRows = Array.from(summaryMap.values()).sort(
@@ -870,6 +1169,11 @@
     );
 
     const spanDays = from && to ? daysBetweenInclusive(from, to) : 0;
+    const periodRangeText = !hasRange
+      ? 'جميع الفترات'
+      : (from && to
+          ? `من ${from} إلى ${to}`
+          : (from ? `من ${from} حتى الآن` : `حتى ${to}`));
     let periodLabel = 'جميع الفترات';
     if (hasRange) {
       if (from && to && from === to) {
@@ -910,6 +1214,7 @@
       dateMode,
       searchQ,
       periodLabel,
+      periodRangeText,
       selectedActor,
       filteredAllPayments,
       filteredCashPayments,
@@ -920,6 +1225,8 @@
       readDoneInScope,
       readPctInScope,
       overdueCustomers,
+      periodBilledByCustC,
+      periodPaidByCustC,
       periodNetByCustC,
       summaryRows,
       totalPayC,
@@ -947,9 +1254,6 @@
       ? `<div class="or-drill-bar">
           <button type="button" class="small secondary" onclick="AlmunirOwnerReports.handleBackBtn()">‹ رجوع للمحصلين</button>
           <span class="or-drill-title">${ds.cf !== 'all' && ds.selectedActor ? esc(ds.selectedActor.name) : 'جميع السندات'} <span class="muted num">(${ds.filteredAllPayments.length})</span></span>
-          <span class="actions" style="gap:5px">
-            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.printThermal()">حراري</button>
-          </span>
         </div>`
       : '';
     const isDiscOnly = ds.payKind === 'discount';
@@ -986,10 +1290,8 @@
           : '—',
         `<div class="btn-row-act">
           <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(p.customerId)})">كشف</button>
-          <button type="button" class="small secondary" onclick="AlmunirTools.sharePaymentOperation(${jsStr(p.id)})">مشاركة</button>
           ${disc ? '' : `<button type="button" class="small good" onclick="AlmunirTools.openPostReceiptModal(${jsStr(p.id)},false)">رسالة</button>`}
           <button type="button" class="small secondary" onclick="openEditPayment(${jsStr(p.id)})">تعديل</button>
-          <button type="button" class="small secondary" onclick="reprint(${jsStr(p.id)})">PDF</button>
           <button type="button" class="small danger" onclick="deletePayment(${jsStr(p.id)})">حذف</button>
         </div>`,
       ];
@@ -1010,9 +1312,6 @@
       ? `<div class="or-drill-bar">
           <button type="button" class="small secondary" onclick="AlmunirOwnerReports.handleBackBtn()">‹ رجوع للمحصلين</button>
           <span class="or-drill-title">${ds.cf !== 'all' && ds.selectedActor ? esc(ds.selectedActor.name) : 'جميع القراءات'} <span class="muted num">(${ds.filteredReadings.length})</span></span>
-          <span class="actions" style="gap:5px">
-            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.printReadingsPDF()">طباعة PDF</button>
-          </span>
         </div>`
       : '';
     const qTagR = ds.searchQ ? ` <span class="or-foot-sub">· بحث «${esc(ds.searchQ)}»</span>` : '';
@@ -1041,10 +1340,8 @@
         `${esc(a.name)}`,
         `<div class="btn-row-act">
           <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(b.customerId)})">كشف</button>
-          <button type="button" class="small secondary" onclick="AlmunirTools.shareReadingOperation(${jsStr(b.id)})">مشاركة</button>
           <button type="button" class="small secondary" onclick="openEditBill(${jsStr(b.id)})">تعديل</button>
-          <button type="button" class="small secondary" onclick="printThermalInvoice(${jsStr(b.id)})">حراري</button>
-          <button type="button" class="small secondary" onclick="printInvoice(${jsStr(b.id)})">PDF</button>
+          <button type="button" class="small" onclick="AlmunirTools.openPostReadingModal(${jsStr(b.id)},false)">تفاصيل القراءة</button>
           <button type="button" class="small good" onclick="sendInvoiceWhatsApp(${jsStr(b.id)})">واتساب</button>
         </div>`,
       ];
@@ -1060,18 +1357,93 @@
     )}`;
   }
 
-  function render() {
+  function render(opts) {
     const sec = document.getElementById('ownerReports');
     if (!sec) return;
     if (global.isCollectorMode?.()) return;
+    if (!opts?.force) {
+      const parentPage = sec.closest('.page');
+      if (parentPage && !parentPage.classList.contains('active')) return;
+      if (parentPage && parentPage.id === 'cash' && global._cashMergedTab === 'vouchers') return;
+    }
     bindMenuDismiss();
 
-    const ds = buildDataset();
+    const menuEl = document.getElementById('orMainMenuScreen');
+    if (_viewScreen === 'menu') {
+      if (menuEl) menuEl.style.display = 'block';
+      sec.style.display = 'none';
+      return;
+    }
+    if (menuEl) menuEl.style.display = 'none';
+    sec.style.display = 'block';
 
-    // Update active period indicator badge (shown inside advanced panel + tiny strip when non-default)
+    const ds = buildDataset();
+    syncQuickBarUI(ds.from, ds.to);
+    syncDebtFilterLabels();
+
+    const isDebtFilterForm = _subTab === 'overdue' && !_debtShowResults && !_drillCollector;
+    const screenTitleEl = document.getElementById('orScreenTitle');
+    if (screenTitleEl) {
+      const titleMap = {
+        readings_summary: 'القراءات',
+        readings: 'القراءات',
+        summary: 'المحصلين',
+        payments: 'المحصلين',
+        overdue: 'تقارير المديونية',
+        unread: 'عدادات لم تُقرأ',
+      };
+      screenTitleEl.textContent = titleMap[_subTab] || 'بيانات وتقارير';
+    }
+    const pdfBtnEl = document.getElementById('orPdfBarBtn');
+    const refBtnEl = document.getElementById('orRefreshBarBtn');
+    const topFilterEl = document.getElementById('orTopFilterRow');
+    const debtPanelEl = document.getElementById('orDebtFilterPanel');
+    const debtResBarEl = document.getElementById('orDebtResultsBar');
+    const bodyElCheck = document.getElementById('orBody');
+    const footElCheck = document.getElementById('orFooterBar');
+
+    if (pdfBtnEl) pdfBtnEl.style.display = isDebtFilterForm ? 'none' : 'inline-flex';
+    if (refBtnEl) refBtnEl.style.display = isDebtFilterForm ? 'inline-flex' : 'none';
+    if (topFilterEl) topFilterEl.style.display = _subTab === 'overdue' ? 'none' : 'flex';
+    if (debtPanelEl) debtPanelEl.style.display = isDebtFilterForm ? 'flex' : 'none';
+    if (debtResBarEl) debtResBarEl.style.display = _subTab === 'overdue' && !isDebtFilterForm ? 'flex' : 'none';
+    if (bodyElCheck) bodyElCheck.style.display = isDebtFilterForm ? 'none' : 'block';
+    if (footElCheck) footElCheck.style.display = isDebtFilterForm ? 'none' : 'flex';
+
+    if (debtResBarEl && _subTab === 'overdue' && !isDebtFilterForm) {
+      const sumEl = document.getElementById('orDebtResultsSummary');
+      if (sumEl) {
+        const bits = [];
+        if (ds.from || ds.to) bits.push(`${ds.from || '...'} ← ${ds.to || '...'}`);
+        if (formatDebtGroupsLabel() !== 'الكل') bits.push(`م: ${formatDebtGroupsLabel()}`);
+        if (_debtCycle) bits.push(arabicMonthLabel(_debtCycle));
+        if (_debtCustomerId) {
+          const cs = (global.D?.customers || []).find((x) => String(x.id) === String(_debtCustomerId));
+          if (cs) bits.push(cs.name);
+        }
+        const stTxt = _debtStatusActive && _debtStatusClosed ? 'الكل' : (_debtStatusClosed ? 'مغلق' : (_debtStatusActive ? 'شغال' : 'بدون'));
+        bits.push(`الحالة: ${stTxt}`);
+        sumEl.innerHTML = `<b>الفلاتر:</b> ${esc(bits.join(' · '))}`;
+      }
+    }
+
+    // Update active period indicator badge (shown inside advanced panel + workspace header)
+    const presetTitle = PRESET_TITLES[_quickRange] || (_quickRange === 'month_pick' && ds.from ? arabicMonthLabel(ds.from.slice(0, 7)) : 'فترة مخصصة');
+    const scopeLabelEl = document.getElementById('orActiveScopeLabel');
+    if (scopeLabelEl) {
+      const rangeMeta = !ds.hasRange
+        ? 'جميع الفترات'
+        : (ds.from && ds.to && ds.from === ds.to
+            ? `${presetTitle} (${ds.from})`
+            : `${presetTitle} · ${ds.from || 'البداية'} ← ${ds.to || 'الآن'}`);
+      const subBits = [rangeMeta];
+      if (ds.gf !== 'all') subBits.push(ds.gf === 'none' ? 'غير مصنّف' : `مجموعة ${ds.gf}`);
+      if (ds.cf !== 'all' && ds.selectedActor) subBits.push(ds.selectedActor.name);
+      scopeLabelEl.textContent = subBits.join(' · ');
+    }
+
     const badgeEl = document.getElementById('orPeriodBadge');
     if (badgeEl) {
-      const presetTitle = PRESET_TITLES[_quickRange] || (_quickRange === 'month_pick' && ds.from ? arabicMonthLabel(ds.from.slice(0, 7)) : 'فترة مخصصة');
       let mainTxt = '';
       if (!ds.hasRange) {
         mainTxt = '<b>جميع الفترات</b> <span class="muted">· كل السجلات</span>';
@@ -1093,7 +1465,7 @@
       badgeEl.innerHTML = mainTxt + (extras.length ? ` <span class="muted" style="font-size:11px">· ${esc(extras.join(' · '))}</span>` : '');
     }
 
-    // Highlight active-filter indicator dot on eye/filter button
+    // Highlight active-filter indicator dot on filter button
     const advBtn = document.getElementById('orAdvToggleBtn');
     if (advBtn) {
       const hasAdv = ds.gf !== 'all' || ds.payKind !== 'all' || ds.dateMode === 'cycle' || Boolean(ds.searchQ) || _showZero;
@@ -1131,23 +1503,90 @@
       kpiEl.style.display = 'none';
     }
 
-    // Update top mode tabs cleanly (no clutter)
+    // Render unified 4-column executive summary KPI strip (#orSummaryStrip): القراءات -> التحصيل -> المديونية -> التغطية
+    const summaryStrip = document.getElementById('orSummaryStrip');
+    if (summaryStrip) {
+      const allCust = global.D?.customers || [];
+      const suspCount = allCust.filter((s) => typeof global.isCustomerSuspended === 'function' ? global.isCustomerSuspended(s) : String(s?.status || '') === 'suspended').length;
+      const activeCust = Math.max(0, allCust.length - suspCount);
+      const readPctTone = ds.unreadCustomers.length === 0 && ds.scopedCustomers.length > 0 ? 'tone-green' : (ds.readPctInScope < 50 ? 'tone-amber' : 'tone-blue');
+      const debtPrimaryC = ds.hasRange ? ds.periodDebtC : ds.totalOverdueC;
+      const debtTone = ds.hasRange ? (ds.periodDebtC > 0 ? 'tone-red' : 'tone-green') : (ds.totalOverdueC > 0 ? 'tone-red' : 'tone-green');
+      const debtSign = ds.hasRange && ds.periodDebtC > 0 ? '+' : '';
+      summaryStrip.innerHTML = `
+        <div class="kpi-card tone-blue clickable" onclick="AlmunirOwnerReports.setSubTab('readings_summary')">
+          <small>القراءات (${esc(ds.periodRangeText)})</small>
+          <strong><span class="num">${esc(numFmt(fromCents(ds.totalBilledC)))}</span><span class="kpi-val-unit">ريال</span></strong>
+          <div class="kpi-note">${numFmt(ds.filteredReadings.length)} قراءة · ${esc(numFmt(ds.totalUnits))} K</div>
+        </div>
+        <div class="kpi-card tone-green clickable" onclick="AlmunirOwnerReports.setSubTab('summary')">
+          <small>التحصيل (${esc(ds.periodRangeText)})</small>
+          <strong><span class="num">${esc(numFmt(fromCents(ds.totalPayC)))}</span><span class="kpi-val-unit">ريال</span></strong>
+          <div class="kpi-note">${numFmt(ds.filteredCashPayments.length)} سند${ds.totalDiscC > 0 ? ` · خصم ${esc(numFmt(fromCents(ds.totalDiscC)))}` : ''}</div>
+        </div>
+        <div class="kpi-card ${debtTone} clickable" onclick="AlmunirOwnerReports.setSubTab('overdue')">
+          <small>المديونية (${esc(ds.hasRange ? ds.periodRangeText : 'الإجمالية')})</small>
+          <strong><span class="num">${debtSign}${esc(numFmt(fromCents(debtPrimaryC)))}</span><span class="kpi-val-unit">ريال</span></strong>
+          <div class="kpi-note">القائم: ${esc(numFmt(fromCents(ds.totalOverdueC)))} ريال · ${numFmt(ds.overdueCustomers.length)} مشترك</div>
+        </div>
+        <div class="kpi-card ${readPctTone} clickable" onclick="AlmunirOwnerReports.setSubTab('unread')">
+          <small>تغطية القراءات والمشتركين</small>
+          <strong><span class="num">${ds.readPctInScope}%</span></strong>
+          <div class="kpi-note">قُرئت ${numFmt(ds.readDoneInScope)} · متبقي ${numFmt(ds.unreadCustomers.length)} · المشتركون ${numFmt(allCust.length)} (${numFmt(activeCust)} مفعّل)</div>
+        </div>
+      `;
+    }
+
+    const bannerEl = document.getElementById('orPeriodBanner');
+    if (bannerEl) {
+      const reportTitleMap = {
+        readings_summary: 'القراءات',
+        summary: ds.payKind === 'discount' ? 'الخصومات' : 'التحصيل',
+        overdue: 'المديونية',
+        unread: 'عدادات لم تُقرأ',
+        payments: 'سجل السندات',
+        readings: 'سجل القراءات',
+      };
+      const rTitle = reportTitleMap[_subTab] || 'تقارير المحصلين';
+      const isCollectorSummary = (_subTab === 'readings_summary' || _subTab === 'summary' || _subTab === 'overdue') && !(_drillCollector && ds.cf === _drillCollector);
+      const actorPart = _drillCollector && ds.cf === _drillCollector && ds.selectedActor
+        ? ` — ${esc(ds.selectedActor.name)}`
+        : '';
+      const rightHint = isCollectorSummary
+        ? 'اضغط على اسم المحصل لعرض التفاصيل'
+        : (ds.hasRange && ds.spanDays > 0 ? `${esc(arabicDaysLabel(ds.spanDays))}` : '');
+      bannerEl.innerHTML = `<span><b>تقارير المحصلين · ${esc(rTitle)}${actorPart}</b> · ${esc(ds.periodRangeText)}</span>${rightHint ? `<span class="or-period-banner-hint">${rightHint}</span>` : ''}`;
+    }
+
+    const pageSubEl = document.getElementById('orPageSub');
+    if (pageSubEl) {
+      const totalC = (global.D?.customers || []).length;
+      pageSubEl.textContent = totalC
+        ? `${numFmt(totalC)} مشترك مسجل · تقارير المحصلين (القراءات، التحصيل، المديونية) وإدارة ملفات المشتركين`
+        : 'تقارير المحصلين (القراءات، التحصيل، المديونية) وإدارة ملفات المشتركين';
+    }
+
+    // Update top mode tabs + #customersReportTabs cleanly
     const countMap = {
       summary: ds.payKind === 'discount' ? ds.filteredDiscounts.length : ds.filteredCashPayments.length,
       readings_summary: ds.filteredReadings.length,
       unread: ds.unreadCustomers.length,
       overdue: ds.overdueCustomers.length,
+      payments: ds.filteredAllPayments.length,
+      readings: ds.filteredReadings.length,
     };
     const cashMergedActive = global._cashMergedTab || 'vouchers';
-    document.querySelectorAll('#orSubTabs button, #cashMergedTabs button[data-ortab]').forEach((b) => {
+    document.querySelectorAll('#orSubTabs button, #customersReportTabs button[data-ortab], #cashMergedTabs button[data-ortab]').forEach((b) => {
       const t = b.dataset.ortab;
       const base = b.dataset.label || b.textContent;
       if (!b.dataset.label) b.dataset.label = base;
-      const isMatch =
-        t === _subTab ||
-        (t === 'summary' && _subTab === 'payments') ||
-        (t === 'readings_summary' && _subTab === 'readings');
-      b.innerHTML = `${esc(base)} <span class="num" style="opacity:.72;font-size:11px">(${countMap[t] ?? 0})</span>`;
+      const isCusTab = Boolean(b.closest('#customersReportTabs'));
+      const isMatch = isCusTab
+        ? t === _subTab
+        : (t === _subTab ||
+           (t === 'summary' && _subTab === 'payments') ||
+           (t === 'readings_summary' && _subTab === 'readings'));
+      b.innerHTML = `<span>${esc(base)}</span> <span class="or-tab-cnt num">(${numFmt(countMap[t] ?? 0)})</span>`;
       if (b.closest('#cashMergedTabs')) {
         b.classList.toggle('active', cashMergedActive !== 'vouchers' && isMatch);
       } else {
@@ -1171,12 +1610,27 @@
     }
 
     const focusBar = document.getElementById('orFocusBar');
-    if (focusBar) focusBar.style.display = 'none';
+    if (focusBar) {
+      const activeChips = [];
+      if (ds.cf !== 'all' && ds.selectedActor) activeChips.push(`المحصل: <b>${esc(ds.selectedActor.name)}</b>`);
+      if (ds.gf !== 'all') activeChips.push(ds.gf === 'none' ? 'غير مصنّف' : `مجموعة ${esc(ds.gf)}`);
+      if (ds.payKind === 'cash') activeChips.push('تحصيل نقدي فقط');
+      if (ds.payKind === 'discount') activeChips.push('خصومات فقط');
+      if (ds.dateMode === 'cycle') activeChips.push('حسب دورة الفاتورة');
+      if (ds.searchQ) activeChips.push(`بحث: «<b>${esc(ds.searchQ)}</b>»`);
+      if (activeChips.length) {
+        focusBar.style.display = 'flex';
+        focusBar.innerHTML = `<span>تصفية نشطة: ${activeChips.join(' · ')}</span><button type="button" class="or-focus-reset" onclick="AlmunirOwnerReports.resetFilters()">مسح التصفية</button>`;
+      } else {
+        focusBar.style.display = 'none';
+        focusBar.innerHTML = '';
+      }
+    }
 
     const bodyEl = document.getElementById('orBody');
     if (!bodyEl) return;
 
-    // 1. تقرير التحصيل (نفس تصميم الصورة: اسم المحصل | العدد | المجموع + شريط الإجمالي الكحلي)
+    // 1. شاشة المحصلين / التحصيل (3 أعمدة مطابقة للصورة: اسم المحصل | العدد | المجموع)
     if (_subTab === 'summary') {
       if (_drillCollector && ds.cf === _drillCollector) {
         renderPaymentsDetail(ds, bodyEl, true);
@@ -1209,13 +1663,10 @@
         return ((a.totalC - b.totalC) || (a.count - b.count)) * mul;
       });
 
-      const grandCount = shown.reduce((s, x) => s + x.count, 0);
       const grandTotalC = shown.reduce((s, x) => s + x.totalC, 0);
-      const grandDiscC = shown.reduce((s, x) => s + x.extraDiscC, 0);
-      const qTagS = ds.searchQ ? ` <span class="or-foot-sub">· بحث «${esc(ds.searchQ)}»</span>` : '';
 
       setFooterBar(
-        `${isDiscOnly ? 'إجمالي الخصومات' : 'إجمالي التحصيل'} <span class="or-foot-sub num">(${numFmt(shown.length)} محصّل · ${numFmt(grandCount)} سند)</span>${grandDiscC > 0 ? ` <span class="or-foot-sub num">· خصم ${esc(numFmt(fromCents(grandDiscC)))}</span>` : ''}${qTagS}`,
+        isDiscOnly ? 'إجمالي الخصومات' : 'إجمالي التحصيل',
         `${esc(numFmt(fromCents(grandTotalC)))} <span class="or-foot-cur">ريال</span>`
       );
 
@@ -1234,7 +1685,7 @@
         .map((x) => {
           const r = x.row;
           return `<tr class="or-clean-row" onclick="AlmunirOwnerReports.drillIntoCollector(${jsStr(r.key)})">
-            <td class="or-col-name"><button type="button" class="or-name-link">${esc(r.name)}</button>${x.extraDiscC > 0 ? `<div class="or-row-micro">خصم: <span class="num">${esc(numFmt(fromCents(x.extraDiscC)))}</span> (${x.extraDiscCount})</div>` : ''}</td>
+            <td class="or-col-name"><button type="button" class="or-name-link">${esc(r.name)}</button></td>
             <td class="or-col-cnt num">${numFmt(x.count)}</td>
             <td class="or-col-sum num">${esc(numFmt(fromCents(x.totalC)))}</td>
           </tr>`;
@@ -1254,7 +1705,7 @@
       return;
     }
 
-    // 2. تقرير القراءات (نفس تصميم الصورة بالضبط: اسم المحصل | العدد | المجموع + شريط الإجمالي الكحلي)
+    // 2. شاشة القراءات (3 أعمدة مطابقة للصورة: اسم المحصل | العدد | المجموع بالكيلو + إجمالي القراءات X كيلو)
     if (_subTab === 'readings_summary') {
       if (_drillCollector && ds.cf === _drillCollector) {
         renderReadingsDetail(ds, bodyEl, true);
@@ -1269,9 +1720,9 @@
         units: r.readUnits,
         totalC: r.readBilledC,
       }));
-      const zeroHidden = mapped.filter((x) => x.count === 0 && x.totalC === 0).length;
+      const zeroHidden = mapped.filter((x) => x.count === 0 && x.totalC === 0 && x.units === 0).length;
       const shown = mapped.filter((x) => {
-        if (x.count > 0 || x.totalC > 0) return true;
+        if (x.count > 0 || x.totalC > 0 || x.units > 0) return true;
         if (!_showZero) return false;
         if (!ds.searchQ) return true;
         return matchSearch(`${x.row.name || ''} ${x.row.code || ''}`, ds.searchQ);
@@ -1280,18 +1731,15 @@
       shown.sort((a, b) => {
         const mul = _sortDir === 'desc' ? -1 : 1;
         if (_sortCol === 'name') return a.row.name.localeCompare(b.row.name, 'ar') * mul;
-        if (_sortCol === 'count') return ((a.count - b.count) || (a.totalC - b.totalC)) * mul;
-        return ((a.totalC - b.totalC) || (a.count - b.count)) * mul;
+        if (_sortCol === 'count') return ((a.count - b.count) || (a.units - b.units)) * mul;
+        return ((a.units - b.units) || (a.count - b.count)) * mul;
       });
 
-      const grandCount = shown.reduce((s, x) => s + x.count, 0);
       const grandUnits = shown.reduce((s, x) => s + x.units, 0);
-      const grandTotalC = shown.reduce((s, x) => s + x.totalC, 0);
-      const qTagRd = ds.searchQ ? ` <span class="or-foot-sub">· بحث «${esc(ds.searchQ)}»</span>` : '';
 
       setFooterBar(
-        `إجمالي القراءات <span class="or-foot-sub num">(${numFmt(shown.length)} محصّل · ${numFmt(grandCount)} قراءة · ${esc(numFmt(grandUnits))} K)</span>${qTagRd}`,
-        `${esc(numFmt(fromCents(grandTotalC)))} <span class="or-foot-cur">ريال</span>`
+        'إجمالي القراءات',
+        `${esc(numFmt(grandUnits))} <span class="or-foot-cur">كيلو</span>`
       );
 
       if (!shown.length) {
@@ -1310,8 +1758,8 @@
           const r = x.row;
           return `<tr class="or-clean-row" onclick="AlmunirOwnerReports.drillIntoCollector(${jsStr(r.key)})">
             <td class="or-col-name"><button type="button" class="or-name-link">${esc(r.name)}</button></td>
-            <td class="or-col-cnt num">${numFmt(x.count)}<div class="or-row-micro">${esc(numFmt(x.units))} K</div></td>
-            <td class="or-col-sum num">${esc(numFmt(fromCents(x.totalC)))}</td>
+            <td class="or-col-cnt num">${numFmt(x.count)}</td>
+            <td class="or-col-sum num">${esc(numFmt(x.units))}</td>
           </tr>`;
         })
         .join('');
@@ -1381,44 +1829,161 @@
     }
 
     if (_subTab === 'overdue') {
-      const pDebtSign = ds.periodDebtC > 0 ? '+' : '';
-      const qTagO = ds.searchQ ? ` <span class="or-foot-sub">· بحث «${esc(ds.searchQ)}»</span>` : '';
-      setFooterBar(
-        `إجمالي المديونية <span class="or-foot-sub num">(${numFmt(ds.overdueCustomers.length)} مشترك${ds.hasRange ? ` · صافي الفترة: ${pDebtSign}${esc(numFmt(fromCents(ds.periodDebtC)))}` : ''})</span>${qTagO}`,
-        `${esc(numFmt(fromCents(ds.totalOverdueC)))} <span class="or-foot-cur">ريال</span>`
-      );
-      if (!ds.overdueCustomers.length) {
-        bodyEl.innerHTML = '<div class="empty" style="margin:24px 12px">لا توجد مديونيات مستحقة ضمن التصفية الحالية.</div>';
+      if (!_debtShowResults && !_drillCollector) {
+        bodyEl.innerHTML = '';
         return;
       }
-      const rows = ds.overdueCustomers.map((s) => {
-        const g = normGroup(s.group);
-        const pNetC = ds.periodNetByCustC.get(String(s.id)) || 0;
-        return [
-          `<b>${esc(s.name || '—')}</b>`,
-          g ? `م${esc(g)}` : '—',
-          `<span class="num">${esc(s.meterNo || '—')}</span>`,
-          `<span class="num">${esc(s.phone || '—')}</span>`,
-          `<b class="red num">${esc(numFmt(s.balance))}</b>`,
-          ds.hasRange
-            ? `<span class="num ${pNetC > 0 ? 'red' : (pNetC < 0 ? 'green' : 'muted')}">${pNetC > 0 ? '+' : ''}${esc(numFmt(fromCents(pNetC)))}</span>`
-            : '<span class="muted">—</span>',
-          `<div class="btn-row-act">
-            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(s.id)})">كشف</button>
-            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openDiscountModal(${jsStr(s.id)},false)">خصم</button>
-            <button type="button" class="small good" onclick="openPayment(${jsStr(s.id)})">تحصيل</button>
-          </div>`,
-        ];
-      });
-      bodyEl.innerHTML = tableHtml(
-        ['المشترك', 'المجموعة', 'العداد', 'الهاتف', 'المديونية الإجمالية', 'صافي الفترة', 'إجراءات'],
-        rows,
-        null,
-        (r, i) => {
-          const s = ds.overdueCustomers[i];
-          return s ? `data-card-cid="${esc(String(s.id))}" data-mode="customers"` : '';
+
+      // Single subscriber selected OR drill-down into collector's subscribers
+      if ((_drillCollector && ds.cf === _drillCollector) || _debtCustomerId) {
+        const actorRow = _drillCollector ? ds.summaryRows.find((r) => r.key === _drillCollector) : null;
+        const actorName = _debtCustomerId
+          ? ((global.D?.customers || []).find((x) => String(x.id) === String(_debtCustomerId))?.name || 'المشترك')
+          : (ds.selectedActor?.name || actorRow?.name || 'المحصل');
+        const sourcePool = _debtCustomerId
+          ? ds.scopedCustomers
+          : (actorRow ? actorRow.groupCustomers : ds.scopedCustomers);
+        const pool = sourcePool.filter((s) => {
+          if (ds.searchQ) {
+            const hay = `${s.name || ''} ${s.meterNo || ''} ${s.phone || ''} ${s.accountNo || ''} ${s.legacyCode || ''} ${s.address || ''} ${s.balance ?? ''}`;
+            if (!matchSearch(hay, ds.searchQ)) return false;
+          }
+          if (_debtCustomerId) return true;
+          const cid = String(s.id);
+          const pB = ds.periodBilledByCustC.get(cid) || 0;
+          const pP = ds.periodPaidByCustC.get(cid) || 0;
+          return (Number(s.balance) || 0) > 0 || (ds.hasRange && (pB > 0 || pP > 0));
+        });
+        pool.sort((a, b) => {
+          const balDiff = (Number(b.balance) || 0) - (Number(a.balance) || 0);
+          if (balDiff !== 0) return balDiff;
+          const netA = (ds.periodBilledByCustC.get(String(a.id)) || 0) - (ds.periodPaidByCustC.get(String(a.id)) || 0);
+          const netB = (ds.periodBilledByCustC.get(String(b.id)) || 0) - (ds.periodPaidByCustC.get(String(b.id)) || 0);
+          return netB - netA;
+        });
+
+        const subBalC = sumCents(pool, (s) => Math.max(0, Number(s.balance) || 0));
+
+        const backBar = `<div class="or-drill-bar">
+          <button type="button" class="small secondary" onclick="AlmunirOwnerReports.handleBackBtn()">‹ رجوع</button>
+          <span class="or-drill-title">${esc(actorName)} <span class="muted num">(${numFmt(pool.length)})</span></span>
+        </div>`;
+
+        setFooterBar(
+          'إجمالي المديونية',
+          `${esc(numFmt(fromCents(subBalC)))} <span class="or-foot-cur">ريال</span>`
+        );
+
+        if (!pool.length) {
+          bodyEl.innerHTML = `${backBar}<div class="empty" style="margin:24px 12px">لا توجد مديونيات مطابقة للفلاتر المحددة.</div>`;
+          return;
         }
+
+        const rows = pool.map((s) => {
+          const cid = String(s.id);
+          const g = normGroup(s.group);
+          const pBilledC = ds.periodBilledByCustC.get(cid) || 0;
+          const pPaidC = ds.periodPaidByCustC.get(cid) || 0;
+          const pNetC = pBilledC - pPaidC;
+          return [
+            `<b>${esc(s.name || '—')}</b>${g ? ` <span class="muted">· م${esc(g)}</span>` : ''}${s.meterNo ? `<div class="or-row-micro num">${esc(s.meterNo)}</div>` : ''}`,
+            `<span class="num">${esc(numFmt(fromCents(pBilledC)))}</span>`,
+            `<span class="green num">${esc(numFmt(fromCents(pPaidC)))}</span>`,
+            `<span class="num ${pNetC > 0 ? 'red' : (pNetC < 0 ? 'green' : 'muted')}">${pNetC > 0 ? '+' : ''}${esc(numFmt(fromCents(pNetC)))}</span>`,
+            `<b class="num ${(Number(s.balance) || 0) > 0 ? 'red' : 'green'}">${esc(numFmt(s.balance))}</b>`,
+            `<div class="btn-row-act">
+              <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openStatementPicker(${jsStr(s.id)},true)">كشف</button>
+              <button type="button" class="small secondary" onclick="AlmunirOwnerReports.openDiscountModal(${jsStr(s.id)},false)">خصم</button>
+              <button type="button" class="small good" onclick="openPayment(${jsStr(s.id)})">تحصيل</button>
+            </div>`,
+          ];
+        });
+        bodyEl.innerHTML = `${backBar}${tableHtml(
+          ['المشترك', 'فوترة الفترة', 'تحصيل الفترة', 'مديونية الفترة', 'المديونية القائمة', 'إجراءات'],
+          rows,
+          null,
+          (r, i) => {
+            const s = pool[i];
+            return s ? `data-card-cid="${esc(String(s.id))}" data-mode="customers"` : '';
+          }
+        )}`;
+        return;
+      }
+
+      // Per-collector Debt summary table
+      const baseRows = ds.cf !== 'all'
+        ? ds.summaryRows.filter((r) => r.key === ds.cf)
+        : ds.summaryRows;
+      const mapped = baseRows.map((r) => ({
+        row: r,
+        count: r.groupDebtCount,
+        totalC: ds.hasRange ? r.periodDebtC : r.groupDebtC,
+        outstandingC: r.groupDebtC,
+      }));
+      const zeroHidden = mapped.filter((x) => x.row.debtBilledC === 0 && x.row.debtPaidC === 0 && x.outstandingC === 0 && x.row.groupCustomers.length === 0).length;
+      const shown = mapped.filter((x) => {
+        const hasActivity = x.row.debtBilledC > 0 || x.row.debtPaidC > 0 || x.outstandingC > 0;
+        if (hasActivity) return true;
+        if (!_showZero) return false;
+        if (!ds.searchQ) return true;
+        return matchSearch(`${x.row.name || ''} ${x.row.code || ''}`, ds.searchQ);
+      });
+
+      shown.sort((a, b) => {
+        const mul = _sortDir === 'desc' ? -1 : 1;
+        if (_sortCol === 'name') return a.row.name.localeCompare(b.row.name, 'ar') * mul;
+        if (_sortCol === 'count') return ((a.count - b.count) || (a.outstandingC - b.outstandingC)) * mul;
+        return ((a.totalC - b.totalC) || (a.outstandingC - b.outstandingC)) * mul;
+      });
+
+      const grandOutstandingC = ds.totalOverdueC;
+
+      setFooterBar(
+        'إجمالي المديونية',
+        `${esc(numFmt(fromCents(grandOutstandingC)))} <span class="or-foot-cur">ريال</span>`
       );
+
+      if (!shown.length) {
+        bodyEl.innerHTML = `<div class="empty" style="margin:26px 14px">
+          <p style="margin:0 0 10px">لا توجد مديونيات مطابقة للفلاتر المحددة.</p>
+          <div class="actions" style="justify-content:center">
+            <button type="button" class="small secondary" onclick="AlmunirOwnerReports.backToDebtFilter()">تعديل الفلاتر</button>
+            ${zeroHidden ? `<button type="button" class="small secondary" onclick="AlmunirOwnerReports.toggleShowZero(true)">إظهار كل المحصلين (${zeroHidden})</button>` : ''}
+          </div>
+        </div>`;
+        return;
+      }
+
+      const rowsHtml = shown
+        .map((x) => {
+          const r = x.row;
+          const colBilledC = r.debtBilledC;
+          const colPaidC = r.debtPaidC;
+          const pClass = r.periodDebtC > 0 ? 'or-debt-pos' : (r.periodDebtC < 0 ? 'or-debt-neg' : 'muted');
+          const pSign = r.periodDebtC > 0 ? '+' : '';
+          const metaBits = [];
+          if (r.assignedGroup) metaBits.push(`مجموعة ${esc(r.assignedGroup)}`);
+          metaBits.push(`${numFmt(r.groupDebtCount)} مشترك`);
+          return `<tr class="or-clean-row" onclick="AlmunirOwnerReports.drillIntoCollector(${jsStr(r.key)})">
+            <td class="or-col-name"><button type="button" class="or-name-link">${esc(r.name)}</button><div class="or-row-micro">${metaBits.join(' · ')}</div></td>
+            <td class="or-col-move"><div>فوترة: <b class="num">${esc(numFmt(fromCents(colBilledC)))}</b></div><div>تحصيل: <b class="green num">${esc(numFmt(fromCents(colPaidC)))}</b></div></td>
+            <td class="or-col-debt num ${pClass}">${pSign}${esc(numFmt(fromCents(r.periodDebtC)))}</td>
+            <td class="or-col-sum num"><span class="${r.groupDebtC > 0 ? 'red' : 'green'}">${esc(numFmt(fromCents(r.groupDebtC)))}</span></td>
+          </tr>`;
+        })
+        .join('');
+
+      bodyEl.innerHTML = `<table class="or-clean-table" aria-label="تقرير مديونية المحصلين">
+        <thead>
+          <tr>
+            <th class="or-col-name" onclick="AlmunirOwnerReports.toggleSort('name')">اسم المحصل${sortIndicator('name')}</th>
+            <th class="or-col-move" onclick="AlmunirOwnerReports.toggleSort('count')">الحركة${sortIndicator('count')}</th>
+            <th class="or-col-debt" onclick="AlmunirOwnerReports.toggleSort('total')">مديونية الفترة${sortIndicator('total')}</th>
+            <th class="or-col-sum">القائم</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>`;
     }
   }
 
@@ -1453,7 +2018,7 @@
         <div class="formgrid">
           <div>
             <label for="orStmtSearch">بحث عن مشترك</label>
-            <input id="orStmtSearch" type="search" placeholder="الاسم، العداد، الهاتف، الحساب…" oninput="AlmunirOwnerReports._filterStmtCustomers()" autocomplete="off">
+            <input id="orStmtSearch" type="search" aria-label="بحث عن مشترك" oninput="AlmunirOwnerReports._filterStmtCustomers()" autocomplete="off">
           </div>
           <div>
             <label for="orStmtCust">المشترك</label>
@@ -1480,8 +2045,6 @@
             <button type="button" class="small secondary" onclick="AlmunirOwnerReports._openPayFromStmt()">+ تحصيل</button>
           </div>
           <div class="actions">
-            <button type="button" class="small good" onclick="AlmunirOwnerReports._printStmtPDF()">طباعة / PDF</button>
-            <button type="button" class="small secondary" onclick="AlmunirOwnerReports._shareStmt()">مشاركة</button>
             <button type="button" class="small secondary" onclick="closeModal()">إغلاق</button>
           </div>
         </div>
@@ -1697,39 +2260,6 @@
     });
   }
 
-  function _printStmtPDF() {
-    const v = _computeStmtView();
-    if (!v) return global.appNotice?.('اختر مشتركاً أولاً.');
-    const custName = String(v.s.name || 'المشترك').trim() || 'المشترك';
-    const safe = custName.replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'المشترك';
-    const html = _buildStmtHtml(v);
-    if (typeof window !== 'undefined' && window.AndroidApp?.sharePdf) {
-      window.AndroidApp.sharePdf(html, `${safe}.pdf`, custName);
-      return;
-    }
-    global.openPdfOutput?.(custName, html, `${safe}.html`, { printTitle: custName });
-  }
-
-  function _shareStmt() {
-    const v = _computeStmtView();
-    if (!v) return global.appNotice?.('اختر مشتركاً أولاً.');
-    const custName = String(v.s.name || 'المشترك').trim() || 'المشترك';
-    const safe = custName.replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'المشترك';
-    const periodTxt = v.hasRange ? ` (${v.from || 'البداية'} إلى ${v.to || 'الآن'})` : '';
-    const txt = `كشف حساب: ${v.s.name}${periodTxt}\nالفواتير: ${moneyFmt(v.billed)}\nالسداد: ${moneyFmt(v.cash)}${v.discount > 0 ? `\nالخصومات: ${moneyFmt(v.discount)}` : ''}\nالرصيد الحالي: ${moneyFmt(v.currentBalance)}\n— ${global.D?.settings?.name || 'المنير'}`;
-    if (typeof window !== 'undefined' && window.AndroidApp?.sharePdf) {
-      const html = _buildStmtHtml(v);
-      if (html) {
-        window.AndroidApp.sharePdf(html, `${safe}.pdf`, custName);
-        return;
-      }
-    }
-    if (navigator.share) {
-      navigator.share({ title: custName, text: txt }).catch(() => _printStmtPDF());
-    } else {
-      _printStmtPDF();
-    }
-  }
 
   function _openDiscountFromStmt() {
     const cid = document.getElementById('orStmtCust')?.value || _stmtState.customerId;
@@ -1761,7 +2291,7 @@
 
     const html = `
       <label for="orDiscSearch">بحث عن مشترك</label>
-      <input id="orDiscSearch" type="search" placeholder="الاسم أو رقم العداد أو الهاتف…" oninput="AlmunirOwnerReports._filterDiscCustomers()" autocomplete="off" style="margin-bottom:6px">
+      <input id="orDiscSearch" type="search" aria-label="بحث عن مشترك" oninput="AlmunirOwnerReports._filterDiscCustomers()" autocomplete="off" style="margin-bottom:6px">
       <label for="orDiscCust">المشترك *</label>
       <select id="orDiscCust" onchange="AlmunirOwnerReports._updateDiscPreview()">${optsHtml}</select>
       <div class="formgrid" style="margin-top:4px">
@@ -1905,194 +2435,6 @@
     }
   }
 
-  // ── الطباعة والتصدير المختصر ────────────────────────────────────
-  function printCollectionCompactPDF() {
-    closeReportMenu();
-    const ds = buildDataset();
-    const isDiscOnly = ds.payKind === 'discount';
-    const base = ds.cf !== 'all' ? ds.summaryRows.filter((r) => r.key === ds.cf) : ds.summaryRows;
-    const rows = base
-      .map((r) => ({
-        name: r.name,
-        count: isDiscOnly ? r.discCount : r.payCount,
-        totalC: isDiscOnly ? r.discTotalC : r.payTotalC,
-      }))
-      .filter((x) => _showZero || x.count > 0 || x.totalC > 0)
-      .sort((a, b) => b.totalC - a.totalC || b.count - a.count);
-
-    const grandCount = rows.reduce((s, x) => s + x.count, 0);
-    const grandTotalC = rows.reduce((s, x) => s + x.totalC, 0);
-
-    const html = global.AlmunirPDF.buildTableReportHTML({
-      title: isDiscOnly ? 'تقرير الخصومات حسب المحصل' : 'تقرير تحصيل المحصلين',
-      subtitleLines: [
-        `الفترة: <b>${esc(ds.periodLabel)}</b>${ds.spanDays ? ` (${esc(arabicDaysLabel(ds.spanDays))})` : ''}`,
-        ds.gf !== 'all' ? `المجموعة: <b>${ds.gf === 'none' ? 'بدون مجموعة' : 'مجموعة ' + esc(ds.gf)}</b>` : '',
-        ds.searchQ ? `تصفية بحث: <b>${esc(ds.searchQ)}</b>` : '',
-      ].filter(Boolean),
-      kpis: [
-        { label: isDiscOnly ? 'إجمالي الخصومات' : 'إجمالي التحصيل', value: moneyFmt(fromCents(grandTotalC)), tone: 'green' },
-        { label: 'إجمالي العدد', value: numFmt(grandCount), tone: 'navy' },
-      ],
-      columns: ['اسم المحصل', 'العدد', 'المجموع'],
-      rows: rows.map((x) => [
-        `<b style="color:#1b5e96">${esc(x.name)}</b>`,
-        `<span class="num">${numFmt(x.count)}</span>`,
-        `<b class="num">${esc(numFmt(fromCents(x.totalC)))}</b>`,
-      ]),
-      footerCells: `<td><b>${isDiscOnly ? 'إجمالي الخصومات' : 'إجمالي التحصيل'}</b></td><td class="num-cell"><b>${numFmt(grandCount)}</b></td><td class="num-cell"><b>${esc(moneyFmt(fromCents(grandTotalC)))}</b></td>`,
-      settings: global.D?.settings || {},
-    });
-    global.openPdfOutput?.('تقرير التحصيل', html, `تقرير-التحصيل-${localDay()}.html`);
-  }
-
-  function printReadingsCompactPDF() {
-    closeReportMenu();
-    const ds = buildDataset();
-    const base = ds.cf !== 'all' ? ds.summaryRows.filter((r) => r.key === ds.cf) : ds.summaryRows;
-    const rows = base
-      .map((r) => ({
-        name: r.name,
-        count: r.readCount,
-        units: r.readUnits,
-        totalC: r.readBilledC,
-      }))
-      .filter((x) => _showZero || x.count > 0 || x.totalC > 0)
-      .sort((a, b) => b.totalC - a.totalC || b.count - a.count);
-
-    const grandCount = rows.reduce((s, x) => s + x.count, 0);
-    const grandUnits = rows.reduce((s, x) => s + x.units, 0);
-    const grandTotalC = rows.reduce((s, x) => s + x.totalC, 0);
-
-    const html = global.AlmunirPDF.buildTableReportHTML({
-      title: 'تقرير القراءات حسب المحصل',
-      subtitleLines: [
-        `الفترة: <b>${esc(ds.periodLabel)}</b>${ds.spanDays ? ` (${esc(arabicDaysLabel(ds.spanDays))})` : ''}`,
-        ds.dateMode === 'cycle' ? 'أساس القراءات: <b>دورة الفاتورة</b>' : '',
-        ds.gf !== 'all' ? `المجموعة: <b>${ds.gf === 'none' ? 'بدون مجموعة' : 'مجموعة ' + esc(ds.gf)}</b>` : '',
-        ds.searchQ ? `تصفية بحث: <b>${esc(ds.searchQ)}</b>` : '',
-      ].filter(Boolean),
-      kpis: [
-        { label: 'إجمالي القراءات', value: moneyFmt(fromCents(grandTotalC)), tone: 'navy' },
-        { label: 'العدد', value: numFmt(grandCount) },
-        { label: 'الاستهلاك', value: `${numFmt(grandUnits)} K` },
-      ],
-      columns: ['اسم المحصل', 'العدد', 'الاستهلاك (K)', 'المجموع'],
-      rows: rows.map((x) => [
-        `<b style="color:#1b5e96">${esc(x.name)}</b>`,
-        `<span class="num">${numFmt(x.count)}</span>`,
-        `<span class="num">${esc(numFmt(x.units))}</span>`,
-        `<b class="num">${esc(numFmt(fromCents(x.totalC)))}</b>`,
-      ]),
-      footerCells: `<td><b>إجمالي القراءات</b></td><td class="num-cell"><b>${numFmt(grandCount)}</b></td><td class="num-cell"><b>${esc(numFmt(grandUnits))} K</b></td><td class="num-cell"><b>${esc(moneyFmt(fromCents(grandTotalC)))}</b></td>`,
-      settings: global.D?.settings || {},
-    });
-    global.openPdfOutput?.('تقرير القراءات', html, `تقرير-القراءات-مختصر-${localDay()}.html`);
-  }
-
-  function printSummaryPDF() {
-    closeReportMenu();
-    const ds = buildDataset();
-    const rows = ds.summaryRows;
-    const totalPays = rows.reduce((s, r) => s + r.payCount, 0);
-    const totalReads = rows.reduce((s, r) => s + r.readCount, 0);
-    const totalUnits = rows.reduce((s, r) => s + r.readUnits, 0);
-
-    const kpis = [
-      { label: 'إجمالي التحصيل', value: moneyFmt(fromCents(ds.totalPayC)), tone: 'green' },
-      { label: 'إجمالي القراءات', value: `${moneyFmt(fromCents(ds.totalBilledC))} (${ds.filteredReadings.length})`, tone: 'navy' },
-      { label: 'إجمالي المديونية', value: moneyFmt(fromCents(ds.totalOverdueC)), tone: 'red' },
-    ];
-    if (ds.hasRange) {
-      kpis.push({
-        label: 'صافي مديونية الفترة',
-        value: `${ds.periodDebtC > 0 ? '+' : ''}${moneyFmt(fromCents(ds.periodDebtC))}`,
-        tone: ds.periodDebtC > 0 ? 'red' : 'green',
-      });
-    }
-
-    const html = global.AlmunirPDF.buildTableReportHTML({
-      title: 'تقرير المتحصلين المختصر',
-      subtitleLines: [
-        `الفترة: <b>${esc(ds.periodLabel)}</b>${ds.spanDays ? ` (${esc(arabicDaysLabel(ds.spanDays))})` : ''}`,
-        ds.dateMode === 'cycle' ? 'أساس القراءات: <b>دورة الفاتورة</b>' : '',
-        ds.gf !== 'all' ? `المجموعة: <b>${ds.gf === 'none' ? 'بدون مجموعة' : 'مجموعة ' + esc(ds.gf)}</b>` : '',
-        ds.cf !== 'all' && ds.selectedActor ? `المتحصل: <b>${esc(ds.selectedActor.name)} (${esc(ds.selectedActor.code)})</b>` : '',
-        ds.payKind === 'cash' ? 'نوع السند: <b>تحصيل نقدي فقط</b>' : (ds.payKind === 'discount' ? 'نوع السند: <b>خصومات فقط</b>' : ''),
-        ds.searchQ ? `تصفية بحث: <b>${esc(ds.searchQ)}</b>` : '',
-        ds.totalDiscC > 0 ? `الخصومات خلال الفترة: <b>${esc(moneyFmt(fromCents(ds.totalDiscC)))}</b> (${ds.filteredDiscounts.length})` : '',
-      ].filter(Boolean),
-      kpis,
-      columns: ['#', 'المتحصل', 'الرمز', 'المجموعة', 'السندات', 'التحصيل', 'القراءات', 'الاستهلاك', 'قيمة القراءات', 'المديونية (إجمالي)', 'مديونية الفترة'],
-      rows: rows.map((r, i) => [
-        String(i + 1),
-        `<b>${esc(r.name)}</b>`,
-        `<span class="num">${esc(r.code)}</span>`,
-        r.assignedGroup ? `م${esc(r.assignedGroup)}` : 'الكل',
-        `<span class="num">${r.payCount}</span>`,
-        `<span class="num green">${esc(moneyFmt(fromCents(r.payTotalC)))}</span>`,
-        `<span class="num">${r.readCount}</span>`,
-        `<span class="num">${esc(numFmt(r.readUnits))}</span>`,
-        `<span class="num navy">${esc(moneyFmt(fromCents(r.readBilledC)))}</span>`,
-        `<span class="num red">${esc(moneyFmt(fromCents(r.groupDebtC)))}</span>`,
-        `<span class="num ${r.periodDebtC > 0 ? 'red' : 'green'}">${r.periodDebtC > 0 ? '+' : ''}${esc(moneyFmt(fromCents(r.periodDebtC)))}</span>`,
-      ]),
-      footerCells: `<td colspan="4">الإجمالي</td><td class="num-cell">${totalPays}</td><td class="num-cell">${esc(moneyFmt(fromCents(sumCents(rows, (r) => fromCents(r.payTotalC)))))}</td><td class="num-cell">${totalReads}</td><td class="num-cell">${esc(numFmt(totalUnits))}</td><td class="num-cell">${esc(moneyFmt(fromCents(sumCents(rows, (r) => fromCents(r.readBilledC)))))}</td><td class="num-cell">${esc(moneyFmt(fromCents(ds.totalOverdueC)))}</td><td class="num-cell">${ds.periodDebtC > 0 ? '+' : ''}${esc(moneyFmt(fromCents(ds.periodDebtC)))}</td>`,
-      settings: global.D?.settings || {},
-    });
-    global.openPdfOutput?.('تقرير المتحصلين', html, `تقرير-المتحصلين-${localDay()}.html`);
-  }
-
-  function printReadingsPDF() {
-    const ds = buildDataset();
-    const list = ds.filteredReadings;
-    const html = global.AlmunirPDF.buildTableReportHTML({
-      title: 'تقرير القراءات',
-      subtitleLines: [
-        `الفترة: <b>${esc(ds.periodLabel)}</b>${ds.spanDays ? ` (${esc(arabicDaysLabel(ds.spanDays))})` : ''}`,
-        ds.dateMode === 'cycle' ? 'أساس القراءات: <b>دورة الفاتورة</b>' : '',
-        ds.cf !== 'all' && ds.selectedActor ? `المتحصل / المسجّل: <b>${esc(ds.selectedActor.name)} (${esc(ds.selectedActor.code)})</b>` : '',
-        ds.gf !== 'all' ? `المجموعة: <b>${ds.gf === 'none' ? 'بدون مجموعة' : 'مجموعة ' + esc(ds.gf)}</b>` : '',
-        ds.searchQ ? `تصفية بحث: <b>${esc(ds.searchQ)}</b>` : '',
-        `المتبقي دون قراءة: <b>${ds.unreadCustomers.length}</b> (${ds.readPctInScope}% إنجاز)`,
-      ].filter(Boolean),
-      kpis: [
-        { label: 'عدد القراءات', value: String(list.length) },
-        { label: 'إجمالي الاستهلاك', value: `${numFmt(ds.totalUnits)} K` },
-        { label: 'إجمالي القراءات', value: moneyFmt(fromCents(ds.totalBilledC)), tone: 'navy' },
-        { label: 'بانتظار القراءة', value: String(ds.unreadCustomers.length), tone: ds.unreadCustomers.length ? 'red' : 'green' },
-      ],
-      columns: ['#', 'التاريخ', 'الدورة', 'المشترك', 'العداد', 'سابق', 'حالي', 'الاستهلاك', 'القيمة', 'المسجّل'],
-      rows: list.map((b, i) => {
-        const c = ds.cMap.get(String(b.customerId));
-        const a = resolveActor(b._updatedBy, '', '', '', c, ds.mMap);
-        return [
-          String(i + 1),
-          `<span class="num">${esc(billDateOf(b) || '—')}</span>`,
-          `<span class="num">${esc(b.cycle || '—')}</span>`,
-          `<b>${esc(b.customerName || '—')}</b>`,
-          `<span class="num">${esc(b.meterNo || c?.meterNo || '—')}</span>`,
-          `<span class="num">${numFmt(b.previous)}</span>`,
-          `<span class="num">${numFmt(b.current)}</span>`,
-          `<span class="num">${numFmt(b.units)}</span>`,
-          `<span class="num navy">${esc(moneyFmt(b.amount))}</span>`,
-          esc(a.name),
-        ];
-      }),
-      footerCells: `<td colspan="7">الإجمالي</td><td class="num-cell">${esc(numFmt(ds.totalUnits))} K</td><td class="num-cell">${esc(moneyFmt(fromCents(ds.totalBilledC)))}</td><td></td>`,
-      settings: global.D?.settings || {},
-    });
-    global.openPdfOutput?.('تقرير القراءات', html, `تقرير-القراءات-${localDay()}.html`);
-  }
-
-  function printThermal() {
-    const ds = buildDataset();
-    if (!global.AlmunirThermal) return global.appNotice?.('وحدة الطابعة الحرارية غير محملة');
-    const who = ds.cf !== 'all' && ds.selectedActor
-      ? `${ds.selectedActor.code} · ${ds.selectedActor.name}`
-      : 'جميع المتحصلين';
-    global.AlmunirThermal.printDailyCollectionReport(ds.filteredCashPayments, ds.periodLabel, global.D?.settings || {}, who);
-  }
 
   async function exportExcel() {
     if (typeof global.XLSX === 'undefined' && typeof global.ensureXlsxLoaded === 'function') {
@@ -2186,15 +2528,20 @@
     global.XLSX.utils.book_append_sheet(wb, unreadSheet, 'لم تقرأ بعد');
 
     const debtSheet = global.XLSX.utils.aoa_to_sheet([
-      ['المشترك', 'المجموعة', 'العداد', 'الهاتف', 'المديونية الإجمالية', 'صافي الفترة'],
-      ...ds.overdueCustomers.map((s) => [
-        s.name || '',
-        normGroup(s.group) ? `مجموعة ${normGroup(s.group)}` : '',
-        s.meterNo || '',
-        s.phone || '',
-        Number(s.balance) || 0,
-        ds.hasRange ? fromCents(ds.periodNetByCustC.get(String(s.id)) || 0) : '',
-      ]),
+      ['المشترك', 'المجموعة', 'العداد', 'الهاتف', 'فوترة الفترة', 'تحصيل الفترة', 'صافي مديونية الفترة', 'المديونية الإجمالية'],
+      ...ds.overdueCustomers.map((s) => {
+        const cid = String(s.id);
+        return [
+          s.name || '',
+          normGroup(s.group) ? `مجموعة ${normGroup(s.group)}` : '',
+          s.meterNo || '',
+          s.phone || '',
+          ds.hasRange ? fromCents(ds.periodBilledByCustC.get(cid) || 0) : '',
+          ds.hasRange ? fromCents(ds.periodPaidByCustC.get(cid) || 0) : '',
+          ds.hasRange ? fromCents(ds.periodNetByCustC.get(cid) || 0) : '',
+          Number(s.balance) || 0,
+        ];
+      }),
     ]);
     global.XLSX.utils.book_append_sheet(wb, debtSheet, 'المديونية');
 
@@ -2202,8 +2549,216 @@
     global.showToast?.('تم تصدير ملف Excel بنجاح');
   }
 
+  function printCurrentReport() {
+    if (!global.AlmunirPDF?.renderTableReportCanvas || !global.AlmunirPDF?.canvasToPdfPackage) {
+      return global.appNotice?.('تعذر تجهيز PDF للتقرير حالياً.');
+    }
+    const ds = buildDataset();
+    const settings = global.D?.settings || {};
+    let title = 'تقرير المحطة';
+    let columns = [];
+    let rows = [];
+    let kpis = [];
+    let footerText = '';
+    let footerTotal = '';
+    let fileBase = `تقرير-${localDay()}`;
+
+    if (_subTab === 'summary') {
+      const isDisc = ds.payKind === 'discount';
+      title = isDisc ? 'تقرير الخصومات حسب المحصل' : 'تقرير تحصيل المحصلين';
+      columns = ['اسم المحصل', 'المجموعة', 'السندات', 'الخصومات', 'الإجمالي'];
+      const list = (ds.cf !== 'all' ? ds.summaryRows.filter((r) => r.key === ds.cf) : ds.summaryRows)
+        .filter((r) => _showZero || r.payCount > 0 || r.payTotalC > 0 || r.discCount > 0);
+      rows = list.map((r) => [
+        r.name,
+        r.assignedGroup ? `م${r.assignedGroup}` : 'الكل',
+        numFmt(isDisc ? r.discCount : r.payCount),
+        moneyFmt(fromCents(r.discTotalC)),
+        moneyFmt(fromCents(isDisc ? r.discTotalC : r.payTotalC)),
+      ]);
+      const sumC = isDisc ? ds.totalDiscC : ds.totalPayC;
+      kpis = [
+        { label: 'المحصلون', value: numFmt(list.length) },
+        { label: 'عدد السندات', value: numFmt(isDisc ? ds.filteredDiscounts.length : ds.filteredCashPayments.length) },
+        { label: 'الإجمالي', value: moneyFmt(fromCents(sumC)), tone: 'green' },
+      ];
+      footerText = isDisc ? 'إجمالي الخصومات' : 'إجمالي التحصيل النقدي';
+      footerTotal = moneyFmt(fromCents(sumC));
+      fileBase = `تقرير-التحصيل-${localDay()}`;
+    } else if (_subTab === 'readings_summary') {
+      title = 'تقرير قراءات المحصلين';
+      columns = ['اسم المحصل', 'المجموعة', 'القراءات', 'الاستهلاك K', 'الإجمالي'];
+      const list = (ds.cf !== 'all' ? ds.summaryRows.filter((r) => r.key === ds.cf) : ds.summaryRows)
+        .filter((r) => _showZero || r.readCount > 0 || r.readBilledC > 0);
+      rows = list.map((r) => [
+        r.name,
+        r.assignedGroup ? `م${r.assignedGroup}` : 'الكل',
+        numFmt(r.readCount),
+        `${numFmt(r.readUnits)} K`,
+        moneyFmt(fromCents(r.readBilledC)),
+      ]);
+      kpis = [
+        { label: 'عدد القراءات', value: numFmt(ds.filteredReadings.length) },
+        { label: 'إجمالي الاستهلاك', value: `${numFmt(ds.totalUnits)} K` },
+        { label: 'إجمالي الفوترة', value: moneyFmt(fromCents(ds.totalBilledC)), tone: 'green' },
+      ];
+      footerText = 'إجمالي قيمة القراءات';
+      footerTotal = moneyFmt(fromCents(ds.totalBilledC));
+      fileBase = `تقرير-القراءات-${localDay()}`;
+    } else if (_subTab === 'payments') {
+      title = 'سجل سندات التحصيل التفصيلي';
+      columns = ['السند', 'التاريخ', 'المشترك', 'المحصل', 'النوع', 'المبلغ'];
+      rows = ds.filteredAllPayments.map((p) => {
+        const c = ds.cMap.get(String(p.customerId));
+        const a = resolveActor(p._updatedBy, p.collectorName, p.collectorCode, p.collectorGroup, c, ds.mMap);
+        return [p.receipt || '—', payDateOf(p) || p.date || '—', p.customerName || '—', a.name, isDiscount(p) ? 'خصم' : 'نقداً', moneyFmt(p.amount)];
+      });
+      kpis = [
+        { label: 'عدد السندات', value: numFmt(ds.filteredAllPayments.length) },
+        { label: 'النقد المحصل', value: moneyFmt(fromCents(ds.totalPayC)), tone: 'green' },
+        { label: 'الخصومات', value: moneyFmt(fromCents(ds.totalDiscC)) },
+      ];
+      footerText = 'إجمالي التحصيل النقدي';
+      footerTotal = moneyFmt(fromCents(ds.totalPayC));
+      fileBase = `سجل-السندات-${localDay()}`;
+    } else if (_subTab === 'readings') {
+      title = 'سجل القراءات التفصيلي';
+      columns = ['التاريخ', 'المشترك', 'العداد', 'السابق ← الحالي', 'الاستهلاك K', 'القيمة'];
+      rows = ds.filteredReadings.map((b) => {
+        const c = ds.cMap.get(String(b.customerId));
+        return [billDateOf(b) || '—', b.customerName || '—', b.meterNo || c?.meterNo || '—', `${numFmt(b.previous)} ← ${numFmt(b.current)}`, `${numFmt(b.units)} K`, moneyFmt(b.amount)];
+      });
+      kpis = [
+        { label: 'القراءات', value: numFmt(ds.filteredReadings.length) },
+        { label: 'الاستهلاك', value: `${numFmt(ds.totalUnits)} K` },
+        { label: 'القيمة', value: moneyFmt(fromCents(ds.totalBilledC)), tone: 'green' },
+      ];
+      footerText = 'إجمالي الفوترة';
+      footerTotal = moneyFmt(fromCents(ds.totalBilledC));
+      fileBase = `سجل-القراءات-${localDay()}`;
+    } else if (_subTab === 'unread') {
+      title = 'العدادات التي لم تُقرأ بعد';
+      columns = ['المشترك', 'المجموعة', 'العداد', 'الهاتف', 'آخر قراءة', 'الرصيد'];
+      rows = ds.unreadCustomers.map((s) => [
+        s.name || '—',
+        normGroup(s.group) ? `م${normGroup(s.group)}` : '—',
+        s.meterNo || '—',
+        s.phone || '—',
+        numFmt(s.currentRead !== undefined ? s.currentRead : s.meter),
+        moneyFmt(s.balance),
+      ]);
+      const unreadDebtC = ds.unreadCustomers.reduce((sum, s) => sum + Math.max(0, cents(s.balance)), 0);
+      kpis = [
+        { label: 'لم تُقرأ', value: numFmt(ds.unreadCustomers.length) },
+        { label: 'نسبة الإنجاز', value: `${ds.readPctInScope}%`, tone: 'green' },
+        { label: 'مديونية القائمة', value: moneyFmt(fromCents(unreadDebtC)) },
+      ];
+      footerText = 'مديونية العدادات غير المقروءة';
+      footerTotal = moneyFmt(fromCents(unreadDebtC));
+      fileBase = `عدادات-لم-تقرأ-${localDay()}`;
+    } else if ((_drillCollector && ds.cf === _drillCollector) || _debtCustomerId) {
+      const actorRow = _drillCollector ? ds.summaryRows.find((r) => r.key === _drillCollector) : null;
+      const actorName = _debtCustomerId
+        ? ((global.D?.customers || []).find((x) => String(x.id) === String(_debtCustomerId))?.name || 'المشترك')
+        : (ds.selectedActor?.name || actorRow?.name || 'المحصل');
+      const pool = (_debtCustomerId ? ds.scopedCustomers : (actorRow ? actorRow.groupCustomers : ds.scopedCustomers)).filter((s) => {
+        if (_debtCustomerId) return true;
+        const cid = String(s.id);
+        return (Number(s.balance) || 0) > 0 || (ds.hasRange && ((ds.periodBilledByCustC.get(cid) || 0) > 0 || (ds.periodPaidByCustC.get(cid) || 0) > 0));
+      });
+      title = `تقرير مديونية المشتركين — ${actorName}`;
+      columns = ['المشترك', 'المجموعة', 'فوترة الفترة', 'تحصيل الفترة', 'مديونية الفترة', 'الرصيد القائم'];
+      rows = pool.map((s) => {
+        const cid = String(s.id);
+        const pB = ds.periodBilledByCustC.get(cid) || 0;
+        const pP = ds.periodPaidByCustC.get(cid) || 0;
+        const pNet = pB - pP;
+        return [
+          s.name || '—',
+          normGroup(s.group) ? `م${normGroup(s.group)}` : '—',
+          moneyFmt(fromCents(pB)),
+          moneyFmt(fromCents(pP)),
+          `${pNet > 0 ? '+' : ''}${moneyFmt(fromCents(pNet))}`,
+          moneyFmt(s.balance),
+        ];
+      });
+      const subBalC = sumCents(pool, (s) => Math.max(0, Number(s.balance) || 0));
+      kpis = [
+        { label: 'المشتركون', value: numFmt(pool.length) },
+        { label: 'المديونية القائمة', value: moneyFmt(fromCents(subBalC)) },
+      ];
+      footerText = 'إجمالي المديونية';
+      footerTotal = moneyFmt(fromCents(subBalC));
+      fileBase = `تقرير-المديونية-${localDay()}`;
+    } else {
+      title = 'تقارير المديونية';
+      columns = ['اسم المحصل', 'المجموعة', 'فوترة الفترة', 'تحصيل الفترة', 'مديونية الفترة', 'الرصيد القائم'];
+      const list = (ds.cf !== 'all' ? ds.summaryRows.filter((r) => r.key === ds.cf) : ds.summaryRows)
+        .filter((r) => _showZero || r.debtBilledC > 0 || r.debtPaidC > 0 || r.groupDebtC > 0);
+      rows = list.map((r) => [
+        r.name,
+        r.assignedGroup ? `م${r.assignedGroup}` : 'الكل',
+        moneyFmt(fromCents(r.debtBilledC)),
+        moneyFmt(fromCents(r.debtPaidC)),
+        `${r.periodDebtC > 0 ? '+' : ''}${moneyFmt(fromCents(r.periodDebtC))}`,
+        moneyFmt(fromCents(r.groupDebtC)),
+      ]);
+      const grandPeriodDebtC = list.reduce((s, r) => s + r.periodDebtC, 0);
+      kpis = [
+        { label: 'مديونية الفترة', value: `${grandPeriodDebtC > 0 ? '+' : ''}${moneyFmt(fromCents(grandPeriodDebtC))}` },
+        { label: 'إجمالي المديونية', value: moneyFmt(fromCents(ds.totalOverdueC)) },
+      ];
+      footerText = 'إجمالي المديونية';
+      footerTotal = moneyFmt(fromCents(ds.totalOverdueC));
+      fileBase = `تقرير-المديونية-${localDay()}`;
+    }
+
+    const subtitleLines = [`الفترة: ${ds.periodRangeText}`];
+    if (_subTab === 'overdue') {
+      if (formatDebtGroupsLabel() !== 'الكل') subtitleLines.push(`المجموعات: ${formatDebtGroupsLabel()}`);
+      if (_debtCycle) subtitleLines.push(`الدور: ${arabicMonthLabel(_debtCycle)}`);
+      subtitleLines.push(`الحالة: ${_debtStatusActive && _debtStatusClosed ? 'شغال ومغلق' : (_debtStatusClosed ? 'مغلق' : 'شغال')}`);
+    } else if (ds.gf !== 'all') {
+      subtitleLines.push(ds.gf === 'none' ? 'المجموعة: غير مصنّف' : `المجموعة: م${ds.gf}`);
+    }
+    if (ds.cf !== 'all' && ds.selectedActor) subtitleLines.push(`المتحصل: ${ds.selectedActor.name}`);
+
+    const canvas = global.AlmunirPDF.renderTableReportCanvas({
+      title,
+      subtitleLines,
+      kpis,
+      columns,
+      rows,
+      footerText,
+      footerTotal,
+      settings,
+    });
+    const pkg = global.AlmunirPDF.canvasToPdfPackage(canvas, `${fileBase}.pdf`);
+    if (!pkg) return global.appNotice?.('تعذر إنشاء ملف PDF للتقرير.');
+    if (global.AndroidApp && global.AndroidApp.saveFile && pkg.base64) {
+      global.AndroidApp.saveFile(pkg.safeName, 'application/pdf', pkg.base64);
+    } else if (global.AlmunirPDF.triggerBlobDownload) {
+      global.AlmunirPDF.triggerBlobDownload(pkg.blob, pkg.safeName);
+    }
+    global.showToast?.('تم تجهيز ملف PDF للتقرير بنجاح');
+  }
+
   global.AlmunirOwnerReports = {
     render,
+    showMenu,
+    openReportScreen,
+    backToDebtFilter,
+    showDebtReport,
+    syncDebtDatesFromPanel,
+    onDebtStatusChange,
+    resetDebtFilters,
+    openDebtGroupsModal,
+    openDebtCycleModal,
+    openDebtCustomerModal,
+    _applyDebtGroupsModal,
+    _pickDebtCycle,
+    _filterDebtCustList,
+    _pickDebtCustomer,
     setQuickRange,
     shiftPeriod,
     onMonthPick,
@@ -2225,12 +2780,8 @@
     openStatementPicker,
     openDiscountModal,
     saveDiscount,
-    printCollectionCompactPDF,
-    printReadingsCompactPDF,
-    printSummaryPDF,
-    printReadingsPDF,
-    printThermal,
     exportExcel,
+    printCurrentReport,
     onCustomDate: () => {
       _initialized = true;
       const f = document.getElementById('orFrom')?.value || '';
@@ -2252,8 +2803,6 @@
     _filterStmtCustomers,
     _applyStmtRange,
     _renderStmtBody,
-    _printStmtPDF,
-    _shareStmt,
     _openDiscountFromStmt,
     _openPayFromStmt,
     _filterDiscCustomers,

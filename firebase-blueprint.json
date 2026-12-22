@@ -376,7 +376,7 @@
     },
     "Account": {
       "title": "Account",
-      "description": "Accounts ledger entity (supplier, partner, internal fund, or counterparty).",
+      "description": "Accounts ledger entity (customer, supplier, cashbox, bank, revenue, expense, or general ledger account).",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -384,6 +384,15 @@
         "name": { "type": "string", "minLength": 1, "maxLength": 180 },
         "note": { "type": "string", "maxLength": 500 },
         "created": { "type": "string", "maxLength": 32 },
+        "code": { "type": "string", "maxLength": 32 },
+        "category": { "type": "string", "enum": ["customer", "supplier", "cash", "bank", "asset", "liability", "equity", "revenue", "expense", "general"] },
+        "nature": { "type": "string", "enum": ["debit", "credit"] },
+        "phone": { "type": "string", "maxLength": 60 },
+        "address": { "type": "string", "maxLength": 200 },
+        "taxNo": { "type": "string", "maxLength": 64 },
+        "currency": { "type": "string", "maxLength": 12 },
+        "creditLimit": { "type": "number" },
+        "archived": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
       },
@@ -391,7 +400,7 @@
     },
     "LedgerEntry": {
       "title": "LedgerEntry",
-      "description": "Individual credit or debit movement in the accounts ledger.",
+      "description": "Individual credit or debit movement line (supports double-entry balanced vouchers and multi-currency amounts).",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -402,11 +411,43 @@
         "date": { "type": "string", "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
         "note": { "type": "string", "maxLength": 600 },
         "backupKey": { "type": "string", "maxLength": 200 },
+        "voucherId": { "type": "string", "maxLength": 128 },
+        "voucherNo": { "type": "string", "maxLength": 40 },
+        "voucherType": { "type": "string", "enum": ["", "receipt", "payment", "transfer", "journal", "single"] },
+        "currency": { "type": "string", "maxLength": 12 },
+        "exchangeRate": { "type": "number" },
+        "foreignAmount": { "type": "number" },
+        "baseAmount": { "type": "number" },
+        "reference": { "type": "string", "maxLength": 80 },
+        "archived": { "type": "boolean" },
+        "createdAtIso": { "type": "string", "maxLength": 40 },
+        "actorName": { "type": "string", "maxLength": 120 },
         "updatedAt": { "type": "string", "format": "date-time" },
         "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
       },
       "required": [
         "id", "stationId", "accountId", "type", "amount", "date", "note", "backupKey",
+        "updatedAt", "updatedBy"
+      ]
+    },
+    "Currency": {
+      "title": "Currency",
+      "description": "Supported accounting currency and exchange rate relative to base currency.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 12, "pattern": "^[A-Z0-9_\\-]{2,12}$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "symbol": { "type": "string", "maxLength": 16 },
+        "rate": { "type": "number" },
+        "isBase": { "type": "boolean" },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "id", "stationId", "code", "name", "symbol", "rate", "isBase", "isActive",
         "updatedAt", "updatedBy"
       ]
     },
@@ -433,7 +474,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "stationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "action": { "type": "string", "enum": ["reading", "payment", "bill_delete", "payment_delete"] },
+        "action": { "type": "string", "enum": ["reading", "payment", "bill_delete", "payment_delete", "account_save", "voucher_save", "voucher_archive", "voucher_delete", "currency_save"] },
         "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "actorEmail": { "type": "string", "format": "email", "maxLength": 200 },
         "actorName": { "type": "string", "maxLength": 120 },
@@ -535,7 +576,11 @@
     },
     "/stations/{stationId}/ledger/{entryId}": {
       "schema": { "$ref": "#/entities/LedgerEntry" },
-      "description": "Accounts ledger credit/debit entries."
+      "description": "Accounts ledger credit/debit entries and double-entry voucher lines."
+    },
+    "/stations/{stationId}/currencies/{currencyId}": {
+      "schema": { "$ref": "#/entities/Currency" },
+      "description": "Station accounting currencies and exchange rates."
     },
     "/stations/{stationId}/energy/{recordId}": {
       "schema": { "$ref": "#/entities/EnergyRecord" },

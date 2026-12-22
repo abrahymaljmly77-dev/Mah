@@ -109,12 +109,15 @@ let currentUser = null;
 let isSigningIn = false;
 let isBusy = false;
 let isApplyingRemote = false;
-let activeStationId = '';
+let wipeInProgress = false;
+let pinnedSession = readPinnedSession();
+let activeStationId = (() => {
+  try { return localStorage.getItem(LOCAL_ACTIVE_STATION_KEY) || ''; } catch { return ''; }
+})() || pinnedSession?.stationId || '';
 let activeStationDoc = null;
 let autoPublishedBuild = 0;
 let pendingLoginToastName = '';
 const UPD_MUTED_BUILD_KEY = 'almunir_upd_muted_build_v1';
-let pinnedSession = readPinnedSession();
 let isExplicitSignOut = false;
 let myRole = readCachedRole() || pinnedSession?.role || '';
 let myAssignedGroup = normalizeGroupCode(pinnedSession?.assignedGroup);
@@ -130,6 +133,9 @@ let unsubscribers = [];
 let invitesUnsub = null;
 let activityUnsub = null;
 let pushTimer = null;
+let applyRemoteTimer = null;
+let baselineWriteTimer = null;
+let activityRenderTimer = null;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
 let pushInFlight = false;
@@ -144,6 +150,7 @@ let remoteCollections = {
   payments: new Map(),
   accounts: new Map(),
   ledger: new Map(),
+  currencies: new Map(),
   energy: new Map(),
   solarSystems: new Map(),
   solarReadings: new Map(),
@@ -155,6 +162,7 @@ let lastSyncedHashes = {
   payments: new Map(),
   accounts: new Map(),
   ledger: new Map(),
+  currencies: new Map(),
   energy: new Map(),
   solarSystems: new Map(),
   solarReadings: new Map(),
@@ -210,19 +218,90 @@ function groupLabelAr(g) {
   return n ? `مجموعة ${n}` : 'كل المجموعات';
 }
 
-function suggestCollectorCode(role, assignedGroup, nameOrEmail = '') {
-  if (typeof window !== 'undefined' && typeof window.deriveCollectorInitials === 'function') {
-    const base = window.deriveCollectorInitials(nameOrEmail, '', role === 'collector' ? 'CL' : 'MN');
-    return base;
+function getUsedCollectorCodes(excludeUid = '') {
+  const used = new Set();
+  for (const m of (membersList || [])) {
+    if (!m || m.status === 'disabled') continue;
+    if (excludeUid && m.uid === excludeUid) continue;
+    const c = normalizeCollectorCode(m.collectorCode).replace(/[^A-Z]/g, '').slice(0, 2);
+    if (c.length === 2) used.add(c);
+  }
+  for (const inv of (invitesList || [])) {
+    if (!inv || inv.status === 'revoked') continue;
+    const c = normalizeCollectorCode(inv.collectorCode).replace(/[^A-Z]/g, '').slice(0, 2);
+    if (c.length === 2) used.add(c);
+  }
+  return used;
+}
+
+function suggestCollectorCode(role, assignedGroup, nameOrEmail = '', excludeUid = '') {
+  const used = getUsedCollectorCodes(excludeUid);
+  const candidates = [];
+  const pushCand = (raw) => {
+    const c = String(raw || '').replace(/[^a-zA-Z]/g, '').toUpperCase().slice(0, 2);
+    if (c.length === 2 && !candidates.includes(c)) candidates.push(c);
+  };
+
+  if (typeof window !== 'undefined' && typeof window.deriveCollectorInitials === 'function' && String(nameOrEmail || '').trim()) {
+    pushCand(window.deriveCollectorInitials(nameOrEmail, '', role === 'collector' ? 'CL' : (role === 'editor' ? 'AC' : 'AD')));
   }
   const letters = String(nameOrEmail || '')
     .split('@')[0]
     .replace(/[^a-zA-Z]/g, '')
     .toUpperCase();
-  if (letters.length >= 2) return letters.slice(0, 2);
-  if (role !== 'collector') return '';
+  if (letters.length >= 2) pushCand(letters.slice(0, 2));
+
+  // If the name produced a lead letter, try pairing it with A..Z before generic role defaults
+  const nameLead = String(nameOrEmail || '').trim() ? (candidates[0]?.[0] || '') : '';
+  if (nameLead) {
+    for (let i = 0; i < 26; i++) {
+      pushCand(nameLead + String.fromCharCode(65 + i));
+    }
+  }
+
   const grp = normalizeGroupCode(assignedGroup);
-  return grp ? `C${['A', 'B', 'C', 'D'][Number(grp) - 1] || 'L'}` : 'CL';
+  if (role === 'collector') {
+    if (grp) pushCand(`C${['A', 'B', 'C', 'D'][Number(grp) - 1] || 'L'}`);
+    ['CL', 'CA', 'CB', 'CC', 'CD', 'CE', 'CF', 'CG', 'CH', 'CM', 'CN'].forEach(pushCand);
+  } else if (role === 'editor') {
+    ['AC', 'AB', 'AE', 'AF', 'AG', 'AH', 'AK', 'AM', 'AN'].forEach(pushCand);
+  } else if (role === 'admin') {
+    ['AD', 'AM', 'AN', 'AP', 'AR', 'AS', 'AT', 'MG', 'MN'].forEach(pushCand);
+  }
+
+  for (const c of candidates) {
+    if (!used.has(c)) return c;
+  }
+
+  // Fallback: scan all 676 unique two-letter uppercase codes
+  for (let a = 0; a < 26; a++) {
+    for (let b = 0; b < 26; b++) {
+      const code = String.fromCharCode(65 + a) + String.fromCharCode(65 + b);
+      if (!used.has(code)) return code;
+    }
+  }
+  return 'CL';
+}
+
+function ensureStaffCodeInputFilled(force = false) {
+  const codeIn = $('csNewStaffCode');
+  if (!codeIn) return '';
+  if (!force && codeIn.dataset.manual === '1' && String(codeIn.value || '').trim().length === 2) {
+    return normalizeCollectorCode(codeIn.value).replace(/[^A-Z]/g, '').slice(0, 2);
+  }
+  const nameVal = String($('csNewStaffName')?.value || '').trim();
+  const roleVal = String($('csNewStaffRole')?.value || 'collector').trim();
+  const groupVal = roleVal === 'collector' ? normalizeGroupCode($('csNewStaffGroup')?.value) : '';
+  const curVal = normalizeCollectorCode(codeIn.value).replace(/[^A-Z]/g, '').slice(0, 2);
+  const used = getUsedCollectorCodes();
+  const needUpdate = force || curVal.length !== 2 || used.has(curVal) || codeIn.dataset.manual !== '1';
+  if (needUpdate) {
+    const nextCode = suggestCollectorCode(roleVal, groupVal, nameVal);
+    if (codeIn.value !== nextCode) codeIn.value = nextCode;
+    if (force) codeIn.dataset.manual = '';
+    return nextCode;
+  }
+  return curVal;
 }
 
 function readPinnedSession() {
@@ -423,6 +502,7 @@ function clearCollectorLocalCache() {
       payments: [],
       accounts: [],
       ledger: [],
+      currencies: [],
       energy: [],
       solarSystems: [],
       solarReadings: [],
@@ -631,11 +711,11 @@ function readSyncedHashesBaseline(sid) {
   return null;
 }
 
-function writeSyncedHashesBaseline(sid) {
+function writeSyncedHashesBaselineNow(sid) {
   if (!sid || !SAFE_ID_RE.test(sid) || isCollector()) return;
   try {
     const cols = {};
-    for (const k of ['customers', 'bills', 'payments', 'accounts', 'ledger', 'energy', 'solarSystems', 'solarReadings']) {
+    for (const k of ['customers', 'bills', 'payments', 'accounts', 'ledger', 'currencies', 'energy', 'solarSystems', 'solarReadings']) {
       const m = lastSyncedHashes[k];
       if (m instanceof Map) {
         const obj = {};
@@ -650,6 +730,15 @@ function writeSyncedHashesBaseline(sid) {
   } catch {
     // ignore
   }
+}
+
+function writeSyncedHashesBaseline(sid) {
+  if (!sid || !SAFE_ID_RE.test(sid) || isCollector()) return;
+  if (baselineWriteTimer) clearTimeout(baselineWriteTimer);
+  baselineWriteTimer = setTimeout(() => {
+    baselineWriteTimer = null;
+    if (activeStationId === sid) writeSyncedHashesBaselineNow(sid);
+  }, 1200);
 }
 
 function readRestAuth() {
@@ -953,112 +1042,138 @@ async function syncViaRestFallbackIfNeeded(forcePush = false) {
       await kickSuspendedOrDisabledSession('لم يعد هذا الحساب مصرحاً بالدخول لهذه المحطة.');
       return false;
     }
-    const role = (mRes.exists && mRes.data?.role) ? String(mRes.data.role) : pinnedSession.role;
+    const role = isOwnerEmail
+      ? 'owner'
+      : ((mRes.exists && mRes.data?.role) ? String(mRes.data.role) : pinnedSession.role);
     setMyRole(role);
 
-    // 2. Flush pending field queue via REST
+    // 2. Flush pending field queue via REST (per-item error isolation + persist completions in finally)
     const queue = readOfflineQueue();
     const mine = queue.filter((it) => !it.stationId || it.stationId === sid);
     const doneQueueIds = new Set();
     const flushedCids = new Set();
     let pushedOpsCount = 0;
+    let hadQueueError = false;
+    let lastQueueErr = '';
 
-    for (const item of mine) {
-      const writes = [];
-      if (item.action === 'reading' && item.bill) {
-        const cleanBill = sanitizeBill(item.bill, sid, uid);
-        if (cleanBill) {
-          const existing = await restGetDocJson(cfg, tok.idToken, `stations/${sid}/bills/${cleanBill.id}`).catch(() => null);
-          if (!existing?.exists) {
+    try {
+      for (const item of mine) {
+        try {
+          const writes = [];
+          let alreadyUploaded = false;
+          if (item.action === 'reading' && item.bill) {
+            const cleanBill = sanitizeBill(item.bill, sid, uid);
+            if (cleanBill) {
+              const existing = await restGetDocJson(cfg, tok.idToken, `stations/${sid}/bills/${cleanBill.id}`);
+              if (existing?.exists) {
+                alreadyUploaded = true;
+              } else {
+                writes.push({
+                  update: {
+                    name: `${docPrefix}/stations/${sid}/bills/${cleanBill.id}`,
+                    fields: toFsFields(cleanBill),
+                  },
+                  updateTransforms: makeServerTimeTransforms(['updatedAt']),
+                });
+                const cid = toSafeDocId(item.customerId || item.bill.customerId, 'c');
+                const cSnap = await restGetDocJson(cfg, tok.idToken, `stations/${sid}/customers/${cid}`).catch(() => null);
+                if (cSnap?.exists && cSnap.data) {
+                  const nextBal = roundMoney((Number(cSnap.data.balance) || 0) + (Number(item.deltaBalance) || 0));
+                  writes.push({
+                    update: {
+                      name: `${docPrefix}/stations/${sid}/customers/${cid}`,
+                      fields: toFsFields({
+                        previousRead: clampNonNeg(item.customerPatch?.previousRead ?? cleanBill.previous),
+                        currentRead: clampNonNeg(item.customerPatch?.currentRead ?? cleanBill.current),
+                        meter: clampNonNeg(item.customerPatch?.meter ?? cleanBill.current),
+                        balance: nextBal,
+                        updatedBy: uid,
+                      }),
+                    },
+                    updateMask: { fieldPaths: ['previousRead', 'currentRead', 'meter', 'balance', 'updatedBy'] },
+                    updateTransforms: makeServerTimeTransforms(['updatedAt']),
+                  });
+                }
+              }
+            }
+          } else if (item.action === 'payment' && item.payment) {
+            const cleanPay = sanitizePayment(item.payment, sid, uid);
+            if (cleanPay) {
+              const existing = await restGetDocJson(cfg, tok.idToken, `stations/${sid}/payments/${cleanPay.id}`);
+              if (existing?.exists) {
+                alreadyUploaded = true;
+              } else {
+                writes.push({
+                  update: {
+                    name: `${docPrefix}/stations/${sid}/payments/${cleanPay.id}`,
+                    fields: toFsFields(cleanPay),
+                  },
+                  updateTransforms: makeServerTimeTransforms(['updatedAt']),
+                });
+                const cid = toSafeDocId(item.customerId || item.payment.customerId, 'c');
+                const cSnap = await restGetDocJson(cfg, tok.idToken, `stations/${sid}/customers/${cid}`).catch(() => null);
+                if (cSnap?.exists && cSnap.data) {
+                  const nextBal = roundMoney((Number(cSnap.data.balance) || 0) + (Number(item.deltaBalance) || 0));
+                  writes.push({
+                    update: {
+                      name: `${docPrefix}/stations/${sid}/customers/${cid}`,
+                      fields: toFsFields({ balance: nextBal, updatedBy: uid }),
+                    },
+                    updateMask: { fieldPaths: ['balance', 'updatedBy'] },
+                    updateTransforms: makeServerTimeTransforms(['updatedAt']),
+                  });
+                }
+              }
+            }
+          } else if (item.action === 'phone_update' && item.customerId && item.customerPatch) {
+            const cid = toSafeDocId(item.customerId, 'c');
             writes.push({
               update: {
-                name: `${docPrefix}/stations/${sid}/bills/${cleanBill.id}`,
-                fields: toFsFields(cleanBill),
+                name: `${docPrefix}/stations/${sid}/customers/${cid}`,
+                fields: toFsFields({ phone: clampRawStr(item.customerPatch.phone ?? '', 60), updatedBy: uid }),
               },
+              updateMask: { fieldPaths: ['phone', 'updatedBy'] },
               updateTransforms: makeServerTimeTransforms(['updatedAt']),
             });
-            const cid = toSafeDocId(item.customerId || item.bill.customerId, 'c');
-            const cSnap = await restGetDocJson(cfg, tok.idToken, `stations/${sid}/customers/${cid}`).catch(() => null);
-            if (cSnap?.exists && cSnap.data) {
-              const nextBal = roundMoney((Number(cSnap.data.balance) || 0) + (Number(item.deltaBalance) || 0));
+          }
+          if (!alreadyUploaded && item.activity) {
+            const effectiveRestRole = isOwnerEmail ? 'owner' : role;
+            const cleanAct = sanitizeActivityLog(item.activity, sid, { uid, email, displayName: pinnedSession.displayName }, effectiveRestRole);
+            if (cleanAct) {
               writes.push({
                 update: {
-                  name: `${docPrefix}/stations/${sid}/customers/${cid}`,
-                  fields: toFsFields({
-                    previousRead: clampNonNeg(item.customerPatch?.previousRead ?? cleanBill.previous),
-                    currentRead: clampNonNeg(item.customerPatch?.currentRead ?? cleanBill.current),
-                    meter: clampNonNeg(item.customerPatch?.meter ?? cleanBill.current),
-                    balance: nextBal,
-                    updatedBy: uid,
-                  }),
+                  name: `${docPrefix}/stations/${sid}/activity/${cleanAct.id}`,
+                  fields: toFsFields(cleanAct),
                 },
-                updateMask: { fieldPaths: ['previousRead', 'currentRead', 'meter', 'balance', 'updatedBy'] },
-                updateTransforms: makeServerTimeTransforms(['updatedAt']),
+                updateTransforms: makeServerTimeTransforms(['createdAt']),
               });
             }
           }
-        }
-      } else if (item.action === 'payment' && item.payment) {
-        const cleanPay = sanitizePayment(item.payment, sid, uid);
-        if (cleanPay) {
-          const existing = await restGetDocJson(cfg, tok.idToken, `stations/${sid}/payments/${cleanPay.id}`).catch(() => null);
-          if (!existing?.exists) {
-            writes.push({
-              update: {
-                name: `${docPrefix}/stations/${sid}/payments/${cleanPay.id}`,
-                fields: toFsFields(cleanPay),
-              },
-              updateTransforms: makeServerTimeTransforms(['updatedAt']),
-            });
-            const cid = toSafeDocId(item.customerId || item.payment.customerId, 'c');
-            const cSnap = await restGetDocJson(cfg, tok.idToken, `stations/${sid}/customers/${cid}`).catch(() => null);
-            if (cSnap?.exists && cSnap.data) {
-              const nextBal = roundMoney((Number(cSnap.data.balance) || 0) + (Number(item.deltaBalance) || 0));
-              writes.push({
-                update: {
-                  name: `${docPrefix}/stations/${sid}/customers/${cid}`,
-                  fields: toFsFields({ balance: nextBal, updatedBy: uid }),
-                },
-                updateMask: { fieldPaths: ['balance', 'updatedBy'] },
-                updateTransforms: makeServerTimeTransforms(['updatedAt']),
-              });
+          if (writes.length) {
+            await restCommitWrites(cfg, tok.idToken, writes);
+            pushedOpsCount++;
+            if (item.customerId && (item.action === 'reading' || item.action === 'payment')) {
+              flushedCids.add(toSafeDocId(item.customerId, 'c'));
             }
           }
-        }
-      } else if (item.action === 'phone_update' && item.customerId && item.customerPatch) {
-        const cid = toSafeDocId(item.customerId, 'c');
-        writes.push({
-          update: {
-            name: `${docPrefix}/stations/${sid}/customers/${cid}`,
-            fields: toFsFields({ phone: clampRawStr(item.customerPatch.phone ?? '', 60), updatedBy: uid }),
-          },
-          updateMask: { fieldPaths: ['phone', 'updatedBy'] },
-          updateTransforms: makeServerTimeTransforms(['updatedAt']),
-        });
-      }
-      if (item.activity) {
-        const cleanAct = sanitizeActivityLog(item.activity, sid, { uid, email, displayName: pinnedSession.displayName }, role);
-        if (cleanAct) {
-          writes.push({
-            update: {
-              name: `${docPrefix}/stations/${sid}/activity/${cleanAct.id}`,
-              fields: toFsFields(cleanAct),
-            },
-            updateTransforms: makeServerTimeTransforms(['createdAt']),
-          });
+          doneQueueIds.add(item.queueId);
+        } catch (opErr) {
+          if (isOfflineFirestoreError(opErr)) {
+            throw opErr;
+          }
+          hadQueueError = true;
+          lastQueueErr = friendlyErrorAr(opErr);
+          const msg = String(opErr?.message || '');
+          if (/INVALID_ARGUMENT|ALREADY_EXISTS/i.test(msg)) {
+            doneQueueIds.add(item.queueId);
+          }
+          console.warn('REST queue item failed:', item.queueId, item.action, msg);
         }
       }
-      if (writes.length) {
-        await restCommitWrites(cfg, tok.idToken, writes);
-        pushedOpsCount++;
-        if (item.customerId && (item.action === 'reading' || item.action === 'payment')) {
-          flushedCids.add(toSafeDocId(item.customerId, 'c'));
-        }
+    } finally {
+      if (doneQueueIds.size) {
+        writeOfflineQueue(readOfflineQueue().filter((it) => !doneQueueIds.has(it.queueId)));
       }
-      doneQueueIds.add(item.queueId);
-    }
-    if (doneQueueIds.size) {
-      writeOfflineQueue(readOfflineQueue().filter((it) => !doneQueueIds.has(it.queueId)));
     }
 
     // 3. Pull remote collections via REST
@@ -1066,13 +1181,19 @@ async function syncViaRestFallbackIfNeeded(forcePush = false) {
     const isColRole = role === 'collector';
     const colList = isColRole
       ? ['customers', 'bills', 'payments']
-      : ['customers', 'bills', 'payments', 'accounts', 'ledger', 'energy', 'solarSystems', 'solarReadings'];
+      : ['customers', 'bills', 'payments', 'accounts', 'ledger', 'currencies', 'energy', 'solarSystems', 'solarReadings'];
     const pulled = {};
-    for (const cName of colList) {
-      const filter = isColRole
-        ? (cName === 'payments' ? { field: 'updatedBy', value: uid } : { field: 'stationId', value: sid })
-        : { field: 'stationId', value: sid };
-      pulled[cName] = await restListColJson(cfg, tok.idToken, `stations/${sid}/${cName}`, filter);
+    const pulledArr = await Promise.all(
+      colList.map(async (cName) => {
+        const filter = isColRole
+          ? (cName === 'payments' ? { field: 'updatedBy', value: uid } : { field: 'stationId', value: sid })
+          : { field: 'stationId', value: sid };
+        const data = await restListColJson(cfg, tok.idToken, `stations/${sid}/${cName}`, filter);
+        return [cName, data];
+      })
+    );
+    for (const [cName, data] of pulledArr) {
+      pulled[cName] = data;
     }
 
     // 4. For full members, merge dirty local changes with remote and push diff via REST
@@ -1177,10 +1298,11 @@ async function syncViaRestFallbackIfNeeded(forcePush = false) {
       patch.bills = (patch.bills || []).sort(sortByDateDescIdDesc);
       patch.payments = (patch.payments || []).sort(sortByDateDescIdDesc);
       if (isColRole) {
-        patch.accounts = []; patch.ledger = []; patch.energy = []; patch.solarSystems = []; patch.solarReadings = [];
+        patch.accounts = []; patch.ledger = []; patch.currencies = []; patch.energy = []; patch.solarSystems = []; patch.solarReadings = [];
       } else {
         patch.accounts = (patch.accounts || []).sort((a, b) => String(b.id ?? '').localeCompare(String(a.id ?? ''), undefined, { numeric: true }));
         patch.ledger = (patch.ledger || []).sort(sortByDateDescIdDesc);
+        patch.currencies = (patch.currencies || []).sort((a, b) => (b.isBase ? 1 : 0) - (a.isBase ? 1 : 0) || String(a.code || '').localeCompare(String(b.code || '')));
         patch.energy = (patch.energy || []).sort(sortByDateDescIdDesc);
         patch.solarSystems = (patch.solarSystems || []).sort((a, b) => String(a.id ?? '').localeCompare(String(b.id ?? ''), undefined, { numeric: true }));
         patch.solarReadings = (patch.solarReadings || []).sort(sortByDateDescIdDesc);
@@ -1189,18 +1311,26 @@ async function syncViaRestFallbackIfNeeded(forcePush = false) {
       try { bridge.applyCloudSnapshot(patch); } finally { isApplyingRemote = false; }
     }
 
-    clearOfflineDirty(sid);
+    const remainingAfterRest = pendingCountForStation(sid);
+    if (!remainingAfterRest) {
+      clearOfflineDirty(sid);
+    }
     writeSyncedHashesBaseline(sid);
     lastSyncAt = new Date().toLocaleTimeString('ar', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    syncState = 'synced';
-    setStatus(pushWrites.length || pushedOpsCount ? `تمت مزامنة ${pushWrites.length + pushedOpsCount} سجل مع السحابة.` : '');
-    if (pushWrites.length || pushedOpsCount) {
-      toast(`تمت مزامنة ${pushWrites.length + pushedOpsCount} عملية محلية مع السحابة`);
+    if (hadQueueError && remainingAfterRest > 0) {
+      syncState = 'error';
+      setStatus(lastQueueErr || 'تعذر رفع بعض العمليات المحلية — اضغط «مزامنة الآن» لإعادة المحاولة.', true);
+    } else {
+      syncState = 'synced';
+      setStatus(pushWrites.length || pushedOpsCount ? `تمت مزامنة ${pushWrites.length + pushedOpsCount} سجل مع السحابة.` : '');
+      if (pushWrites.length || pushedOpsCount) {
+        toast(`تمت مزامنة ${pushWrites.length + pushedOpsCount} عملية محلية مع السحابة`);
+      }
     }
     if (!isCollector() && typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync && activeStationDoc) {
       window.AlmunirAppUpdater.checkOnSync(activeStationDoc, { isOwner: isOwnerEmail || role === 'owner', autoApply: true }).catch(() => {});
     }
-    return true;
+    return !hadQueueError;
   } catch (err) {
     if (String(err?.code || '') === 'permission-denied') {
       await kickSuspendedOrDisabledSession('تم إيقاف الحساب أو المحطة أو لم تعد مصرحاً بالدخول.');
@@ -1223,6 +1353,7 @@ function sanitizeForCollection(colName, raw, sid, uid, maps) {
     case 'payments': return sanitizePayment(raw, sid, uid);
     case 'accounts': return sanitizeAccount(raw, sid, uid);
     case 'ledger': return sanitizeLedgerEntry(raw, sid, uid, null);
+    case 'currencies': return sanitizeCurrency(raw, sid, uid);
     case 'energy': return sanitizeEnergyRecord(raw, sid, uid);
     case 'solarSystems': return sanitizeSolarSystem(raw, sid, uid);
     case 'solarReadings': return sanitizeSolarReading(raw, sid, uid, null);
@@ -1233,11 +1364,25 @@ function sanitizeForCollection(colName, raw, sid, uid, maps) {
 function renderPendingQueueBadge() {
   const count = pendingCountForStation();
   const dirty = hasOfflineDirty();
-  const text = count
-    ? `${count} ${count === 1 ? 'عملية' : 'عمليات'} محفوظة محلياً بانتظار الإنترنت`
-    : dirty
-      ? 'تعديلات محلية بانتظار المزامنة'
-      : '';
+  const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+  const activelySyncing = Boolean(flushInFlight || pushInFlight || restFallbackSyncInFlight || syncState === 'syncing' || syncState === 'connecting');
+  let text = '';
+  if (count) {
+    const unit = count === 1 ? 'عملية' : 'عمليات';
+    if (!online || syncState === 'offline') {
+      text = `${count} ${unit} محفوظة محلياً بانتظار الإنترنت`;
+    } else if (activelySyncing) {
+      text = `جارٍ رفع ${count} ${unit}…`;
+    } else if (syncState === 'error') {
+      text = `${count} ${unit} تعذرت مزامنتها — اضغط «مزامنة الآن»`;
+    } else {
+      text = `${count} ${unit} بانتظار المزامنة`;
+    }
+  } else if (dirty) {
+    text = !online || syncState === 'offline'
+      ? 'تعديلات محلية بانتظار الإنترنت'
+      : 'تعديلات محلية بانتظار المزامنة';
+  }
   document.querySelectorAll('[data-pending-ops]').forEach((el) => {
     el.textContent = text;
     el.style.display = text ? 'inline-block' : 'none';
@@ -1342,6 +1487,11 @@ function actionLabelAr(action) {
   if (action === 'reading') return 'قراءة عداد / فاتورة';
   if (action === 'bill_delete') return 'حذف فاتورة';
   if (action === 'payment_delete') return 'حذف سند قبض';
+  if (action === 'account_save') return 'إدارة حساب مالي';
+  if (action === 'voucher_save') return 'سند / قيد محاسبي';
+  if (action === 'voucher_archive') return 'أرشفة سند مالي';
+  if (action === 'voucher_delete') return 'حذف سند / قيد';
+  if (action === 'currency_save') return 'عملة / سعر صرف';
   return 'عملية';
 }
 
@@ -1404,7 +1554,7 @@ async function checkNetworkReachable(ms = 2600, force = false) {
     return false;
   }
   const now = Date.now();
-  if (!force && _lastNetProbeFailAt && now - _lastNetProbeFailAt < 10000) {
+  if (!force && _lastNetProbeFailAt && now - _lastNetProbeFailAt < 1500) {
     return false;
   }
   if (_netProbeInFlight) return _netProbeInFlight;
@@ -1419,7 +1569,7 @@ async function checkNetworkReachable(ms = 2600, force = false) {
   const remoteUrl =
     (typeof window !== 'undefined' && window.ALMUNIR_REMOTE_VERSION_URL) ||
     'https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/version.json';
-  const probeUrl = ((isSingle || isLocalHost) ? remoteUrl : '/version.json') + '?probe=' + now;
+  const probeUrl = (isSingle ? remoteUrl : '/version.json') + '?probe=' + now;
   _netProbeInFlight = (async () => {
     try {
       const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -1836,22 +1986,37 @@ export function sanitizePayment(raw, stationId, uid) {
   };
 }
 
+const ACC_CATS = new Set(['customer', 'supplier', 'cash', 'bank', 'asset', 'liability', 'equity', 'revenue', 'expense', 'general']);
+const VOUCHER_TYPES = new Set(['', 'receipt', 'payment', 'transfer', 'journal', 'single']);
+
 export function sanitizeAccount(raw, stationId, uid) {
   if (!raw || typeof raw !== 'object') return null;
   const id = toSafeDocId(raw.id, 'a');
+  const category = ACC_CATS.has(raw.category) ? raw.category : 'general';
+  const defaultNature = ['customer', 'cash', 'bank', 'asset', 'expense'].includes(category) ? 'debit' : 'credit';
+  const nature = raw.nature === 'debit' || raw.nature === 'credit' ? raw.nature : defaultNature;
   return {
     id,
     stationId,
     name: clampStr(raw.name, 180, 'حساب'),
     note: clampRawStr(raw.note, 500),
     created: clampRawStr(raw.created, 32),
+    code: clampRawStr(raw.code, 32),
+    category,
+    nature,
+    phone: clampRawStr(raw.phone, 60),
+    address: clampRawStr(raw.address, 200),
+    taxNo: clampRawStr(raw.taxNo, 64),
+    currency: clampRawStr(raw.currency, 12).toUpperCase(),
+    creditLimit: clampNonNeg(raw.creditLimit, 100000000000),
+    archived: Boolean(raw.archived),
     updatedBy: uid,
   };
 }
 
 export function sanitizeLedgerEntry(raw, stationId, uid, accountIdMap) {
   if (!raw || typeof raw !== 'object') return null;
-  const amount = finiteNum(raw.amount, 0);
+  const amount = Math.min(100000000000, finiteNum(raw.amount, 0));
   const type = raw.type === 'credit' || raw.type === 'debit' ? raw.type : '';
   const date = normalizeIsoDate(raw.date);
   if (!type || amount <= 0 || !date) return null;
@@ -1859,6 +2024,14 @@ export function sanitizeLedgerEntry(raw, stationId, uid, accountIdMap) {
   const mappedAccId = accountIdMap?.get(rawAccKey) || toSafeDocId(raw.accountId, 'a');
   if (!SAFE_ID_RE.test(mappedAccId)) return null;
   const id = toSafeDocId(raw.id, 'l');
+  const rateRaw = finiteNum(raw.exchangeRate, 1);
+  const exchangeRate = rateRaw > 0 && rateRaw <= 10000000 ? rateRaw : 1;
+  const foreignRaw = finiteNum(raw.foreignAmount, amount);
+  const foreignAmount = foreignRaw > 0 && foreignRaw <= 100000000000 ? foreignRaw : amount;
+  const baseRaw = finiteNum(raw.baseAmount, amount);
+  const baseAmount = baseRaw > 0 && baseRaw <= 100000000000 ? baseRaw : amount;
+  const voucherType = VOUCHER_TYPES.has(raw.voucherType) ? raw.voucherType : '';
+  const currency = clampRawStr(raw.currency || 'YER', 12).toUpperCase() || 'YER';
   return {
     id,
     stationId,
@@ -1868,6 +2041,38 @@ export function sanitizeLedgerEntry(raw, stationId, uid, accountIdMap) {
     date,
     note: clampRawStr(raw.note, 600),
     backupKey: clampRawStr(raw._backupKey ?? raw.backupKey ?? '', 200),
+    voucherId: clampRawStr(raw.voucherId ?? '', 128),
+    voucherNo: clampRawStr(raw.voucherNo ?? '', 40),
+    voucherType,
+    currency,
+    exchangeRate,
+    foreignAmount,
+    baseAmount,
+    reference: clampRawStr(raw.reference ?? '', 80),
+    archived: Boolean(raw.archived),
+    createdAtIso: clampRawStr(raw.createdAtIso ?? '', 40),
+    actorName: clampRawStr(raw.actorName ?? '', 120),
+    updatedBy: uid,
+  };
+}
+
+export function sanitizeCurrency(raw, stationId, uid) {
+  if (!raw || typeof raw !== 'object') return null;
+  const code = clampRawStr(raw.code, 12).toUpperCase().replace(/[^A-Z0-9_\-]/g, '');
+  if (!code || code.length < 2) return null;
+  const isBase = Boolean(raw.isBase);
+  const rawRate = finiteNum(raw.rate, 1);
+  const rate = isBase ? 1 : (rawRate > 0 && rawRate <= 10000000 ? rawRate : 1);
+  const id = toSafeDocId(raw.id || `cur_${code}`, 'cur');
+  return {
+    id,
+    stationId,
+    code,
+    name: clampStr(raw.name, 80, code),
+    symbol: clampRawStr(raw.symbol, 16),
+    rate,
+    isBase,
+    isActive: raw.isActive !== false,
     updatedBy: uid,
   };
 }
@@ -1935,7 +2140,10 @@ export function sanitizeSolarReading(raw, stationId, uid, sysIdMap) {
 
 export function sanitizeActivityLog(raw, stationId, user, role) {
   if (!raw || typeof raw !== 'object' || !user?.uid) return null;
-  const action = ['reading', 'payment', 'bill_delete', 'payment_delete'].includes(raw.action)
+  const action = [
+    'reading', 'payment', 'bill_delete', 'payment_delete',
+    'account_save', 'voucher_save', 'voucher_archive', 'voucher_delete', 'currency_save',
+  ].includes(raw.action)
     ? raw.action
     : '';
   if (!action) return null;
@@ -2039,25 +2247,61 @@ function docToLocalPayment(d) {
 }
 
 function docToLocalAccount(d) {
+  const category = ACC_CATS.has(d.category) ? d.category : 'general';
+  const defaultNature = ['customer', 'cash', 'bank', 'asset', 'expense'].includes(category) ? 'debit' : 'credit';
+  const nature = d.nature === 'debit' || d.nature === 'credit' ? d.nature : defaultNature;
   return {
     id: fromFirestoreId(d.id),
     name: d.name || '',
     note: d.note || '',
     created: d.created || '',
+    code: d.code || '',
+    category,
+    nature,
+    phone: d.phone || '',
+    address: d.address || '',
+    taxNo: d.taxNo || '',
+    currency: d.currency || '',
+    creditLimit: Number(d.creditLimit) || 0,
+    archived: Boolean(d.archived),
   };
 }
 
 function docToLocalLedger(d) {
+  const amt = Number(d.amount) || 0;
   const item = {
     id: fromFirestoreId(d.id),
     accountId: fromFirestoreId(d.accountId),
     type: d.type === 'credit' ? 'credit' : 'debit',
-    amount: Number(d.amount) || 0,
+    amount: amt,
     date: d.date || '',
     note: d.note || '',
+    voucherId: d.voucherId || '',
+    voucherNo: d.voucherNo || '',
+    voucherType: d.voucherType || '',
+    currency: d.currency || 'YER',
+    exchangeRate: Number(d.exchangeRate) > 0 ? Number(d.exchangeRate) : 1,
+    foreignAmount: Number(d.foreignAmount) > 0 ? Number(d.foreignAmount) : amt,
+    baseAmount: Number(d.baseAmount) > 0 ? Number(d.baseAmount) : amt,
+    reference: d.reference || '',
+    archived: Boolean(d.archived),
+    createdAtIso: d.createdAtIso || '',
+    actorName: d.actorName || '',
   };
   if (d.backupKey) item._backupKey = d.backupKey;
   return item;
+}
+
+function docToLocalCurrency(d) {
+  return {
+    id: fromFirestoreId(d.id),
+    code: String(d.code || '').toUpperCase(),
+    name: d.name || d.code || '',
+    symbol: d.symbol || '',
+    rate: d.isBase ? 1 : (Number(d.rate) > 0 ? Number(d.rate) : 1),
+    isBase: Boolean(d.isBase),
+    isActive: d.isActive !== false,
+  };
 }
 
 function docToLocalEnergy(d) {
@@ -2113,6 +2357,7 @@ function requiredCollectionsForRole() {
     'payments',
     'accounts',
     'ledger',
+    'currencies',
     'energy',
     'solarSystems',
     'solarReadings',
@@ -2130,6 +2375,7 @@ function docToLocalByCol(colName, d) {
     case 'payments': return docToLocalPayment(d);
     case 'accounts': return docToLocalAccount(d);
     case 'ledger': return docToLocalLedger(d);
+    case 'currencies': return docToLocalCurrency(d);
     case 'energy': return docToLocalEnergy(d);
     case 'solarSystems': return docToLocalSolarSystem(d);
     case 'solarReadings': return docToLocalSolarReading(d);
@@ -2137,7 +2383,16 @@ function docToLocalByCol(colName, d) {
   }
 }
 
+function scheduleApplyRemote(delayMs = 80) {
+  if (applyRemoteTimer) return;
+  applyRemoteTimer = setTimeout(() => {
+    applyRemoteTimer = null;
+    applyRemoteToApp();
+  }, delayMs);
+}
+
 function applyRemoteToApp() {
+  if (wipeInProgress) return;
   const bridge = window.almunirBackup;
   if (!bridge || typeof bridge.applyCloudSnapshot !== 'function') return;
   const required = requiredCollectionsForRole();
@@ -2210,6 +2465,7 @@ function applyRemoteToApp() {
 
   let accMap = null;
   let ledMap = null;
+  let curMap = null;
   let engMap = null;
   let solSysMap = null;
   let solReadMap = null;
@@ -2219,6 +2475,8 @@ function applyRemoteToApp() {
     for (const [id, d] of remoteCollections.accounts.entries()) accMap.set(id, docToLocalAccount(d));
     ledMap = new Map();
     for (const [id, d] of remoteCollections.ledger.entries()) ledMap.set(id, docToLocalLedger(d));
+    curMap = new Map();
+    for (const [id, d] of remoteCollections.currencies.entries()) curMap.set(id, docToLocalCurrency(d));
     engMap = new Map();
     for (const [id, d] of remoteCollections.energy.entries()) engMap.set(id, docToLocalEnergy(d));
     solSysMap = new Map();
@@ -2240,6 +2498,7 @@ function applyRemoteToApp() {
         payments: payMap,
         accounts: accMap,
         ledger: ledMap,
+        currencies: curMap,
         energy: engMap,
         solarSystems: solSysMap,
         solarReadings: solReadMap,
@@ -2303,6 +2562,8 @@ function applyRemoteToApp() {
       .sort((a, b) => String(b.id ?? '').localeCompare(String(a.id ?? ''), undefined, { numeric: true }));
     patch.ledger = Array.from(ledMap.values())
       .sort(sortByDateDescIdDesc);
+    patch.currencies = Array.from(curMap.values())
+      .sort((a, b) => (b.isBase ? 1 : 0) - (a.isBase ? 1 : 0) || String(a.code || '').localeCompare(String(b.code || '')));
     patch.energy = Array.from(engMap.values())
       .sort(sortByDateDescIdDesc);
     patch.solarSystems = Array.from(solSysMap.values())
@@ -2313,6 +2574,7 @@ function applyRemoteToApp() {
     // Never keep sensitive ledger/account/solar data on a collector device
     patch.accounts = [];
     patch.ledger = [];
+    patch.currencies = [];
     patch.energy = [];
     patch.solarSystems = [];
     patch.solarReadings = [];
@@ -2370,6 +2632,18 @@ function clearStationListeners() {
     clearTimeout(pushTimer);
     pushTimer = null;
   }
+  if (applyRemoteTimer) {
+    clearTimeout(applyRemoteTimer);
+    applyRemoteTimer = null;
+  }
+  if (baselineWriteTimer) {
+    clearTimeout(baselineWriteTimer);
+    baselineWriteTimer = null;
+  }
+  if (activityRenderTimer) {
+    clearTimeout(activityRenderTimer);
+    activityRenderTimer = null;
+  }
   activeStationDoc = null;
   membersList = [];
   invitesList = [];
@@ -2383,6 +2657,7 @@ function clearStationListeners() {
     payments: new Map(),
     accounts: new Map(),
     ledger: new Map(),
+    currencies: new Map(),
     energy: new Map(),
     solarSystems: new Map(),
     solarReadings: new Map(),
@@ -2394,6 +2669,7 @@ function clearStationListeners() {
     payments: new Map(),
     accounts: new Map(),
     ledger: new Map(),
+    currencies: new Map(),
     energy: new Map(),
     solarSystems: new Map(),
     solarReadings: new Map(),
@@ -2435,7 +2711,13 @@ function enqueueFieldOperation(entry) {
   writeOfflineQueue(q);
 
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-    flushOfflineQueue();
+    if (db && currentUser && isAuthorizedAuthUser(currentUser) && activeStationId && myRole && !firestorePoisoned) {
+      flushOfflineQueue();
+    } else if (hasValidPinnedSession()) {
+      syncViaRestFallbackIfNeeded(false).catch(() => {});
+    } else {
+      renderSyncUI();
+    }
   } else {
     syncState = 'offline';
     renderSyncUI();
@@ -2443,11 +2725,18 @@ function enqueueFieldOperation(entry) {
 }
 
 async function flushOfflineQueue() {
+  if (wipeInProgress) return;
   if (firestorePoisoned) {
     await syncViaRestFallbackIfNeeded(false).catch(() => {});
     return;
   }
-  if (flushInFlight || !db || !currentUser || !isAuthorizedAuthUser(currentUser) || !activeStationId || !myRole) return;
+  if (flushInFlight) return;
+  if (!db || !currentUser || !isAuthorizedAuthUser(currentUser) || !activeStationId || !myRole) {
+    if (hasValidPinnedSession() && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      await syncViaRestFallbackIfNeeded(false).catch(() => {});
+    }
+    return;
+  }
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
   const all = readOfflineQueue();
@@ -2460,36 +2749,78 @@ async function flushOfflineQueue() {
 
   const sid = activeStationId;
   const uid = currentUser.uid;
+  const effectiveActorRole = isBootstrappedAdmin(currentUser) ? 'owner' : (myRole || 'editor');
   const completedIds = new Set();
   let uploadedCount = 0;
+  let hadOffline = false;
+  let hadError = false;
+  let lastErrMsg = '';
+  let tokenRefreshed = false;
+
+  const runBatchOps = async (ops) => {
+    const batch = writeBatch(db);
+    const ts = serverTimestamp();
+    for (const op of ops) {
+      if (op.mode === 'set') batch.set(op.ref, { ...op.data, [op.tsField || 'updatedAt']: ts });
+      else if (op.mode === 'update') batch.update(op.ref, { ...op.data, [op.tsField || 'updatedAt']: ts });
+    }
+    await withOfflineTimeout(batch.commit(), 8000);
+  };
 
   try {
     for (const item of mine) {
+      if (wipeInProgress) break;
+      let errOpType = OperationType.WRITE;
+      let errPath = `stations/${sid}/${item.action}`;
       try {
-        const batch = writeBatch(db);
-        const ts = serverTimestamp();
+        const ops = [];
+        let alreadyExists = false;
 
         if (item.action === 'reading' && item.bill) {
           const cleanBill = sanitizeBill(item.bill, sid, uid);
           if (cleanBill) {
+            const billPath = `stations/${sid}/bills/${cleanBill.id}`;
             const billRef = doc(db, 'stations', sid, 'bills', cleanBill.id);
-            // Idempotency: check if already uploaded before applying balance delta again
-            const billSnap = await withOfflineTimeout(getDoc(billRef), 4500).catch(() => null);
-            if (!billSnap || !billSnap.exists()) {
-              batch.set(billRef, { ...cleanBill, updatedAt: ts });
+            errOpType = OperationType.GET;
+            errPath = billPath;
+            // Idempotency: require a real server/cache snapshot before writing so transient timeouts cannot double-apply balance
+            const billSnap = await withOfflineTimeout(getDoc(billRef), 5000);
+            if (billSnap.exists()) {
+              alreadyExists = true;
+            } else {
+              ops.push({ kind: 'bill', mode: 'set', opType: OperationType.CREATE, path: billPath, ref: billRef, data: cleanBill, tsField: 'updatedAt' });
               const cid = toSafeDocId(item.customerId || item.bill.customerId, 'c');
+              const custPath = `stations/${sid}/customers/${cid}`;
               const custRef = doc(db, 'stations', sid, 'customers', cid);
-              const custSnap = await withOfflineTimeout(getDoc(custRef), 4500).catch(() => null);
-              if (custSnap && custSnap.exists()) {
-                const liveBal = Number(custSnap.data()?.balance) || 0;
+              errOpType = OperationType.GET;
+              errPath = custPath;
+              const custSnap = await withOfflineTimeout(getDoc(custRef), 5000);
+              if (custSnap.exists()) {
+                const rawCust = custSnap.data() || {};
+                const liveBal = Number(rawCust.balance) || 0;
                 const nextBal = roundMoney(liveBal + (Number(item.deltaBalance) || 0));
-                batch.update(custRef, {
-                  previousRead: clampNonNeg(item.customerPatch?.previousRead ?? cleanBill.previous),
-                  currentRead: clampNonNeg(item.customerPatch?.currentRead ?? cleanBill.current),
-                  meter: clampNonNeg(item.customerPatch?.meter ?? cleanBill.current),
-                  balance: nextBal,
-                  updatedAt: ts,
-                  updatedBy: uid,
+                const nextPrev = clampNonNeg(item.customerPatch?.previousRead ?? cleanBill.previous);
+                const nextCurr = clampNonNeg(item.customerPatch?.currentRead ?? cleanBill.current);
+                const nextMeter = clampNonNeg(item.customerPatch?.meter ?? cleanBill.current);
+                ops.push({
+                  kind: 'customer',
+                  mode: 'update',
+                  opType: OperationType.UPDATE,
+                  path: custPath,
+                  ref: custRef,
+                  tsField: 'updatedAt',
+                  data: {
+                    previousRead: nextPrev,
+                    currentRead: nextCurr,
+                    meter: nextMeter,
+                    balance: nextBal,
+                    updatedBy: uid,
+                  },
+                  healData: () => sanitizeCustomer(
+                    { ...rawCust, id: cid, previousRead: nextPrev, currentRead: nextCurr, meter: nextMeter, balance: nextBal },
+                    sid,
+                    uid
+                  ),
                 });
               }
             }
@@ -2497,69 +2828,166 @@ async function flushOfflineQueue() {
         } else if (item.action === 'payment' && item.payment) {
           const cleanPay = sanitizePayment(item.payment, sid, uid);
           if (cleanPay) {
+            const payPath = `stations/${sid}/payments/${cleanPay.id}`;
             const payRef = doc(db, 'stations', sid, 'payments', cleanPay.id);
-            const paySnap = await withOfflineTimeout(getDoc(payRef), 4500).catch(() => null);
-            if (!paySnap || !paySnap.exists()) {
-              batch.set(payRef, { ...cleanPay, updatedAt: ts });
+            errOpType = OperationType.GET;
+            errPath = payPath;
+            const paySnap = await withOfflineTimeout(getDoc(payRef), 5000);
+            if (paySnap.exists()) {
+              alreadyExists = true;
+            } else {
+              ops.push({ kind: 'payment', mode: 'set', opType: OperationType.CREATE, path: payPath, ref: payRef, data: cleanPay, tsField: 'updatedAt' });
               const cid = toSafeDocId(item.customerId || item.payment.customerId, 'c');
+              const custPath = `stations/${sid}/customers/${cid}`;
               const custRef = doc(db, 'stations', sid, 'customers', cid);
-              const custSnap = await withOfflineTimeout(getDoc(custRef), 4500).catch(() => null);
-              if (custSnap && custSnap.exists()) {
-                const liveBal = Number(custSnap.data()?.balance) || 0;
+              errOpType = OperationType.GET;
+              errPath = custPath;
+              const custSnap = await withOfflineTimeout(getDoc(custRef), 5000);
+              if (custSnap.exists()) {
+                const rawCust = custSnap.data() || {};
+                const liveBal = Number(rawCust.balance) || 0;
                 const nextBal = roundMoney(liveBal + (Number(item.deltaBalance) || 0));
-                batch.update(custRef, {
-                  balance: nextBal,
-                  updatedAt: ts,
-                  updatedBy: uid,
+                ops.push({
+                  kind: 'customer',
+                  mode: 'update',
+                  opType: OperationType.UPDATE,
+                  path: custPath,
+                  ref: custRef,
+                  tsField: 'updatedAt',
+                  data: {
+                    balance: nextBal,
+                    updatedBy: uid,
+                  },
+                  healData: () => sanitizeCustomer({ ...rawCust, id: cid, balance: nextBal }, sid, uid),
                 });
               }
             }
           }
         } else if (item.action === 'phone_update' && item.customerId && item.customerPatch) {
           const cid = toSafeDocId(item.customerId, 'c');
+          const custPath = `stations/${sid}/customers/${cid}`;
           const custRef = doc(db, 'stations', sid, 'customers', cid);
-          const custSnap = await withOfflineTimeout(getDoc(custRef), 4500).catch(() => null);
-          if (custSnap && custSnap.exists()) {
-            batch.update(custRef, {
-              phone: clampRawStr(item.customerPatch.phone ?? '', 60),
-              updatedAt: ts,
-              updatedBy: uid,
+          errOpType = OperationType.GET;
+          errPath = custPath;
+          const custSnap = await withOfflineTimeout(getDoc(custRef), 5000);
+          if (custSnap.exists()) {
+            const rawCust = custSnap.data() || {};
+            const nextPhone = clampRawStr(item.customerPatch.phone ?? '', 60);
+            ops.push({
+              kind: 'customer',
+              mode: 'update',
+              opType: OperationType.UPDATE,
+              path: custPath,
+              ref: custRef,
+              tsField: 'updatedAt',
+              data: { phone: nextPhone, updatedBy: uid },
+              healData: () => sanitizeCustomer({ ...rawCust, id: cid, phone: nextPhone }, sid, uid),
             });
           }
         }
 
-        // Always append immutable audit log entry
-        if (item.activity) {
-          const cleanAct = sanitizeActivityLog(item.activity, sid, currentUser, myRole);
+        // Always append immutable audit log entry only when the operation itself was not already uploaded
+        if (!alreadyExists && item.activity) {
+          const cleanAct = sanitizeActivityLog(item.activity, sid, currentUser, effectiveActorRole);
           if (cleanAct) {
+            const actPath = `stations/${sid}/activity/${cleanAct.id}`;
             const actRef = doc(db, 'stations', sid, 'activity', cleanAct.id);
-            batch.set(actRef, { ...cleanAct, createdAt: ts });
+            ops.push({ kind: 'activity', mode: 'set', opType: OperationType.CREATE, path: actPath, ref: actRef, data: cleanAct, tsField: 'createdAt' });
           }
         }
 
-        await withOfflineTimeout(batch.commit(), 8000);
+        const hasWrite = ops.length > 0;
+        if (hasWrite) {
+          errOpType = ops[0].opType || OperationType.WRITE;
+          errPath = ops.length === 1 ? ops[0].path : `stations/${sid}/${item.action}`;
+          try {
+            await runBatchOps(ops);
+          } catch (batchErr) {
+            if (!isPermissionDeniedError(batchErr)) throw batchErr;
+            // Retry once with a fresh ID token (handles stale email_verified claims after account linking)
+            let recovered = false;
+            if (!tokenRefreshed && typeof currentUser.getIdToken === 'function') {
+              tokenRefreshed = true;
+              try {
+                await withOfflineTimeout(currentUser.getIdToken(true), 4000);
+                await runBatchOps(ops);
+                recovered = true;
+              } catch (retryErr) {
+                if (!isPermissionDeniedError(retryErr)) throw retryErr;
+              }
+            }
+            if (!recovered) {
+              // Isolate each write so valid ops succeed, legacy customer docs self-heal, and exact failing path is surfaced
+              let firstErr = null;
+              let firstOpType = OperationType.WRITE;
+              let firstPath = errPath;
+              for (const op of ops) {
+                try {
+                  const ts = serverTimestamp();
+                  if (op.mode === 'set') {
+                    await withOfflineTimeout(setDoc(op.ref, { ...op.data, [op.tsField || 'updatedAt']: ts }), 8000);
+                  } else {
+                    await withOfflineTimeout(updateDoc(op.ref, { ...op.data, [op.tsField || 'updatedAt']: ts }), 8000);
+                  }
+                } catch (opErr) {
+                  if (isOfflineFirestoreError(opErr)) throw opErr;
+                  if (op.kind === 'customer' && isPermissionDeniedError(opErr) && !isCollector() && typeof op.healData === 'function') {
+                    const healed = op.healData();
+                    if (healed) {
+                      try {
+                        await withOfflineTimeout(setDoc(op.ref, { ...healed, updatedAt: serverTimestamp() }), 8000);
+                        continue;
+                      } catch (healErr) {
+                        if (isOfflineFirestoreError(healErr)) throw healErr;
+                      }
+                    }
+                  }
+                  if (op.kind === 'activity' && isPermissionDeniedError(opErr)) {
+                    try {
+                      const existingAct = await withOfflineTimeout(getDoc(op.ref), 4000);
+                      if (existingAct.exists()) continue;
+                    } catch {
+                      // report original error below
+                    }
+                  }
+                  if (!firstErr) {
+                    firstErr = opErr;
+                    firstOpType = op.opType || OperationType.WRITE;
+                    firstPath = op.path;
+                  }
+                }
+              }
+              if (firstErr) {
+                errOpType = firstOpType;
+                errPath = firstPath;
+                throw firstErr;
+              }
+            }
+          }
+        }
         if (item.customerId && (item.action === 'reading' || item.action === 'payment')) {
           recentlyFlushedQueueCustomerIds.add(toSafeDocId(item.customerId, 'c'));
         }
         completedIds.add(item.queueId);
-        uploadedCount++;
+        if (hasWrite) uploadedCount++;
       } catch (err) {
         const code = String(err?.code || '');
         if (isOfflineFirestoreError(err)) {
-          syncState = 'offline';
+          hadOffline = true;
           break; // Stop flushing until network returns
         }
         try {
-          handleFirestoreError(err, OperationType.WRITE, `stations/${sid}/${item.action}`);
+          handleFirestoreError(err, errOpType, errPath);
         } catch {
           // logged
         }
-        // Keep item queued if transient; drop only if hard schema failure
-        if (code === 'invalid-argument') {
+        // Drop hard schema failures or duplicate docs so one bad item never blocks the rest of the queue
+        if (code === 'invalid-argument' || code === 'already-exists') {
           completedIds.add(item.queueId);
         } else {
-          setStatus(friendlyErrorAr(err), true);
-          break;
+          hadError = true;
+          lastErrMsg = friendlyErrorAr(err);
+          continue;
         }
       }
     }
@@ -2569,18 +2997,27 @@ async function flushOfflineQueue() {
       writeOfflineQueue(remaining);
     }
     flushInFlight = false;
-    if (uploadedCount > 0) {
+    const remainingCount = pendingCountForStation(sid);
+    if (hadOffline) {
+      syncState = 'offline';
+      scheduleAutoReconnect();
+    } else if (hadError) {
+      syncState = 'error';
+      setStatus(lastErrMsg || 'تعذر رفع بعض العمليات المحلية — اضغط «مزامنة الآن» لإعادة المحاولة.', true);
+    } else if (uploadedCount > 0 || remainingCount === 0) {
       lastSyncAt = new Date().toLocaleTimeString('ar', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       syncState = 'synced';
-      if (isCollector()) {
+      if (uploadedCount > 0 && isCollector()) {
         toast(`تم رفع ${uploadedCount} ${uploadedCount === 1 ? 'عملية' : 'عمليات'} إلى المحطة بنجاح`);
       }
-      if (!isCollector() && typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync) {
+      if (uploadedCount > 0 && !isCollector() && typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync) {
         window.AlmunirAppUpdater.checkOnSync(activeStationDoc, {
           isOwner: isBootstrappedAdmin(currentUser) || myRole === 'owner',
           autoApply: true,
         }).catch(() => {});
       }
+    } else if (syncState === 'syncing') {
+      syncState = remainingCount > 0 ? 'error' : 'synced';
     }
     renderSyncUI();
   }
@@ -2626,6 +3063,12 @@ function buildLocalNormalizedMaps(stationId, uid) {
     if (clean) ledger.set(clean.id, clean);
   }
 
+  const currencies = new Map();
+  for (const cur of raw.currencies || []) {
+    const clean = sanitizeCurrency(cur, stationId, uid);
+    if (clean) currencies.set(clean.id, clean);
+  }
+
   const energy = new Map();
   for (const e of raw.energy || []) {
     const clean = sanitizeEnergyRecord(e, stationId, uid);
@@ -2655,6 +3098,7 @@ function buildLocalNormalizedMaps(stationId, uid) {
     payments,
     accounts,
     ledger,
+    currencies,
     energy,
     solarSystems,
     solarReadings,
@@ -2675,6 +3119,8 @@ function sanitizeRemoteDocForHash(colName, docId, raw, stationId, uid) {
       return sanitizeAccount(withId, stationId, uid) || withId;
     case 'ledger':
       return sanitizeLedgerEntry(withId, stationId, uid) || withId;
+    case 'currencies':
+      return sanitizeCurrency(withId, stationId, uid) || withId;
     case 'energy':
       return sanitizeEnergyRecord(withId, stationId, uid) || withId;
     case 'solarSystems':
@@ -2844,6 +3290,7 @@ async function pushLocalDiff(forceAll = false) {
     'payments',
     'accounts',
     'ledger',
+    'currencies',
     'energy',
     'solarSystems',
     'solarReadings',
@@ -2911,15 +3358,17 @@ async function pushLocalDiff(forceAll = false) {
 
   if (!ops.length) {
     await flushOfflineQueue();
-    if (hasOfflineDirty(sid) && !pendingQueueCustIds.size && !pendingQueueBillIds.size && !pendingQueuePayIds.size) {
+    const stillPending = pendingCountForStation(sid);
+    if (!stillPending && hasOfflineDirty(sid) && !pendingQueueCustIds.size && !pendingQueueBillIds.size && !pendingQueuePayIds.size) {
       clearOfflineDirty(sid);
       writeSyncedHashesBaseline(sid);
       offlineMergePushedThisConnect = false;
     }
-    if (forceAll) {
+    if (forceAll && !stillPending && syncState !== 'error' && syncState !== 'offline') {
       lastSyncAt = new Date().toLocaleTimeString('ar', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       syncState = 'synced';
       setStatus('البيانات متطابقة تماماً مع السحابة.');
+      renderSyncUI();
     }
     return;
   }
@@ -2948,12 +3397,14 @@ async function pushLocalDiff(forceAll = false) {
     }
     writeSyncedHashesBaseline(sid);
     await flushOfflineQueue();
-    lastSyncAt = new Date().toLocaleTimeString('ar', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    syncState = 'synced';
-    setStatus(forceAll ? `تمت مزامنة ${ops.length} سجل مع السحابة بنجاح.` : '');
-    if (offlineMergePushedThisConnect) {
-      offlineMergePushedThisConnect = false;
-      toast(`تمت مزامنة ${ops.length} تعديل محلي مع السحابة بنجاح`);
+    if (syncState !== 'error' && syncState !== 'offline' && pendingCountForStation(sid) === 0) {
+      lastSyncAt = new Date().toLocaleTimeString('ar', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      syncState = 'synced';
+      setStatus(forceAll ? `تمت مزامنة ${ops.length} سجل مع السحابة بنجاح.` : '');
+      if (offlineMergePushedThisConnect) {
+        offlineMergePushedThisConnect = false;
+        toast(`تمت مزامنة ${ops.length} تعديل محلي مع السحابة بنجاح`);
+      }
     }
   } catch (err) {
     if (isOfflineFirestoreError(err)) {
@@ -2967,6 +3418,10 @@ async function pushLocalDiff(forceAll = false) {
     }
   } finally {
     pushInFlight = false;
+    if (!flushInFlight && !restFallbackSyncInFlight && syncState === 'syncing') {
+      syncState = pendingCountForStation(sid) > 0 ? 'error' : 'synced';
+    }
+    renderSyncUI();
     if (pushQueued) {
       pushQueued = false;
       schedulePush();
@@ -2977,7 +3432,7 @@ async function pushLocalDiff(forceAll = false) {
 let _offlineNotifyTimer = null;
 
 function schedulePush() {
-  if (isApplyingRemote) return;
+  if (isApplyingRemote || wipeInProgress) return;
   if (isCollector()) {
     // Collectors push immediately via enqueueFieldOperation / flushOfflineQueue
     return;
@@ -3002,7 +3457,13 @@ function schedulePush() {
         _offlineNotifyTimer = null;
         markOfflineDirty(sid);
         renderSyncUI();
-        if (onlineNow) scheduleAutoReconnect();
+        if (onlineNow) {
+          if (hasValidPinnedSession()) {
+            syncViaRestFallbackIfNeeded(false).catch(() => {});
+          } else {
+            scheduleAutoReconnect();
+          }
+        }
       }, 180);
     }
     return;
@@ -3408,6 +3869,13 @@ async function kickSuspendedOrDisabledSession(message, sidToUnlink = '') {
   syncState = 'error';
   loginGateDismissed = false;
   unauthGateMessage = message;
+  try { window.closeModal?.(); } catch {}
+  try { window.applyRoleUI?.(''); } catch {}
+  try {
+    document.getElementById('globalSearchOverlay')?.classList?.remove('open');
+    const updOv = document.getElementById('appUpdateOverlay');
+    if (updOv) updOv.style.display = 'none';
+  } catch {}
   setStatus(message, true);
   setLoginGateMessage(message, true);
   renderSyncUI();
@@ -3642,7 +4110,7 @@ async function connectToStation(stationId, expectedSeq = 0) {
           sanitizeStationUpdate(activeStationDoc, currentUser?.uid || 'u')
         );
         initialLoadFlags.station = true;
-        applyRemoteToApp();
+        scheduleApplyRemote(80);
         renderSyncUI();
         if (!isCollector() && typeof window !== 'undefined' && window.AlmunirAppUpdater?.checkOnSync) {
           window.AlmunirAppUpdater.checkOnSync(activeStationDoc, {
@@ -3683,7 +4151,7 @@ async function connectToStation(stationId, expectedSeq = 0) {
   // 2. Shared subcollections scoped strictly by role & Firestore QAP rules
   const colNames = collectorMode
     ? ['customers', 'bills', 'payments']
-    : ['customers', 'bills', 'payments', 'accounts', 'ledger', 'energy', 'solarSystems', 'solarReadings'];
+    : ['customers', 'bills', 'payments', 'accounts', 'ledger', 'currencies', 'energy', 'solarSystems', 'solarReadings'];
 
   for (const colName of colNames) {
     const colPath = `stations/${sid}/${colName}`;
@@ -3697,22 +4165,48 @@ async function connectToStation(stationId, expectedSeq = 0) {
       onSnapshot(
         q,
         (snap) => {
-          const map = new Map();
-          const hashes = new Map();
-          snap.forEach((docSnap) => {
-            const d = docSnap.data();
-            map.set(docSnap.id, d);
-            const normDoc = sanitizeRemoteDocForHash(colName, docSnap.id, d, sid, uid);
-            hashes.set(docSnap.id, stableHash(normDoc));
-          });
-          remoteCollections[colName] = map;
-          lastSyncedHashes[colName] = hashes;
-          initialLoadFlags[colName] = true;
-          applyRemoteToApp();
+          const alreadyLoaded = Boolean(initialLoadFlags[colName]);
+          if (alreadyLoaded && typeof snap.docChanges === 'function') {
+            const changes = snap.docChanges();
+            if (!changes.length) return;
+            const map = remoteCollections[colName] || new Map();
+            const hashes = lastSyncedHashes[colName] || new Map();
+            for (const ch of changes) {
+              const id = ch.doc.id;
+              if (ch.type === 'removed') {
+                map.delete(id);
+                hashes.delete(id);
+              } else {
+                const d = ch.doc.data();
+                map.set(id, d);
+                const normDoc = sanitizeRemoteDocForHash(colName, id, d, sid, uid);
+                hashes.set(id, stableHash(normDoc));
+              }
+            }
+            remoteCollections[colName] = map;
+            lastSyncedHashes[colName] = hashes;
+          } else {
+            const map = new Map();
+            const hashes = new Map();
+            snap.forEach((docSnap) => {
+              const d = docSnap.data();
+              map.set(docSnap.id, d);
+              const normDoc = sanitizeRemoteDocForHash(colName, docSnap.id, d, sid, uid);
+              hashes.set(docSnap.id, stableHash(normDoc));
+            });
+            remoteCollections[colName] = map;
+            lastSyncedHashes[colName] = hashes;
+            initialLoadFlags[colName] = true;
+          }
+          scheduleApplyRemote(alreadyLoaded ? 120 : 60);
         },
         (err) => {
           if (isFirestoreInternalAssertionError(err)) {
             markFirestorePoisoned(err);
+            return;
+          }
+          if (collectorMode && (err?.code === 'permission-denied' || String(err?.message || '').toLowerCase().includes('permission'))) {
+            checkCollectorMembershipNow().catch(() => {});
             return;
           }
           if (isOfflineFirestoreError(err)) {
@@ -3774,6 +4268,10 @@ async function connectToStation(stationId, expectedSeq = 0) {
         (err) => {
           if (isFirestoreInternalAssertionError(err)) {
             markFirestorePoisoned(err);
+            return;
+          }
+          if (err?.code === 'permission-denied' || String(err?.message || '').toLowerCase().includes('permission')) {
+            kickSuspendedOrDisabledSession('تم إيقاف أو حذف حسابك من هذه المحطة. تواصل مع إدارة المحطة.');
             return;
           }
           if (isOfflineFirestoreError(err)) {
@@ -3846,8 +4344,11 @@ async function connectToStation(stationId, expectedSeq = 0) {
             }
           }
           renderSyncUI();
-          if (typeof window.drawPayments === 'function') window.drawPayments();
-          if (typeof window.AlmunirOwnerReports?.render === 'function') window.AlmunirOwnerReports.render();
+          const cashActive = Boolean(document.getElementById('cash')?.classList?.contains('active'));
+          if (cashActive && typeof window.drawPayments === 'function') window.drawPayments();
+          if (cashActive && window._cashMergedTab !== 'vouchers' && typeof window.AlmunirOwnerReports?.render === 'function') {
+            window.AlmunirOwnerReports.render();
+          }
         },
         (err) => {
           if (isFirestoreInternalAssertionError(err)) {
@@ -3929,6 +4430,7 @@ function attachAdminListenersIfAllowed(sid) {
   activityUnsub = onSnapshot(
     actQ,
     (snap) => {
+      if (wipeInProgress) return;
       const newlyArrived = [];
       const items = [];
       snap.forEach((docSnap) => {
@@ -3947,7 +4449,7 @@ function attachAdminListenersIfAllowed(sid) {
         seenActivityIds.add(docSnap.id);
       });
       items.sort((a, b) => b._sortMs - a._sortMs);
-      activityList = items.slice(0, 10000);
+      activityList = items.slice(0, 2500);
       activityInitialLoaded = true;
 
       if (newlyArrived.length === 1) {
@@ -3959,7 +4461,11 @@ function attachAdminListenersIfAllowed(sid) {
         toast(`وصلت ${newlyArrived.length} عمليات جديدة من المحصّلين الآن`);
       }
 
-      renderActivityUI();
+      if (activityRenderTimer) clearTimeout(activityRenderTimer);
+      activityRenderTimer = setTimeout(() => {
+        activityRenderTimer = null;
+        renderActivityUI();
+      }, 220);
     },
     (err) => {
       if (isFirestoreInternalAssertionError(err)) {
@@ -4021,8 +4527,9 @@ async function handleSignedInUser(user) {
   if (hasPinnedForUser) {
     myAssignedGroup = normalizeGroupCode(pinnedSession.assignedGroup);
     myCollectorCode = normalizeCollectorCode(pinnedSession.collectorCode);
-    if (!myRole || myRole !== pinnedSession.role) {
-      setMyRole(pinnedSession.role);
+    const pinnedRole = isBootstrappedAdmin(user) ? 'owner' : pinnedSession.role;
+    if (!myRole || myRole !== pinnedRole) {
+      setMyRole(pinnedRole);
     }
   }
 
@@ -4680,6 +5187,7 @@ async function performRestPasswordLogin(restCfg, rawUser, rawPass, sid, isGate, 
     assignedGroup: role === 'owner' ? '' : grp,
     collectorCode: role === 'owner' ? '' : code,
   });
+  activeStationId = sid;
   try {
     localStorage.setItem(LOCAL_ACTIVE_STATION_KEY, sid);
   } catch {
@@ -5058,8 +5566,8 @@ async function autoPublishLatestVersionIfOwner() {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
   if (!isBootstrappedAdmin(currentUser) && myRole !== 'owner') return false;
 
-  const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.35').trim();
-  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 72), 10);
+  const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.37').trim();
+  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 74), 10);
   const pubBuild = Number(activeStationDoc.appLatestBuild) || 0;
   const isLegacyStale = pubBuild > 0 && pubBuild <= 64;
 
@@ -5109,8 +5617,8 @@ async function publishCurrentVersionNow() {
     setStatus('نشر تحديثات التطبيق متاح للمالك فقط.', true);
     return;
   }
-  const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.35').trim();
-  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 72), 10);
+  const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.37').trim();
+  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 74), 10);
   const typedUrl = String($('csUpdUrl')?.value || '').trim();
   const updUrl = resolveBroadcastUpdateUrl(typedUrl || activeStationDoc?.appUpdateUrl);
   const typedNotes = clampRawStr($('csUpdNotes')?.value || '', 400);
@@ -5157,7 +5665,7 @@ async function publishCurrentVersionNow() {
 
 function getCollectorUpdateShareMessage() {
   const stName = String(activeStationDoc?.name || 'محطة المنير').trim();
-  const curVer = String(activeStationDoc?.appLatestVersion || window.ALMUNIR_APP_VERSION || '2.15.35').trim();
+  const curVer = String(activeStationDoc?.appLatestVersion || window.ALMUNIR_APP_VERSION || '2.15.37').trim();
   const updUrl = resolveBroadcastUpdateUrl(
     $('csUpdUrl')?.value || activeStationDoc?.appUpdateUrl || $('csActiveUpdateLinkInput')?.value
   );
@@ -5282,7 +5790,7 @@ async function clearAppUpdate() {
     setStatus('إيقاف إشعار التحديث متاح للمالك فقط.', true);
     return;
   }
-  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 72), 10) || 72;
+  const curBuild = Number.parseInt(String(window.ALMUNIR_APP_BUILD || 74), 10) || 74;
   autoPublishedBuild = curBuild;
   setMutedAutoPublishBuild(curBuild);
   isBusy = true;
@@ -5342,7 +5850,7 @@ async function checkAppUpdateNow() {
   if (!foundCloud && window.AlmunirAppUpdater?.checkWebVersion) {
     const foundWeb = await window.AlmunirAppUpdater.checkWebVersion(true, { onSync: true, autoApply: false });
     if (!foundWeb) {
-      const curVer = window.ALMUNIR_APP_VERSION || '2.15.35';
+      const curVer = window.ALMUNIR_APP_VERSION || '2.15.37';
       toast(`تطبيقك محدّث على آخر إصدار (${curVer})`);
     }
   }
@@ -5386,7 +5894,12 @@ async function createStaffPasswordAccount() {
   const role = String(roleIn?.value || 'collector').trim();
   const assignedGroup = role === 'collector' ? normalizeGroupCode(groupIn?.value) : '';
   const rawLetters = normalizeCollectorCode(codeIn?.value).replace(/[^A-Z]/g, '').slice(0, 2);
-  const collectorCode = rawLetters.length === 2 ? rawLetters : suggestCollectorCode(role, assignedGroup, displayName);
+  const autoCode = suggestCollectorCode(role, assignedGroup, displayName);
+  const isManualCode = codeIn?.dataset?.manual === '1' && rawLetters.length === 2;
+  const collectorCode = isManualCode ? rawLetters : autoCode;
+  if (codeIn && codeIn.value !== collectorCode) {
+    codeIn.value = collectorCode;
+  }
   const password = String(passIn?.value || '');
 
   if (displayName.length < 2) {
@@ -5436,6 +5949,7 @@ async function createStaffPasswordAccount() {
       if (passIn) passIn.value = '';
       if (codeIn) { codeIn.value = ''; codeIn.dataset.manual = ''; }
       if (groupIn) groupIn.value = '';
+      ensureStaffCodeInputFilled(true);
       const fixedLink = getFixedStationLink(activeStationId);
       const stName = activeStationDoc?.name || 'المنير';
       const finalRole = canAssignRole(existingDup.role, role) ? role : (existingDup.role || 'collector');
@@ -5570,6 +6084,7 @@ async function createStaffPasswordAccount() {
     if (passIn) passIn.value = '';
     if (codeIn) { codeIn.value = ''; codeIn.dataset.manual = ''; }
     if (groupIn) groupIn.value = '';
+    ensureStaffCodeInputFilled(true);
 
     const fixedLink = getFixedStationLink(activeStationId);
     const stName = activeStationDoc?.name || 'المنير';
@@ -5855,6 +6370,7 @@ async function createStationWorkspace(usePrimary = false, customOpts = null) {
           'payments',
           'accounts',
           'ledger',
+          'currencies',
           'energy',
           'solarSystems',
           'solarReadings',
@@ -5976,6 +6492,219 @@ async function deleteStation(sid, stationLabel = '') {
   );
 }
 
+async function wipeStationCloudData() {
+  wipeInProgress = true;
+  if (pushTimer) {
+    clearTimeout(pushTimer);
+    pushTimer = null;
+  }
+  if (_offlineNotifyTimer) {
+    clearTimeout(_offlineNotifyTimer);
+    _offlineNotifyTimer = null;
+  }
+
+  // Always wipe local sync queues/baselines first so stale offline items can never resurrect
+  try {
+    writeOfflineQueue([]);
+    clearOfflineDirty('');
+    localStorage.removeItem(LOCAL_OFFLINE_QUEUE_KEY);
+    localStorage.removeItem(LOCAL_OFFLINE_DIRTY_KEY);
+    localStorage.removeItem(LOCAL_SYNCED_HASHES_KEY);
+  } catch {
+    // ignore
+  }
+  recentlyFlushedQueueCustomerIds.clear();
+
+  const dataCols = [
+    'customers',
+    'bills',
+    'payments',
+    'accounts',
+    'ledger',
+    'currencies',
+    'energy',
+    'solarSystems',
+    'solarReadings',
+  ];
+  for (const colName of dataCols) {
+    if (remoteCollections[colName] instanceof Map) {
+      remoteCollections[colName].clear();
+    }
+    if (lastSyncedHashes[colName] instanceof Map) {
+      lastSyncedHashes[colName].clear();
+    }
+  }
+  activityList = [];
+  seenActivityIds.clear();
+  if (activityRenderTimer) {
+    clearTimeout(activityRenderTimer);
+    activityRenderTimer = null;
+  }
+  renderActivityUI();
+
+  const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (!onlineNow) {
+    wipeInProgress = false;
+    return { ok: true, cloudCleared: false, reason: 'offline' };
+  }
+  if (!db || !currentUser || !activeStationId || !SAFE_ID_RE.test(activeStationId)) {
+    wipeInProgress = false;
+    return { ok: true, cloudCleared: false, reason: 'local_only' };
+  }
+  if (!canManageStation()) {
+    wipeInProgress = false;
+    return { ok: false, cloudCleared: false, reason: 'unauthorized', error: 'صلاحية الحذف الكامل متاحة للمالك أو المدير المشارك فقط.' };
+  }
+
+  const sid = activeStationId;
+  const allCloudCols = [...dataCols, 'activity'];
+  try {
+    // Unlock locked monthly solar readings so Firestore delete rules allow removal
+    try {
+      const srSnap = await getDocs(query(collection(db, 'stations', sid, 'solarReadings'), where('stationId', '==', sid)));
+      const unlockOps = [];
+      srSnap.forEach((d) => {
+        if (d.data()?.locked === true) {
+          unlockOps.push({
+            type: 'update',
+            ref: doc(db, 'stations', sid, 'solarReadings', d.id),
+            path: `stations/${sid}/solarReadings/${d.id}`,
+            data: {
+              locked: false,
+              lockedAt: '',
+              updatedAt: serverTimestamp(),
+              updatedBy: currentUser.uid,
+            },
+          });
+        }
+      });
+      if (unlockOps.length) await commitOpsChunked(unlockOps);
+    } catch (err) {
+      console.warn('[wipeStationCloudData] failed unlocking solarReadings', err?.message || err);
+    }
+
+    const delOps = [];
+    const readErrors = [];
+    for (const colName of allCloudCols) {
+      try {
+        const snap = await getDocs(query(collection(db, 'stations', sid, colName), where('stationId', '==', sid)));
+        snap.forEach((d) => {
+          delOps.push({
+            type: 'delete',
+            ref: doc(db, 'stations', sid, colName, d.id),
+            path: `stations/${sid}/${colName}/${d.id}`,
+          });
+        });
+      } catch (err) {
+        readErrors.push(`${colName}: ${err?.message || err}`);
+        console.warn('[wipeStationCloudData] failed reading', colName, err?.message || err);
+      }
+    }
+
+    if (delOps.length) {
+      await commitOpsChunked(delOps);
+    }
+
+    if (readErrors.length) {
+      const msg = `تعذر قراءة/مسح بعض المجموعات السحابية (${readErrors.length}). تحقق من الاتصال والصلاحيات وأعد المحاولة.`;
+      setStatus(msg, true);
+      return { ok: false, cloudCleared: false, deletedCount: delOps.length, error: msg };
+    }
+
+    for (const colName of dataCols) {
+      if (remoteCollections[colName] instanceof Map) remoteCollections[colName].clear();
+      if (lastSyncedHashes[colName] instanceof Map) lastSyncedHashes[colName].clear();
+    }
+    activityList = [];
+    seenActivityIds.clear();
+    renderActivityUI();
+    writeSyncedHashesBaselineNow(sid);
+    clearOfflineDirty(sid);
+    setStatus('تم حذف جميع السجلات (المشتركين، القراءات، الفواتير، سندات التحصيل، الحسابات، الشمسية، والسجل المباشر) من السحابة بنجاح.');
+    return { ok: true, cloudCleared: true, deletedCount: delOps.length };
+  } catch (err) {
+    setStatus(friendlyErrorAr(err), true);
+    return { ok: false, cloudCleared: false, error: friendlyErrorAr(err) };
+  } finally {
+    wipeInProgress = false;
+  }
+}
+
+async function clearActivityLogNow() {
+  if (!db || !currentUser || !activeStationId || !SAFE_ID_RE.test(activeStationId)) {
+    toast('لا يوجد اتصال بالسحابة حالياً');
+    return { ok: false };
+  }
+  if (!canManageStation()) {
+    window.appNotice?.('مسح السجل المباشر متاح لمالك المحطة أو المدير المشارك فقط.', 'تنبيه الصلاحيات');
+    return { ok: false };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    window.appNotice?.('يرجى الاتصال بالإنترنت لمسح السجل المباشر من السحابة.', 'لا يوجد اتصال');
+    return { ok: false };
+  }
+  wipeInProgress = true;
+  const sid = activeStationId;
+  try {
+    const snap = await getDocs(query(collection(db, 'stations', sid, 'activity'), where('stationId', '==', sid)));
+    const delOps = [];
+    snap.forEach((d) => {
+      delOps.push({
+        type: 'delete',
+        ref: doc(db, 'stations', sid, 'activity', d.id),
+        path: `stations/${sid}/activity/${d.id}`,
+      });
+    });
+    if (delOps.length) {
+      await commitOpsChunked(delOps);
+    }
+    try {
+      const qItems = readOfflineQueue();
+      const filteredQ = qItems.filter((it) => {
+        if (it?.stationId && it.stationId !== sid) return true;
+        return !it?.activity;
+      });
+      if (filteredQ.length !== qItems.length) {
+        writeOfflineQueue(filteredQ);
+      }
+    } catch {
+      // ignore
+    }
+    activityList = [];
+    seenActivityIds.clear();
+    renderActivityUI();
+    setStatus('تم مسح السجل المباشر بالكامل بنجاح.');
+    toast(`تم مسح السجل المباشر (${delOps.length} عملية)`);
+    return { ok: true, deletedCount: delOps.length };
+  } catch (err) {
+    const msg = friendlyErrorAr(err);
+    setStatus(msg, true);
+    window.appNotice?.(`تعذر مسح السجل المباشر: ${msg}`, 'تنبيه');
+    return { ok: false, error: msg };
+  } finally {
+    wipeInProgress = false;
+  }
+}
+
+function clearActivityLog() {
+  closeActivityReportMenu();
+  if (!canManageStation()) {
+    window.appNotice?.('مسح السجل المباشر متاح لمالك المحطة أو المدير المشارك فقط.', 'تنبيه الصلاحيات');
+    return;
+  }
+  const countTxt = activityList.length ? ` (${activityList.length} عملية)` : '';
+  if (typeof window.appConfirm === 'function') {
+    window.appConfirm(
+      `هل تريد مسح جميع السندات والقراءات الموجودة في السجل المباشر${countTxt} نهائياً؟`,
+      () => { clearActivityLogNow(); },
+      'تأكيد مسح السجل المباشر',
+      true
+    );
+  } else {
+    clearActivityLogNow();
+  }
+}
+
 async function executeDeleteStation(sid, stationLabel = '') {
   if (isBusy || !db || !currentUser || !isBootstrappedAdmin(currentUser)) return;
   if (!sid || !SAFE_ID_RE.test(sid)) return;
@@ -5988,7 +6717,7 @@ async function executeDeleteStation(sid, stationLabel = '') {
   try {
     // Unlock any locked monthly solar readings first so Firestore allows deletion
     try {
-      const srSnap = await getDocs(collection(db, 'stations', sid, 'solarReadings'));
+      const srSnap = await getDocs(query(collection(db, 'stations', sid, 'solarReadings'), where('stationId', '==', sid)));
       const unlockOps = [];
       srSnap.forEach((d) => {
         if (d.data()?.locked === true) {
@@ -6016,15 +6745,20 @@ async function executeDeleteStation(sid, stationLabel = '') {
       'payments',
       'accounts',
       'ledger',
+      'currencies',
       'energy',
       'solarSystems',
       'solarReadings',
+      'activity',
       'invites',
     ];
     const delOps = [];
     for (const colName of delCols) {
       try {
-        const snap = await getDocs(collection(db, 'stations', sid, colName));
+        const colQuery = colName === 'invites'
+          ? collection(db, 'stations', sid, colName)
+          : query(collection(db, 'stations', sid, colName), where('stationId', '==', sid));
+        const snap = await getDocs(colQuery);
         snap.forEach((d) => {
           delOps.push({
             type: 'delete',
@@ -6586,22 +7320,6 @@ async function copyJoinLink() {
   }
 }
 
-async function shareJoinLink() {
-  const link = getJoinLink();
-  if (navigator.share) {
-    try {
-      await navigator.share({
-        title: `المنير — ${activeStationDoc?.name || 'مشاركة المحطة'}`,
-        text: `افتح الرابط وسجّل الدخول للمزامنة مع المحطة (الرمز: ${activeStationId})`,
-        url: link,
-      });
-      return;
-    } catch {
-      // fallback
-    }
-  }
-  await copyJoinLink();
-}
 
 async function pushAllLocalNow() {
   if (!activeStationId || !currentUser) {
@@ -6648,10 +7366,11 @@ async function pushAllLocalNow() {
 function openPanel(subTab = 'sync') {
   if (typeof window.show === 'function') window.show('settings');
   if (typeof window.setSettingsTab === 'function') window.setSettingsTab(subTab);
-  const targetId = subTab === 'activity' ? 'cloudActivitySection' : 'cloudSyncSection';
   setTimeout(() => {
-    document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }, 50);
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, 40);
 }
 
 // ── Live Activity Log UI Renderer (Owner / Admin) ──
@@ -7210,58 +7929,6 @@ function buildActivityActorRows(events) {
   return Array.from(map.values());
 }
 
-function printActivityCompactPDF(mode = 'payments') {
-  closeActivityReportMenu();
-  if (!canViewActivityLog()) return;
-  const view = buildFilteredActivityView();
-  if (!window.AlmunirPDF?.buildTableReportHTML) {
-    toast('وحدة الطباعة غير متاحة حالياً');
-    return;
-  }
-  const isRead = mode === 'readings';
-  const targetEvents = view.filtered.filter((e) => e.action === (isRead ? 'reading' : 'payment'));
-  const rowsData = buildActivityActorRows(targetEvents)
-    .map((r) => ({
-      name: r.name,
-      count: isRead ? r.readCount : r.payCount,
-      total: isRead ? r.readSum : r.paySum,
-    }))
-    .filter((r) => r.count > 0 || r.total > 0)
-    .sort((a, b) => b.total - a.total || b.count - a.count);
-
-  const grandCount = rowsData.reduce((s, r) => s + r.count, 0);
-  const grandTotal = rowsData.reduce((s, r) => s + r.total, 0);
-  const title = isRead ? 'ملخص قراءات المحصلين (السجل المباشر)' : 'ملخص تحصيل المحصلين (السجل المباشر)';
-
-  const html = window.AlmunirPDF.buildTableReportHTML({
-    title,
-    subtitleLines: [
-      `الفترة: <b>${escHtml(view.periodLabel)}</b>`,
-      view.timeFrom || view.timeTo ? `الوقت: <b class="num">${escHtml(view.timeFrom || '00:00')} ← ${escHtml(view.timeTo || '23:59')}</b>` : '',
-      view.groupFilter !== 'all' ? `المجموعة: <b>${view.groupFilter === 'none' ? 'غير مصنّف' : 'مجموعة ' + escHtml(view.groupFilter)}</b>` : '',
-    ].filter(Boolean),
-    kpis: [
-      { label: 'عدد المحصلين', value: actNumAr(rowsData.length) },
-      { label: 'العدد', value: actNumAr(grandCount) },
-      { label: isRead ? 'إجمالي القراءات' : 'إجمالي التحصيل', value: moneyAr(grandTotal), tone: isRead ? 'navy' : 'green' },
-    ],
-    columns: ['اسم المحصل', 'العدد', 'المجموع'],
-    rows: [
-      ...rowsData.map((r) => [
-        `<b>${escHtml(r.name)}</b>`,
-        `<span class="num">${escHtml(actNumAr(r.count))}</span>`,
-        `<b class="num">${escHtml(actNumAr(r.total))}</b>`,
-      ]),
-      [
-        `<b>${isRead ? 'إجمالي القراءات' : 'إجمالي التحصيل'}</b>`,
-        `<b class="num">${escHtml(actNumAr(grandCount))}</b>`,
-        `<b class="num">${escHtml(moneyAr(grandTotal))}</b>`,
-      ],
-    ],
-    settings: window.D?.settings || {},
-  });
-  window.openPdfOutput?.(title, html, `${isRead ? 'ملخص-قراءات-مباشر' : 'ملخص-تحصيل-مباشر'}-${actLocalDay()}.html`);
-}
 
 function showMoreActivityRows(showAll = false) {
   activityVisibleLimit = showAll ? Number.MAX_SAFE_INTEGER : activityVisibleLimit + ACT_PAGE_STEP;
@@ -7386,56 +8053,6 @@ function formatEventTime(ev, timeOnly = false) {
   return `<span class="num">${escHtml(label)}</span>${offlineTag}`;
 }
 
-function printActivityLog() {
-  closeActivityReportMenu();
-  if (!canViewActivityLog()) return;
-  const view = buildFilteredActivityView();
-  if (!window.AlmunirPDF?.buildTableReportHTML) {
-    toast('وحدة الطباعة غير متاحة حالياً');
-    return;
-  }
-  const payEvents = view.filtered.filter((e) => e.action === 'payment');
-  const readEvents = view.filtered.filter((e) => e.action === 'reading');
-  const delEvents = view.filtered.filter((e) => e.action === 'payment_delete' || e.action === 'bill_delete');
-  const paySum = payEvents.reduce((s, e) => s + (Number(e.amount) || 0), 0);
-  const readSum = readEvents.reduce((s, e) => s + (Number(e.amount) || 0), 0);
-
-  const html = window.AlmunirPDF.buildTableReportHTML({
-    title: 'السجل المباشر لعمليات المحصّلين',
-    subtitleLines: [
-      `الفترة: <b>${escHtml(view.periodLabel)}</b>${view.spanDays ? ` (${escHtml(actDaysAr(view.spanDays))})` : ''}`,
-      view.timeFrom || view.timeTo ? `الوقت: <b class="num">${escHtml(view.timeFrom || '00:00')} ← ${escHtml(view.timeTo || '23:59')}</b>` : '',
-      view.typeFilter !== 'all' ? `النوع: <b>${escHtml(actionLabelAr(view.typeFilter))}</b>` : '',
-      view.groupFilter !== 'all' ? `المجموعة: <b>${view.groupFilter === 'none' ? 'غير مصنّف' : 'مجموعة ' + escHtml(view.groupFilter)}</b>` : '',
-      view.actorFilter !== 'all' ? `المستخدم: <b>${escHtml(view.actorFilter)}</b>` : '',
-      view.searchQ ? `بحث: <b>${escHtml(view.searchQ)}</b>` : '',
-    ].filter(Boolean),
-    kpis: [
-      { label: 'إجمالي العمليات', value: String(view.filtered.length) },
-      { label: `التحصيل (${payEvents.length})`, value: moneyAr(paySum), tone: 'green' },
-      { label: `القراءات (${readEvents.length})`, value: moneyAr(readSum), tone: 'navy' },
-      { label: 'عمليات الحذف', value: String(delEvents.length), tone: delEvents.length ? 'red' : '' },
-    ],
-    columns: ['#', 'التاريخ والوقت', 'المستخدم', 'المجموعة', 'العملية', 'المشترك', 'المرجع', 'المبلغ', 'التفاصيل'],
-    rows: view.filtered.map((ev, i) => {
-      const g = resolveEventGroup(ev, view.custGroupMap, view.memberGroupMap);
-      const tone = ev.action === 'payment' ? 'green' : (ev.action === 'reading' ? 'navy' : 'red');
-      return [
-        String(i + 1),
-        `<span class="num">${escHtml(getEventDay(ev) || '—')} ${escHtml(getEventTimeHHMM(ev))}</span>`,
-        `<b>${escHtml(ev.actorName || ev.actorEmail || '—')}</b>`,
-        g ? `م${escHtml(g)}` : '—',
-        `<span class="${tone}">${escHtml(actionLabelAr(ev.action))}</span>`,
-        escHtml(ev.customerName || '—'),
-        `<span class="num">${escHtml(ev.refNo || '—')}</span>`,
-        `<span class="num ${tone}">${escHtml(moneyAr(ev.amount))}</span>`,
-        escHtml(ev.summary || '—'),
-      ];
-    }),
-    settings: window.D?.settings || {},
-  });
-  window.openPdfOutput?.('السجل المباشر للمحصّلين', html, `سجل-المحصلين-${actLocalDay()}.html`);
-}
 
 function exportActivityCsv() {
   closeActivityReportMenu();
@@ -7560,6 +8177,13 @@ function renderActivityFeedTable(events, view, listEl, drillTitle = '') {
 
 function renderActivityUI() {
   bindActivityMenuDismiss();
+  const canManage = canManageStation();
+  const clearBtn = $('csActClearAllBtn');
+  if (clearBtn) clearBtn.style.display = canManage ? '' : 'none';
+  const clearQuickBtn = $('csActClearQuickBtn');
+  if (clearQuickBtn) clearQuickBtn.style.display = canManage ? '' : 'none';
+  const clearSep = $('csActClearAllSep');
+  if (clearSep) clearSep.style.display = canManage ? '' : 'none';
   const canViewAct = Boolean(currentUser && activeStationId && canViewActivityLog());
   const tabBtn = document.querySelector('.settings-tabs button[data-settab="activity"]');
   const secEl = $('cloudActivitySection');
@@ -7572,6 +8196,9 @@ function renderActivityUI() {
   }
 
   if (!canViewAct) return;
+  const settingsActive = Boolean(document.getElementById('settings')?.classList?.contains('active'));
+  const actTabActive = Boolean(document.querySelector('.settings-tabs button[data-settab="activity"]')?.classList?.contains('active'));
+  if (document.getElementById('settings') && (!settingsActive || !actTabActive)) return;
 
   // Populate actor filter options preserving selection
   const actorSel = $('csActActorFilter');
@@ -7837,26 +8464,25 @@ function renderHeaderButton() {
   const sidBtn = activeStationId || pinnedSession?.stationId || '';
   const pending = pendingCountForStation(sidBtn);
   const dirty = hasOfflineDirty(sidBtn);
+  const hasValidAuth = Boolean((currentUser && activeStationId) || (pinnedSession && pinnedSession.stationId));
   if (!online || syncState === 'offline') {
     btn.textContent = pending ? `محلي (${pending} معلّقة)` : dirty ? 'محلي (بانتظار الشبكة)' : 'محلي';
     btn.dataset.state = 'offline';
-  } else if (currentUser && activeStationId) {
-    if (syncState === 'syncing' || syncState === 'connecting') {
+  } else if (hasValidAuth) {
+    const activelySyncing = Boolean(flushInFlight || pushInFlight || restFallbackSyncInFlight || syncState === 'syncing' || syncState === 'connecting');
+    if (activelySyncing) {
       btn.textContent = 'جارٍ المزامنة…';
       btn.dataset.state = 'syncing';
     } else if (syncState === 'error') {
-      btn.textContent = 'تنبيه مزامنة';
+      btn.textContent = pending ? `إعادة المزامنة (${pending})` : 'تنبيه مزامنة';
       btn.dataset.state = 'error';
     } else if (pending || dirty) {
-      btn.textContent = 'جارٍ المزامنة…';
-      btn.dataset.state = 'syncing';
+      btn.textContent = pending ? `مزامنة (${pending})` : 'مزامنة مطلوبة';
+      btn.dataset.state = 'error';
     } else {
       btn.textContent = 'متصل · مزامنة';
       btn.dataset.state = 'synced';
     }
-  } else if (pinnedSession && pinnedSession.stationId) {
-    btn.textContent = pending ? `محلي (${pending} معلّقة)` : dirty ? 'محلي (بانتظار الشبكة)' : 'محلي';
-    btn.dataset.state = 'syncing';
   } else if (currentUser) {
     btn.textContent = 'اختر محطة';
     btn.dataset.state = 'idle';
@@ -8138,18 +8764,7 @@ function renderSyncUI() {
 
     const ownerPassBox = $('csOwnerPassBox');
     if (ownerPassBox) {
-      const showOwnerPass = Boolean(!colModeNow && currentUser && activeStationId && isBootstrappedAdmin(currentUser));
-      ownerPassBox.style.display = showOwnerPass ? 'block' : 'none';
-      if (showOwnerPass) {
-        const hasPass =
-          Array.isArray(currentUser.providerData) &&
-          currentUser.providerData.some((p) => p?.providerId === 'password');
-        const stLbl = $('csOwnerPassStatus');
-        if (stLbl) {
-          stLbl.textContent = hasPass ? 'مفعّلة ✓' : 'غير معيّنة';
-          stLbl.style.color = hasPass ? 'var(--green,#0f7653)' : 'var(--amber,#b45309)';
-        }
-      }
+      ownerPassBox.style.display = 'none';
     }
 
     window.AlmunirAppUpdater?.syncUpdateLinkInputs?.(activeStationDoc?.appUpdateUrl);
@@ -8167,8 +8782,8 @@ function renderSyncUI() {
     if (appUpdBox) {
       appUpdBox.style.display = isOwnerNow ? 'block' : 'none';
       if (isOwnerNow && activeStationDoc) {
-        const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.35').trim();
-        const curBuild = Number(window.ALMUNIR_APP_BUILD) || 72;
+        const curVer = String(window.ALMUNIR_APP_VERSION || '2.15.37').trim();
+        const curBuild = Number(window.ALMUNIR_APP_BUILD) || 74;
         const rawPubBuild = Number(activeStationDoc.appLatestBuild) || 0;
         const rawPubVer = String(activeStationDoc.appLatestVersion || '').trim();
         const isStaleRemote = rawPubBuild > 0 && rawPubBuild < curBuild;
@@ -8200,7 +8815,11 @@ function renderSyncUI() {
     }
 
     if (teamBox) {
-      teamBox.style.display = canManageStation() ? 'block' : 'none';
+      const showTeam = canManageStation();
+      teamBox.style.display = showTeam ? 'block' : 'none';
+      if (showTeam) {
+        ensureStaffCodeInputFilled(false);
+      }
     }
 
     if (membersWrap) {
@@ -8789,6 +9408,79 @@ async function tryReconnectIfNeeded() {
   }
 }
 
+let _collectorMembershipCheckInFlight = false;
+async function checkCollectorMembershipNow() {
+  if (_collectorMembershipCheckInFlight) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const sid = activeStationId || pinnedSession?.stationId || '';
+  const uid = currentUser?.uid || pinnedSession?.uid || '';
+  const colNow = myRole === 'collector' || pinnedSession?.role === 'collector';
+  if (!sid || !uid || !colNow || unauthGateMessage) return;
+
+  _collectorMembershipCheckInFlight = true;
+  try {
+    let memData = null;
+    let memMissingOrDenied = false;
+    let stationData = null;
+    let stationMissingOrDenied = false;
+
+    if (db && auth?.currentUser && !firestorePoisoned) {
+      try {
+        const memRef = doc(db, 'stations', sid, 'members', uid);
+        const memSnap = typeof getDocFromServer === 'function' ? await getDocFromServer(memRef) : await getDoc(memRef);
+        if (!memSnap.exists()) memMissingOrDenied = true;
+        else memData = memSnap.data() || {};
+      } catch (err) {
+        if (err?.code === 'permission-denied') memMissingOrDenied = true;
+      }
+
+      if (!memMissingOrDenied && memData?.status !== 'disabled') {
+        try {
+          const stRef = doc(db, 'stations', sid);
+          const stSnap = typeof getDocFromServer === 'function' ? await getDocFromServer(stRef) : await getDoc(stRef);
+          if (!stSnap.exists()) stationMissingOrDenied = true;
+          else stationData = stSnap.data() || {};
+        } catch (err) {
+          if (err?.code === 'permission-denied') stationMissingOrDenied = true;
+        }
+      }
+    } else if (readRestAuth()?.refreshToken || readRestAuth()?.idToken) {
+      try {
+        const memRes = await restGetDocJson(`stations/${sid}/members/${uid}`);
+        if (memRes?.status === 'missing' || memRes?.status === 'denied') memMissingOrDenied = true;
+        else if (memRes?.data) memData = memRes.data;
+      } catch {}
+      if (!memMissingOrDenied && memData?.status !== 'disabled') {
+        try {
+          const stRes = await restGetDocJson(`stations/${sid}`);
+          if (stRes?.status === 'missing' || stRes?.status === 'denied') stationMissingOrDenied = true;
+          else if (stRes?.data) stationData = stRes.data;
+        } catch {}
+      }
+    }
+
+    if (memMissingOrDenied) {
+      await kickSuspendedOrDisabledSession('تم حذف حسابك من هذه المحطة من قِبل الإدارة.', sid);
+      return;
+    }
+    if (memData?.status === 'disabled') {
+      await kickSuspendedOrDisabledSession('تم إيقاف حسابك مؤقتاً من قِبل إدارة المحطة. تواصل مع المدير لإعادة التفعيل.');
+      return;
+    }
+    if (stationMissingOrDenied || stationData?.status === 'suspended') {
+      await kickSuspendedOrDisabledSession('هذه المحطة موقوفة أو تمت إزالتها من النظام.');
+      return;
+    }
+    if (memData?.role && memData.role !== myRole && myRole) {
+      setTimeout(() => {
+        connectToStation(sid, activeHandleUserSeq);
+      }, 0);
+    }
+  } finally {
+    _collectorMembershipCheckInFlight = false;
+  }
+}
+
 if (typeof window !== 'undefined') {
   window.addEventListener('error', (ev) => {
     const err = ev?.error || ev?.message;
@@ -8809,13 +9501,23 @@ if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
     _lastNetProbeFailAt = 0;
     tryReconnectIfNeeded();
+    checkCollectorMembershipNow().catch(() => {});
   });
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       tryReconnectIfNeeded();
+      checkCollectorMembershipNow().catch(() => {});
     }
   });
+
+  setInterval(() => {
+    if (document.visibilityState === 'hidden') return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if ((activeStationId || pinnedSession?.stationId) && (myRole === 'collector' || pinnedSession?.role === 'collector')) {
+      checkCollectorMembershipNow().catch(() => {});
+    }
+  }, 20000);
 
   window.addEventListener('offline', () => {
     setFirestoreNetworkOffline(true);
@@ -8870,9 +9572,15 @@ if (typeof window !== 'undefined') {
     },
     pushAllLocalNow,
     flushOfflineQueue,
+    wipeStationCloudData,
+    clearActivityLog,
+    clearActivityLogNow,
+    suggestUniqueCollectorCode: suggestCollectorCode,
+    refreshStaffCodeSuggestion: ensureStaffCodeInputFilled,
     recordFieldOperation: enqueueFieldOperation,
+    recordAccountingActivity: enqueueFieldOperation,
+    getActivityLog: () => activityList.slice(),
     copyJoinLink,
-    shareJoinLink,
     getFixedStationLink,
     notifyLocalChange: schedulePush,
     openPanel,
@@ -8898,12 +9606,10 @@ if (typeof window !== 'undefined') {
     onActivityCustomDate,
     resetActivityFilters,
     showMoreActivityRows,
-    printActivityCompactPDF,
-    printActivityLog,
     exportActivityCsv,
     renderSyncUI,
     renderActivityUI,
-    isConnected: () => Boolean(currentUser && activeStationId),
+    isConnected: () => Boolean((currentUser && activeStationId) || (pinnedSession && pinnedSession.stationId)),
     hasPinnedSession: () => Boolean(pinnedSession && pinnedSession.stationId),
     getActiveStationId: () => activeStationId || pinnedSession?.stationId || '',
     getRole: () => myRole || pinnedSession?.role || '',

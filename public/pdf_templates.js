@@ -55,6 +55,12 @@
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}  ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
+  function nowStampSeconds() {
+    const d = new Date();
+    const p = (x) => String(x).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+
   // Arabic amount in words (Tafqeet) for official receipts and invoices
   function tafqeetInt(n) {
     n = Math.floor(Math.abs(Number(n) || 0));
@@ -192,53 +198,40 @@
     body.mode-a5 .sheet{max-width:560px;padding:16px 18px}
     body.mode-a5 .brand h1{font-size:16px}
     body.mode-a5 .total-band .val{font-size:17px}
-    /* Pure Black & White Monochrome Thermal Mode (zero colors, crisp thermal borders) */
-    body.mode-thermal{background:#fff!important;color:#000!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}
-    body.mode-thermal *,body.mode-thermal *::before,body.mode-thermal *::after{color:#000!important;background:#fff!important;background-image:none!important;border-color:#000!important;box-shadow:none!important;text-shadow:none!important}
-    body.mode-thermal .sheet{max-width:302px;margin:10px auto;padding:10px 9px;border:1.5px solid #000!important;outline:none!important;border-radius:0!important;font-family:'IBM Plex Sans Arabic',Tahoma,'Noto Sans Arabic',Arial,sans-serif;font-size:13px;line-height:1.5}
-    body.mode-thermal .doc-top-bar{height:3px;background:#000!important;border-radius:0;margin-bottom:8px}
-    body.mode-thermal .doc-head{flex-direction:column;align-items:center;text-align:center;gap:6px;padding:0 0 8px!important;margin-bottom:8px;border:0!important;border-bottom:2px solid #000!important;border-radius:0!important}
-    body.mode-thermal .brand{justify-content:center;text-align:center;gap:0}
-    body.mode-thermal .brand h1{font-size:18px;font-weight:800;line-height:1.28}
-    body.mode-thermal .brand-meta{font-size:11.5px;line-height:1.45}
-    body.mode-thermal .brand-logo,body.mode-thermal svg{display:none!important}
-    body.mode-thermal .doc-tag{width:100%;min-width:0;text-align:right;padding:6px 8px;border:1px dashed #000!important;border-radius:0!important}
-    body.mode-thermal .doc-tag .kind{font-size:14px;text-align:center;border-bottom:1px solid #000!important;padding-bottom:3px;margin-bottom:5px}
-    body.mode-thermal .doc-tag .sub{font-size:11.5px;line-height:1.55}
-    body.mode-thermal .info-split{grid-template-columns:1fr;gap:5px;margin-bottom:7px}
-    body.mode-thermal .info-box{border:0!important;border-bottom:1px dashed #000!important;border-radius:0!important;padding:5px 0!important;margin-bottom:4px!important}
-    body.mode-thermal .info-box h4{font-size:13px;font-weight:800;border-bottom:1px solid #000!important;padding-bottom:3px;margin:0 0 5px}
-    body.mode-thermal .kv{font-size:12.5px;padding:3px 0;border-bottom:1px dotted #000!important;gap:8px;align-items:baseline}
-    body.mode-thermal .kv b{font-size:13px!important;font-weight:800;unicode-bidi:isolate}
-    body.mode-thermal .kpi-grid,body.mode-thermal .kpi-grid.cols-3,body.mode-thermal .kpi-grid.cols-2{grid-template-columns:1fr;gap:5px;margin:7px 0!important}
-    body.mode-thermal .kpi{border:1px solid #000!important;border-radius:0!important;padding:5px 8px;display:flex;justify-content:space-between;align-items:center;gap:6px}
-    body.mode-thermal .kpi small{margin:0;font-size:11.5px;font-weight:700}
-    body.mode-thermal .kpi strong{font-size:13.5px;font-weight:800;unicode-bidi:isolate}
-    body.mode-thermal table.ledger{border:1.5px solid #000!important;font-size:11.5px;margin-top:5px}
-    body.mode-thermal table.ledger th{border:1px solid #000!important;border-bottom:2px solid #000!important;padding:5px 4px;font-size:11.5px;font-weight:800}
-    body.mode-thermal table.ledger td{border:1px solid #000!important;padding:5px 4px}
-    body.mode-thermal .total-band{flex-direction:column;align-items:center;text-align:center;gap:4px;padding:9px 8px;margin-top:8px!important;border:2.5px solid #000!important;outline:1px solid #000!important;outline-offset:-4px;border-radius:0!important}
-    body.mode-thermal .total-band .lbl{font-size:13px;font-weight:800}
-    body.mode-thermal .total-band .val{font-size:19px;font-weight:900;unicode-bidi:isolate}
-    body.mode-thermal .total-band .words{font-size:11px;opacity:1!important;font-weight:600}
-    body.mode-thermal .note-box{border:1px dashed #000!important;border-radius:0!important;padding:6px 8px;font-size:11.5px;margin-top:7px}
-    body.mode-thermal .sigs,body.mode-thermal .sigs.two{grid-template-columns:1fr;gap:14px;margin-top:14px!important;padding-top:4px}
-    body.mode-thermal .sig{border-top:1px dashed #000!important;padding-top:4px;font-size:11.5px}
-    body.mode-thermal .doc-foot{flex-direction:column;align-items:center;text-align:center;gap:3px;margin-top:10px;padding-top:6px;border-top:1px solid #000!important;font-size:11px}
-    body.mode-thermal .copy-cut{border-top:1px dashed #000!important;margin:12px 0}
     body.clean-card{background:#fff}
+    /* Exact black-bordered reading receipt layout */
+    .rs-sheet{max-width:420px;margin:12px auto;padding:0;background:#fff!important;color:#000!important;border:1.5px solid #000!important;outline:none!important;border-radius:0!important;box-shadow:none!important}
+    .rs-card{width:100%;max-width:420px;margin:0 auto;background:#fff!important;color:#000!important;border:1.5px solid #000;direction:rtl;font-family:'IBM Plex Sans Arabic','Cairo','Noto Sans Arabic',Tahoma,Arial,sans-serif;box-sizing:border-box;overflow-wrap:anywhere}
+    .rs-sheet .rs-card{border:0;max-width:none}
+    .rs-head{padding:9px 12px 8px;border-bottom:1.5px solid #000;text-align:right;font-size:13px;font-weight:700;line-height:1.45;color:#000!important;background:#fff!important}
+    .rs-head .rs-station{font-size:16.5px;font-weight:800;margin-bottom:2px;line-height:1.3}
+    .rs-head .rs-hline{font-size:13px;font-weight:700;line-height:1.45;word-break:break-word;overflow-wrap:anywhere}
+    .rs-head .rs-hline span[dir="ltr"],.rs-foot span[dir="ltr"],.rs-val span[dir="ltr"]{display:inline-block;direction:ltr;unicode-bidi:isolate;font-variant-numeric:tabular-nums}
+    .rs-title{padding:6px 10px;border-bottom:1.5px solid #000;text-align:center;font-size:15.5px;font-weight:800;color:#000!important;line-height:1.35}
+    .rs-tbl{width:100%;min-width:0!important;max-width:100%;border-collapse:collapse;table-layout:fixed;margin:0;background:#fff!important}
+    .rs-tbl td{border:1px solid #000!important;padding:5px 9px;font-size:13.5px;font-weight:700;color:#000!important;line-height:1.35;vertical-align:middle;white-space:normal;word-break:break-word;overflow-wrap:anywhere;background:#fff!important;font-variant-numeric:tabular-nums}
+    .rs-tbl td:first-child{border-right:0!important}
+    .rs-tbl td:last-child{border-left:0!important}
+    .rs-tbl tbody tr:first-child td{border-top:0!important}
+    .rs-tbl tbody tr:last-child td{border-bottom:0!important}
+    .rs-tbl td.rs-lbl{width:38%;text-align:right;white-space:nowrap;font-size:13px;padding-left:6px;padding-right:9px}
+    .rs-tbl td.rs-val{width:62%;text-align:right;font-variant-numeric:tabular-nums;padding-right:9px;padding-left:8px}
+    .rs-tbl tr.rs-row-total td{border-top:1.5px solid #000!important;border-bottom:1.5px solid #000!important;background:#f3f4f6!important;font-size:14.5px;font-weight:800;padding-top:6px;padding-bottom:6px}
+    .rs-tbl tr.rs-row-total td.rs-lbl{font-size:13.5px}
+    .rs-foot{padding:6px 10px;border-top:1.5px solid #000;text-align:center;font-size:12.5px;font-weight:700;color:#000!important;line-height:1.4;font-variant-numeric:tabular-nums}
     @page{size:A4 portrait;margin:6mm}
     @media print{
       html,body{background:#fff!important;margin:0;padding:0}
       .toolbar,.no-print,button,script{display:none!important;visibility:hidden!important;height:0!important;overflow:hidden!important}
       .sheet{max-width:none;margin:0;border:2px solid #0f2c44;outline:1px solid #b8892d;outline-offset:-5px;border-radius:6px;box-shadow:none;padding:10mm 10mm}
+      .rs-sheet{max-width:74mm;margin:0 auto;padding:0!important;outline:none!important;border:1.5px solid #000!important;border-radius:0!important}
       body.mode-a5 .sheet{max-width:142mm;margin:0 auto;padding:7mm 8mm}
-      body.mode-thermal .sheet{max-width:74mm;margin:0 auto;border:0!important;outline:none!important;padding:2mm 1.5mm!important}
-      tr{page-break-inside:avoid;break-inside:avoid}
+      tr,.rs-card{page-break-inside:avoid;break-inside:avoid}
       thead{display:table-header-group}
     }
     @media(max-width:640px){
       .sheet{margin:8px;padding:14px}
+      .rs-sheet{margin:8px auto;padding:0}
       .doc-head{flex-direction:column}
       .doc-tag{width:100%;text-align:right}
       .info-split,.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -281,26 +274,18 @@
 
   function wrapDocument({ title, bodyHtml, extraToolbar = '', extraScript = '', initialBodyClass = '', cleanCard = true }) {
     const cls = [initialBodyClass, cleanCard ? 'clean-card' : ''].filter(Boolean).join(' ');
-    const toolbarHtml = cleanCard
-      ? ''
-      : `\n  <div class="toolbar no-print">
-    <div class="toolbar-title">${esc(title)}</div>
-    <div class="toolbar-group">
-      ${extraToolbar}
-      <button type="button" class="tbtn primary" onclick="window.print()">طباعة / حفظ PDF</button>
-    </div>
-  </div>`;
+    const toolbarHtml = '';
     const scriptHtml = cleanCard || !extraScript ? '' : `\n  <script>${extraScript}<\/script>`;
-    const thermalPageCss = String(initialBodyClass || '').includes('mode-thermal')
-      ? '\n@page{size:80mm auto;margin:2mm}'
-      : (String(initialBodyClass || '').includes('mode-a5') ? '\n@page{size:A5 portrait;margin:5mm}' : '');
+    const a5PageCss = String(initialBodyClass || '').includes('mode-a5')
+      ? '\n@page{size:A5 portrait;margin:5mm}'
+      : '';
     return `<!doctype html>
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)}</title>
-<style>${BASE_PRINT_CSS}${thermalPageCss}</style>
+<style>${BASE_PRINT_CSS}${a5PageCss}</style>
 </head>
 <body class="${esc(cls)}">${toolbarHtml}
   ${bodyHtml}${scriptHtml}
@@ -401,20 +386,131 @@
 
         <footer class="doc-foot">
           <span>رقم مرجعي: ${esc(invNo)} · دورة ${esc(b.cycle || '')}</span>
-          <span>وقت الطباعة: <span class="num">${esc(printedAt)}</span></span>
+          <span>تاريخ الإصدار: <span class="num">${esc(printedAt)}</span></span>
         </footer>
       </main>
     `;
   }
 
+  function plainNum(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return '0';
+    return String(Math.round((v + Number.EPSILON) * 100) / 100);
+  }
+
+  function buildReadingReceiptData(b, c, settings, printedAt) {
+    const st = settings || {};
+    const name = c?.name || b?.customerName || '—';
+    const phone = c?.phone || b?.phone || '—';
+    const address = b?.address || c?.address || '—';
+    const meterNo = b?.meterNo || c?.meterNo || '—';
+    const accountNo = c?.accountNo || c?.legacyCode || b?.accountNo || '—';
+    const invNo = b?.invoiceNumber || String(b?.id || '').slice(-5) || '—';
+    const cycleAr = cycleLabelAr(b?.cycle);
+    const prev = Number(b?.previous) || 0;
+    const curr = Number(b?.current) || 0;
+    const units = b?.units !== undefined ? (Number(b.units) || 0) : Math.max(0, curr - prev);
+    const billAmt = Number(b?.amount) || 0;
+    const subscription = Number(b?.subscription ?? st?.subscription) || 0;
+    const arrears = b?.arrears !== undefined
+      ? Math.max(0, Number(b.arrears) || 0)
+      : Math.max(0, (Number(c?.balance) || 0) - billAmt);
+    const isPreview = Boolean(b?.isPreview);
+    const totalDue = isPreview
+      ? Math.max(0, Number(b?.totalDue !== undefined ? b.totalDue : (c?.balance ?? arrears)) || 0)
+      : (b?.totalDue !== undefined
+        ? Math.max(0, Number(b.totalDue) || 0)
+        : fromCents(cents(arrears) + cents(billAmt)));
+    const delegateName = String(st?.delegateName || '—').trim() || '—';
+    const delegatePhone = String(st?.delegatePhone || '').trim();
+    const stName = stationDisplay(st);
+    const stamp = printedAt || nowStampSeconds();
+
+    const rows = [
+      { label: 'رقم الحساب:', value: String(accountNo), ltr: true },
+      { label: 'رقم الفاتورة:', value: String(invNo), ltr: true },
+      { label: 'رقم العداد:', value: String(meterNo), ltr: true },
+      { label: 'اسم العميل:', value: String(name), ltr: false },
+      { label: 'هاتف العميل:', value: String(phone), ltr: true },
+      { label: 'عنوان العميل:', value: String(address), ltr: false },
+      { label: 'القراءة السابقة:', value: plainNum(prev), ltr: true },
+      { label: 'القراءة الحالية:', value: plainNum(curr), ltr: true },
+      { label: 'الاستهلاك:', value: plainNum(units), ltr: true },
+      { label: 'رسوم الاشتراك:', value: plainNum(subscription), ltr: true },
+      { label: 'المتأخرات:', value: plainNum(arrears), ltr: true },
+      { label: 'المبلغ المستحق:', value: plainNum(totalDue), ltr: true, isTotal: true },
+      { label: 'اسم المندوب:', value: delegateName, ltr: false },
+    ];
+
+    return {
+      stationName: stName,
+      stationAddress: String(st?.address || '').trim(),
+      stationPhone: String(st?.phone || '').trim(),
+      emergencyPhone: String(st?.emergencyPhone || '').trim(),
+      delegatePhone,
+      delegateName,
+      title: `فاتورة الكهرباء ${cycleAr}`,
+      cycleAr,
+      rows,
+      printedAt: stamp,
+      accountNo,
+      invNo,
+      meterNo,
+      name,
+      phone,
+      address,
+      prev,
+      curr,
+      units,
+      subscription,
+      arrears,
+      billAmt,
+      totalDue,
+      isPreview,
+    };
+  }
+
+  function readingCardExactSlipHtml(b, c, settings, printedAt) {
+    const d = buildReadingReceiptData(b, c, settings, printedAt);
+    const headLines = [
+      `<div class="rs-station">${esc(d.stationName)}</div>`,
+      d.stationAddress ? `<div class="rs-hline">العنوان: ${esc(d.stationAddress)}</div>` : '',
+      d.stationPhone ? `<div class="rs-hline">رقم الهاتف: <span dir="ltr">${esc(d.stationPhone)}</span></div>` : '',
+      d.emergencyPhone ? `<div class="rs-hline">رقم الطوارئ: <span dir="ltr">${esc(d.emergencyPhone)}</span></div>` : '',
+      d.delegatePhone ? `<div class="rs-hline">رقم المندوب: <span dir="ltr">${esc(d.delegatePhone)}</span></div>` : '',
+    ].filter(Boolean).join('');
+
+    const rowsHtml = d.rows
+      .map((r) => {
+        const valInner = r.ltr ? `<span dir="ltr">${esc(r.value)}</span>` : esc(r.value);
+        const cls = r.isTotal ? ' class="rs-row-total"' : '';
+        return `<tr${cls}><td class="rs-lbl">${esc(r.label)}</td><td class="rs-val">${valInner}</td></tr>`;
+      })
+      .join('');
+
+    return `<div class="rs-card">
+      <div class="rs-head">${headLines}</div>
+      <div class="rs-title">${esc(d.title)}</div>
+      <table class="rs-tbl"><tbody>${rowsHtml}</tbody></table>
+      <div class="rs-foot">الوقت : <span dir="ltr">${esc(d.printedAt)}</span></div>
+    </div>`;
+  }
+
+  function readingCardSheetFragment(b, c, settings, printedAt) {
+    return `<main class="sheet rs-sheet sheet-break">${readingCardExactSlipHtml(b, c, settings, printedAt || nowStampSeconds())}</main>`;
+  }
+
   function buildInvoiceHTML(b, c, settings, opts = {}) {
-    const printedAt = nowStamp();
+    const printedAt = nowStampSeconds();
     const title = String(c?.name || b.customerName || 'المشترك').trim() || 'المشترك';
-    const mode = opts?.mode === 'mode-a5' || opts?.mode === 'mode-thermal' ? opts.mode : '';
+    const mode = opts?.mode;
+    const bodyHtml = mode === 'mode-a5'
+      ? invoiceSheetFragment(b, c, settings, printedAt)
+      : readingCardSheetFragment(b, c, settings, printedAt);
     return wrapDocument({
       title,
-      bodyHtml: invoiceSheetFragment(b, c, settings, printedAt),
-      initialBodyClass: mode,
+      bodyHtml,
+      initialBodyClass: mode === 'mode-a5' ? mode : '',
       cleanCard: true,
     });
   }
@@ -426,7 +522,7 @@
       .map((b) => invoiceSheetFragment(b, map.get(String(b.customerId)) || { name: b.customerName, balance: 0 }, settings, printedAt))
       .join('');
     const cycleAr = cycleLabelAr(cycle);
-    const mode = opts?.mode === 'mode-a5' || opts?.mode === 'mode-thermal' ? opts.mode : '';
+    const mode = opts?.mode === 'mode-a5' ? opts.mode : '';
     return wrapDocument({
       title: `فواتير دورة ${cycleAr} (${bills.length} فاتورة)`,
       bodyHtml,
@@ -487,7 +583,7 @@
 
         <footer class="doc-foot">
           <span>${esc(settings?.note || 'شكراً لتعاونكم وسرعة سدادكم')}</span>
-          <span>طُبع في: <span class="num">${esc(printedAt)}</span></span>
+          <span>تاريخ الإصدار: <span class="num">${esc(printedAt)}</span></span>
         </footer>
       </div>
     `;
@@ -495,8 +591,8 @@
 
   function buildReceiptHTML(p, settings, opts = {}) {
     const printedAt = nowStamp();
-    const isDual = Boolean(opts?.dual) && opts?.mode !== 'mode-thermal';
-    const mode = opts?.mode === 'mode-thermal' ? 'mode-thermal' : '';
+    const isDual = Boolean(opts?.dual);
+    const mode = '';
     const custTitle = String(p.customerName || 'المشترك').trim() || 'المشترك';
     const bodyHtml = isDual
       ? `<main class="sheet">${receiptCardFragment(p, settings, 'نسخة المشترك', printedAt)}<div class="copy-cut"><span>قص من هنا</span></div>${receiptCardFragment(p, settings, 'نسخة المحطة (الأرشيف)', printedAt)}</main>`
@@ -645,7 +741,7 @@
 
         <footer class="doc-foot">
           <span>${esc(settings?.note || 'كشف حساب رسمي صادر من نظام المنير')}</span>
-          <span>طُبع في: <span class="num">${esc(printedAt)}</span></span>
+          <span>تاريخ الإصدار: <span class="num">${esc(printedAt)}</span></span>
         </footer>
       </main>
     `;
@@ -746,7 +842,7 @@
 
         <footer class="doc-foot">
           <span>دفتر الحسابات — ${esc(stationDisplay(settings))}</span>
-          <span>طُبع في: <span class="num">${esc(printedAt)}</span></span>
+          <span>تاريخ الإصدار: <span class="num">${esc(printedAt)}</span></span>
         </footer>
       </main>
     `;
@@ -779,7 +875,7 @@
         </div>
         <footer class="doc-foot">
           <span>${esc(stationDisplay(settings))}</span>
-          <span>طُبع في: <span class="num">${esc(printedAt)}</span></span>
+          <span>تاريخ الإصدار: <span class="num">${esc(printedAt)}</span></span>
         </footer>
       </main>
     `;
@@ -1333,7 +1429,7 @@
     ctx.font = `600 13.5px ${font}`;
     ctx.fillText(stName, W - pad, y, innerW * 0.55);
     ctx.textAlign = 'left';
-    ctx.fillText(`طُبع في: ${stamp}`, pad, y, innerW * 0.4);
+    ctx.fillText(`تاريخ الإصدار: ${stamp}`, pad, y, innerW * 0.4);
 
     return canvas;
   }
@@ -1451,87 +1547,17 @@
     setTimeout(() => URL.revokeObjectURL(u), 2500);
   }
 
-  async function shareOrDownloadCanvas(canvas, fileName, title, captionText = '') {
-    if (!canvas) return false;
-    const safeName = String(fileName || 'voucher.png').replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim();
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
-    if (!blob) return false;
-    try {
-      if (typeof File === 'function' && navigator.share && navigator.canShare) {
-        const file = new File([blob], safeName, { type: 'image/png' });
-        if (navigator.canShare({ files: [file] })) {
-          await navigator.share({ title: title || safeName, text: captionText || undefined, files: [file] });
-          return true;
-        }
-      }
-    } catch (err) {
-      if (String(err?.name || '') === 'AbortError') return false;
-    }
-    if (global.AndroidApp && typeof global.AndroidApp.saveFile === 'function') {
-      const dataUrl = canvas.toDataURL('image/png');
-      global.AndroidApp.saveFile(safeName, 'image/png', dataUrl.split(',')[1] || '');
-      global.showToast?.('تم حفظ صورة البطاقة بنجاح');
-      return true;
-    }
-    triggerBlobDownload(blob, safeName);
-    global.showToast?.('تم حفظ صورة البطاقة (PNG) — يمكنك إرسالها مباشرةً في واتساب');
-    return true;
-  }
-
-  async function shareOrDownloadPdf({ canvas, html, fileName, title, captionText = '', downloadFallback = true }) {
-    const rawName = String(fileName || 'document.pdf').replace(/[\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim();
-    const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
-
-    if (global.AndroidApp && typeof global.AndroidApp.sharePdf === 'function' && html) {
-      try {
-        global.AndroidApp.sharePdf(stripToolbarHTML(html), safeName, title || safeName.replace(/\.pdf$/i, ''));
-        return 'shared';
-      } catch {}
-    }
-
-    const pkg = canvasToPdfPackage(canvas, safeName);
-    const pdfBlob = pkg?.blob || null;
-    if (!pdfBlob) return false;
-
-    try {
-      if (typeof File === 'function' && navigator.share && navigator.canShare) {
-        const file = new File([pdfBlob], safeName, { type: 'application/pdf' });
-        if (navigator.canShare({ files: [file] })) {
-          await navigator.share({
-            title: title || safeName,
-            text: captionText || undefined,
-            files: [file],
-          });
-          return 'shared';
-        }
-      }
-    } catch (err) {
-      if (String(err?.name || '') === 'AbortError') return 'aborted';
-    }
-
-    if (global.AndroidApp && typeof global.AndroidApp.saveFile === 'function') {
-      try {
-        const b64 = pkg?.base64 || '';
-        global.AndroidApp.saveFile(safeName, 'application/pdf', b64);
-        global.showToast?.('تم حفظ ملف PDF الرسمي — يمكنك إرساله في واتساب');
-        return 'downloaded';
-      } catch {}
-    }
-
-    if (!downloadFallback) return 'unsupported';
-    triggerBlobDownload(pdfBlob, safeName);
-    global.showToast?.('تم تنزيل السند الرسمي بصيغة PDF — أرفقه في محادثة واتساب');
-    return 'downloaded';
-  }
-
   global.AlmunirPDF = {
     esc,
     numFmt,
     moneyFmt,
+    nowStampSeconds,
     cycleLabelAr,
     tafqeetMoney,
     stripToolbarHTML,
     buildCustomerTimeline,
+    buildReadingReceiptData,
+    readingCardExactSlipHtml,
     buildInvoiceHTML,
     buildBatchInvoicesHTML,
     buildReceiptHTML,
@@ -1545,7 +1571,5 @@
     canvasToPdfPackage,
     canvasToPdfBlob,
     triggerBlobDownload,
-    shareOrDownloadCanvas,
-    shareOrDownloadPdf,
   };
 })(window);

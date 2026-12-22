@@ -1,7 +1,7 @@
 {
-  "version": "2.15.35",
-  "build": 72,
-  "releasedAt": "2026-12-16",
+  "version": "2.15.37",
+  "build": 74,
+  "releasedAt": "2026-12-19",
   "updateUrl": "https://ais-pre-h2m4vpzjdc2o3sj7dacngj-1027699114895.europe-west2.run.app/?station=almunir_main",
-  "notes": "تحديث واجهة البطاقات والأزرار، تسريع التحديث التلقائي، وتحسين الطباعة الحرارية وتوحيد ملفات PDF."
+  "notes": "تحسين استقرار المزامنة وتنظيم الواجهة وإصلاح تداخل الصفحات والنوافذ."
 }

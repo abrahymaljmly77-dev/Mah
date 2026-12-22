@@ -280,32 +280,43 @@ async function uploadBackupToDrive(type) {
     const now = new Date();
     const pad = (n) => String(n).padStart(2, '0');
     const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}`;
-    const fileName =
+    const baseName =
       type === 'full'
-        ? `نسخة-المنير-الكاملة-${stamp}.json`
-        : `نسخة-دفتر-الحسابات-${stamp}.json`;
+        ? `نسخة-المنير-الكاملة-${stamp}`
+        : `نسخة-دفتر-الحسابات-${stamp}`;
+
+    const bridge = window.almunirBackup;
+    const artifact = bridge?.buildCompressedBackup
+      ? await bridge.buildCompressedBackup(payload, baseName)
+      : (() => {
+          const s = JSON.stringify(payload);
+          const b = new TextEncoder().encode(s);
+          return { bytes: b, size: b.length, gzipped: false, fileName: `${baseName}.json`, mimeType: 'application/json;charset=utf-8' };
+        })();
+    const fileName = artifact.fileName;
 
     const folderId = await ensureBackupFolder();
     const metadata = {
       name: fileName,
-      mimeType: 'application/json',
+      mimeType: artifact.mimeType,
       parents: folderId ? [folderId] : undefined,
       appProperties: {
         app: 'almunir',
         backupType: type === 'full' ? 'full' : 'ledger',
+        compressed: artifact.gzipped ? 'gzip' : 'none',
       },
     };
 
     const boundary = 'almunir_drive_boundary_' + Date.now();
-    const jsonBody = JSON.stringify(payload, null, 2);
-    const multipartBody =
-      `--${boundary}\r\n` +
-      `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-      `${JSON.stringify(metadata)}\r\n` +
-      `--${boundary}\r\n` +
-      `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-      `${jsonBody}\r\n` +
-      `--${boundary}--`;
+    const multipartBody = new Blob(
+      [
+        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n`,
+        `--${boundary}\r\nContent-Type: ${artifact.mimeType}\r\n\r\n`,
+        artifact.bytes,
+        `\r\n--${boundary}--`,
+      ],
+      { type: `multipart/related; boundary=${boundary}` }
+    );
 
     const res = await driveFetch(
       `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name,modifiedTime,size,appProperties`,
@@ -323,7 +334,8 @@ async function uploadBackupToDrive(type) {
       throw new Error(`فشل الرفع إلى Google Drive (${res.status}): ${errBody.slice(0, 120)}`);
     }
 
-    setStatusMsg(`تم رفع "${fileName}" إلى Google Drive بنجاح.`);
+    const sizeTxt = bridge?.formatBytes ? ` (${bridge.formatBytes(artifact.size)})` : '';
+    setStatusMsg(`تم رفع "${fileName}"${sizeTxt} إلى Google Drive بنجاح.`);
     await listDriveBackups();
   } catch (err) {
     setStatusMsg(err.message || 'حدث خطأ أثناء الرفع إلى Google Drive', true);
@@ -349,9 +361,12 @@ async function promptRestoreFromDrive(fileId, fileName) {
     if (!res.ok) {
       throw new Error('تعذر تنزيل النسخة من Google Drive');
     }
-    const incoming = await res.json();
+    const rawBuf = await res.arrayBuffer();
     const bridge = window.almunirBackup;
     if (!bridge) throw new Error('تعذر الوصول إلى نظام الاستعادة');
+    const incoming = bridge.parseBackupBytes
+      ? await bridge.parseBackupBytes(new Uint8Array(rawBuf))
+      : JSON.parse(new TextDecoder('utf-8').decode(new Uint8Array(rawBuf)));
 
     if (incoming.format === 'almunir-account-book-backup') {
       const accCount = Array.isArray(incoming.accounts) ? incoming.accounts.length : 0;
@@ -763,31 +778,41 @@ window.almunirDrive = {
       const now = new Date();
       const pad = (n) => String(n).padStart(2, '0');
       const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}`;
-      const fileName = customFileName || (
+      const baseName = String(customFileName || (
         type === 'full'
-          ? `نسخة-آلية-كاملة-${stamp}.json`
-          : `نسخة-آلية-دفتر-الحسابات-${stamp}.json`
-      );
+          ? `نسخة-آلية-كاملة-${stamp}`
+          : `نسخة-آلية-دفتر-الحسابات-${stamp}`
+      )).replace(/\.json(\.gz)?$/i, '');
+      const artifact = bridge.buildCompressedBackup
+        ? await bridge.buildCompressedBackup(payload, baseName)
+        : (() => {
+            const s = JSON.stringify(payload);
+            const b = new TextEncoder().encode(s);
+            return { bytes: b, size: b.length, gzipped: false, fileName: `${baseName}.json`, mimeType: 'application/json;charset=utf-8' };
+          })();
+      const fileName = artifact.fileName;
       const folderId = await ensureBackupFolder();
       const metadata = {
         name: fileName,
-        mimeType: 'application/json',
+        mimeType: artifact.mimeType,
         parents: folderId ? [folderId] : undefined,
         appProperties: {
           app: 'almunir',
           backupType: type === 'full' ? 'full' : 'ledger',
+          compressed: artifact.gzipped ? 'gzip' : 'none',
           auto: '1',
         },
       };
       const boundary = 'almunir_drive_auto_' + Date.now();
-      const multipartBody =
-        `--${boundary}\r\n` +
-        `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-        `${JSON.stringify(metadata)}\r\n` +
-        `--${boundary}\r\n` +
-        `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-        `${JSON.stringify(payload, null, 2)}\r\n` +
-        `--${boundary}--`;
+      const multipartBody = new Blob(
+        [
+          `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n`,
+          `--${boundary}\r\nContent-Type: ${artifact.mimeType}\r\n\r\n`,
+          artifact.bytes,
+          `\r\n--${boundary}--`,
+        ],
+        { type: `multipart/related; boundary=${boundary}` }
+      );
       const res = await driveFetch(
         `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name,modifiedTime,size,appProperties`,
         {
@@ -797,9 +822,10 @@ window.almunirDrive = {
         }
       );
       if (!res.ok) return { ok: false };
-      setStatusMsg(`تم رفع النسخة الآلية "${fileName}" إلى Google Drive.`);
+      const sizeTxt = bridge.formatBytes ? ` (${bridge.formatBytes(artifact.size)})` : '';
+      setStatusMsg(`تم رفع النسخة الآلية "${fileName}"${sizeTxt} إلى Google Drive.`);
       await listDriveBackups();
-      return { ok: true, fileName };
+      return { ok: true, fileName, size: artifact.size };
     } catch {
       return { ok: false };
     } finally {

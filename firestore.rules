@@ -336,12 +336,25 @@ service cloud.firestore {
 
     function isValidAccount(data, stationId, accountId) {
       return data.keys().hasAll(['id', 'stationId', 'name', 'note', 'created', 'updatedAt', 'updatedBy'])
-        && data.keys().hasOnly(['id', 'stationId', 'name', 'note', 'created', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly([
+          'id', 'stationId', 'name', 'note', 'created',
+          'code', 'category', 'nature', 'phone', 'address', 'taxNo', 'currency', 'creditLimit', 'archived',
+          'updatedAt', 'updatedBy'
+        ])
         && isValidId(data.id) && data.id == accountId
         && isValidId(data.stationId) && data.stationId == stationId
         && isNonEmptyStr(data.name, 180)
         && isValidStr(data.note, 500)
         && isValidStr(data.created, 32)
+        && (!('code' in data) || isValidStr(data.code, 32))
+        && (!('category' in data) || (data.category is string && data.category in ['customer', 'supplier', 'cash', 'bank', 'asset', 'liability', 'equity', 'revenue', 'expense', 'general']))
+        && (!('nature' in data) || (data.nature is string && data.nature in ['debit', 'credit']))
+        && (!('phone' in data) || isValidStr(data.phone, 60))
+        && (!('address' in data) || isValidStr(data.address, 200))
+        && (!('taxNo' in data) || isValidStr(data.taxNo, 64))
+        && (!('currency' in data) || isValidStr(data.currency, 12))
+        && (!('creditLimit' in data) || (isFiniteNum(data.creditLimit) && data.creditLimit >= 0 && data.creditLimit <= 100000000000))
+        && (!('archived' in data) || data.archived is bool)
         && data.updatedAt is timestamp
         && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid;
     }
@@ -353,16 +366,51 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'stationId', 'accountId', 'type', 'amount', 'date', 'note', 'backupKey',
+          'voucherId', 'voucherNo', 'voucherType', 'currency', 'exchangeRate',
+          'foreignAmount', 'baseAmount', 'reference', 'archived', 'createdAtIso', 'actorName',
           'updatedAt', 'updatedBy'
         ])
         && isValidId(data.id) && data.id == entryId
         && isValidId(data.stationId) && data.stationId == stationId
         && isValidId(data.accountId)
         && data.type in ['credit', 'debit']
-        && isFiniteNum(data.amount) && data.amount > 0
+        && isFiniteNum(data.amount) && data.amount > 0 && data.amount <= 100000000000
         && data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
         && isValidStr(data.note, 600)
         && isValidStr(data.backupKey, 200)
+        && (!('voucherId' in data) || isValidStr(data.voucherId, 128))
+        && (!('voucherNo' in data) || isValidStr(data.voucherNo, 40))
+        && (!('voucherType' in data) || (data.voucherType is string && data.voucherType in ['', 'receipt', 'payment', 'transfer', 'journal', 'single']))
+        && (!('currency' in data) || isValidStr(data.currency, 12))
+        && (!('exchangeRate' in data) || (isFiniteNum(data.exchangeRate) && data.exchangeRate > 0 && data.exchangeRate <= 10000000))
+        && (!('foreignAmount' in data) || (isFiniteNum(data.foreignAmount) && data.foreignAmount > 0 && data.foreignAmount <= 100000000000))
+        && (!('baseAmount' in data) || (isFiniteNum(data.baseAmount) && data.baseAmount > 0 && data.baseAmount <= 100000000000))
+        && (!('reference' in data) || isValidStr(data.reference, 80))
+        && (!('archived' in data) || data.archived is bool)
+        && (!('createdAtIso' in data) || isValidStr(data.createdAtIso, 40))
+        && (!('actorName' in data) || isValidStr(data.actorName, 120))
+        && data.updatedAt is timestamp
+        && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid;
+    }
+
+    function isValidCurrency(data, stationId, currencyId) {
+      return data.keys().hasAll([
+          'id', 'stationId', 'code', 'name', 'symbol', 'rate', 'isBase', 'isActive',
+          'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'id', 'stationId', 'code', 'name', 'symbol', 'rate', 'isBase', 'isActive',
+          'updatedAt', 'updatedBy'
+        ])
+        && isValidId(data.id) && data.id == currencyId
+        && isValidId(data.stationId) && data.stationId == stationId
+        && isNonEmptyStr(data.code, 12) && data.code.matches('^[A-Z0-9_\\-]{2,12}$')
+        && isNonEmptyStr(data.name, 80)
+        && isValidStr(data.symbol, 16)
+        && isFiniteNum(data.rate) && data.rate > 0 && data.rate <= 10000000
+        && data.isBase is bool
+        && data.isActive is bool
+        && (!data.isBase || data.rate == 1)
         && data.updatedAt is timestamp
         && isValidId(data.updatedBy) && data.updatedBy == request.auth.uid;
     }
@@ -391,7 +439,10 @@ service cloud.firestore {
         ])
         && isValidId(data.id) && data.id == logId
         && isValidId(data.stationId) && data.stationId == stationId
-        && data.action in ['reading', 'payment', 'bill_delete', 'payment_delete']
+        && data.action in [
+          'reading', 'payment', 'bill_delete', 'payment_delete',
+          'account_save', 'voucher_save', 'voucher_archive', 'voucher_delete', 'currency_save'
+        ]
         && isValidId(data.actorUid) && data.actorUid == request.auth.uid
         && isNonEmptyStr(data.actorEmail, 200) && data.actorEmail.lower() == authEmail()
         && isValidStr(data.actorName, 120)
@@ -862,7 +913,9 @@ service cloud.firestore {
           && incoming().stationId == existing().stationId
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'note', 'created', 'updatedAt', 'updatedBy'
+            'name', 'note', 'created',
+            'code', 'category', 'nature', 'phone', 'address', 'taxNo', 'currency', 'creditLimit', 'archived',
+            'updatedAt', 'updatedBy'
           ])
           && isStationFullMember(stationId);
         allow delete: if isValidId(stationId) && isValidId(accountId) && isStationFullMember(stationId);
@@ -885,10 +938,42 @@ service cloud.firestore {
           && incoming().stationId == existing().stationId
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'accountId', 'type', 'amount', 'date', 'note', 'backupKey', 'updatedAt', 'updatedBy'
+            'accountId', 'type', 'amount', 'date', 'note', 'backupKey',
+            'voucherId', 'voucherNo', 'voucherType', 'currency', 'exchangeRate',
+            'foreignAmount', 'baseAmount', 'reference', 'archived', 'createdAtIso', 'actorName',
+            'updatedAt', 'updatedBy'
           ])
           && isStationFullMember(stationId);
         allow delete: if isValidId(stationId) && isValidId(entryId) && isStationFullMember(stationId);
+      }
+
+      match /currencies/{currencyId} {
+        allow get: if isValidId(stationId) && isValidId(currencyId) && isStationFullMember(stationId);
+        allow list: if isValidId(stationId) && isStationFullMember(stationId) && resource.data.stationId == stationId;
+        allow create: if isAuthenticUser()
+          && isValidId(stationId)
+          && isValidId(currencyId)
+          && isValidCurrency(incoming(), stationId, currencyId)
+          && incoming().updatedAt == request.time
+          && isStationFullMember(stationId);
+        allow update: if isAuthenticUser()
+          && isValidId(stationId)
+          && isValidId(currencyId)
+          && isValidCurrency(incoming(), stationId, currencyId)
+          && incoming().id == existing().id
+          && incoming().stationId == existing().stationId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'code', 'name', 'symbol', 'rate', 'isBase', 'isActive', 'updatedAt', 'updatedBy'
+          ])
+          && isStationFullMember(stationId);
+        allow delete: if isValidId(stationId)
+          && isValidId(currencyId)
+          && (
+            isStationAdmin(stationId)
+            || isBootstrappedAdmin()
+            || (isStationFullMember(stationId) && existing().isBase == false)
+          );
       }
 
       match /energy/{recordId} {
@@ -914,7 +999,7 @@ service cloud.firestore {
         allow delete: if isValidId(stationId) && isValidId(recordId) && isStationFullMember(stationId);
       }
 
-      // ── Immutable Append-Only Activity Audit Log (Owner/Admin/Accountant live oversight) ──
+      // ── Append-Only Activity Audit Log (Owner/Admin/Accountant read; Owner/Admin reset-delete only) ──
       match /activity/{logId} {
         allow get: if isValidId(stationId) && isValidId(logId) && isStationFullMember(stationId);
         allow list: if isValidId(stationId) && isStationFullMember(stationId) && resource.data.stationId == stationId;
@@ -927,7 +1012,8 @@ service cloud.firestore {
             || (isBootstrappedAdmin() && stationExists(stationId) && incoming().actorRole == 'owner')
           )
           && incoming().createdAt == request.time;
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isValidId(stationId) && isValidId(logId) && (isStationAdmin(stationId) || isBootstrappedAdmin());
       }
 
       // ── Solar Power Systems & Readings (Full members only; locked monthly baselines protected) ──
